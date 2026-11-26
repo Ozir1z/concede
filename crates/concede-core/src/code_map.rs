@@ -189,6 +189,58 @@ impl CodeMap {
     pub fn nodes(&self) -> impl Iterator<Item = &MapNode> {
         self.roots.iter().flat_map(MapNode::descendants)
     }
+
+    /// The node at `path` (child indices from the roots), if it exists.
+    pub fn node(&self, path: &[usize]) -> Option<&MapNode> {
+        let (&first, rest) = path.split_first()?;
+        let mut node = self.roots.get(first)?;
+        for &index in rest {
+            node = node.children.get(index)?;
+        }
+        Some(node)
+    }
+
+    /// The nodes from the root down to `path`, inclusive (empty if `path` is invalid).
+    pub fn ancestry(&self, path: &[usize]) -> Vec<&MapNode> {
+        (1..=path.len())
+            .map_while(|depth| self.node(&path[..depth]))
+            .collect()
+    }
+
+    /// Where keyboard movement `step` from `path` lands, or `None` when there is
+    /// nowhere to go (first/last sibling, a leaf, a root). Movement follows the tree:
+    /// siblings, first child, parent (ADR 0014).
+    pub fn step(&self, path: &[usize], step: MapStep) -> Option<Vec<usize>> {
+        let (&last, parent) = path.split_last()?;
+        let siblings = match parent {
+            [] => self.roots.len(),
+            _ => self.node(parent)?.children.len(),
+        };
+        let mut next = path.to_vec();
+        match step {
+            MapStep::Next if last + 1 < siblings => next[parent.len()] = last + 1,
+            MapStep::Prev if last > 0 && last < siblings => next[parent.len()] = last - 1,
+            MapStep::Into if !self.node(path)?.children.is_empty() => next.push(0),
+            MapStep::Out if !parent.is_empty() => {
+                next.pop();
+            }
+            _ => return None,
+        }
+        Some(next)
+    }
+}
+
+/// A keyboard movement on the map: see [`CodeMap::step`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MapStep {
+    /// The next sibling.
+    Next,
+    /// The previous sibling.
+    Prev,
+    /// The first child.
+    Into,
+    /// The parent.
+    Out,
 }
 
 /// A source language the map understands.
@@ -682,6 +734,35 @@ namespace Shop.Orders
         assert_eq!(map.problems.len(), 1);
         assert_eq!(map.problems[0].path, p("broken.cs"));
         assert!(map.nodes().any(|n| n.name == "Good"), "{}", outline(&map));
+    }
+
+    #[test]
+    fn steps_follow_the_tree() {
+        let map = map(&[("src/Order.cs", ORDER)]);
+        let name = |path: &[usize]| map.node(path).map(|n| n.name.as_str());
+        // roots: [Shop.Orders]; Shop.Orders: [Order, OrderStatus]; Order: 7 members + Line
+        assert_eq!(name(&[0]), Some("Shop.Orders"));
+        assert_eq!(map.step(&[0], MapStep::Next), None);
+        assert_eq!(map.step(&[0], MapStep::Out), None);
+        assert_eq!(map.step(&[0], MapStep::Into), Some(vec![0, 0]));
+        assert_eq!(name(&[0, 1]), Some("OrderStatus"));
+        assert_eq!(map.step(&[0, 0], MapStep::Next), Some(vec![0, 1]));
+        assert_eq!(map.step(&[0, 1], MapStep::Next), None);
+        assert_eq!(map.step(&[0, 1], MapStep::Prev), Some(vec![0, 0]));
+        assert_eq!(map.step(&[0, 0], MapStep::Prev), None);
+        assert_eq!(map.step(&[0, 0, 2], MapStep::Out), Some(vec![0, 0]));
+        // A member is a leaf.
+        assert_eq!(name(&[0, 0, 2]), Some("Customer"));
+        assert_eq!(map.step(&[0, 0, 2], MapStep::Into), None);
+        // Invalid paths go nowhere.
+        assert_eq!(map.step(&[], MapStep::Next), None);
+        assert_eq!(map.step(&[5, 0], MapStep::Into), None);
+        let names: Vec<_> = map
+            .ancestry(&[0, 0, 7, 0])
+            .iter()
+            .map(|n| n.name.as_str())
+            .collect();
+        assert_eq!(names, vec!["Shop.Orders", "Order", "Line", "Qty"]);
     }
 
     #[test]
