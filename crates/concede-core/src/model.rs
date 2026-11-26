@@ -231,7 +231,7 @@ impl Hunk {
 }
 
 /// An inclusive, 1-based range of lines.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
 pub struct LineRange {
     pub start: u32,
     pub end: u32,

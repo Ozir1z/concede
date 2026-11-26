@@ -7,6 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path};
 
 use crate::change_store::ChangeStore;
+use crate::code_map::CodeMap;
 use crate::error::{Error, Result};
 use crate::git::GitCli;
 use crate::id::{CaptureId, DecisionId};
@@ -152,6 +153,12 @@ impl<C: ChangeStore> Concede<C> {
     /// Load every record (for the inbox and listing).
     pub fn load(&self) -> Result<Loaded> {
         self.store.load()
+    }
+
+    /// Read the repository's source files and build the structure map (ADR 0013).
+    /// Does file I/O and parsing: keep it off the UI thread.
+    pub fn code_map(&self) -> Result<CodeMap> {
+        CodeMap::build(&self.vcs)
     }
 
     /// Turn a user- or agent-supplied path into a repository path.

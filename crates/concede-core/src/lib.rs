@@ -8,8 +8,12 @@
 //! [`Capture`]s are raw changes seen by editor hooks (ADR 0007). [`Store`] reads and
 //! writes them; [`Log`] answers questions about them. [`Concede`] is the entry point
 //! that ties them to version control through a [`ChangeStore`] (ADR 0006).
+//!
+//! [`CodeMap`] is the structure index behind the Code Map (ADR 0013): namespaces,
+//! types and members parsed with tree-sitter.
 
 pub mod change_store;
+pub mod code_map;
 mod concede;
 pub mod error;
 pub mod git;
@@ -23,6 +27,7 @@ pub mod store;
 mod validate;
 
 pub use change_store::ChangeStore;
+pub use code_map::{CodeMap, Language, Location, MapNode, MapProblem, NodeKind};
 pub use concede::{
     Concede, FileRef, LinkOutcome, MappedHunk, NewCapture, NewDecision, ReviewOutcome, Target,
     UNCONFIGURED_RULE, Why, WhyEntry, WhyRecord,
