@@ -47,6 +47,13 @@ pub enum Command {
         json: bool,
     },
 
+    /// Show the code structure: namespaces, types and members (C# for now).
+    Map {
+        /// Print JSON instead of text.
+        #[arg(long)]
+        json: bool,
+    },
+
     /// Approve or reject a decision, or an unexplained change.
     Review {
         /// Decision or capture id; a unique prefix is enough.

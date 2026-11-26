@@ -5,8 +5,8 @@ use std::collections::BTreeSet;
 use anyhow::Result;
 use chrono::{DateTime, Local, Utc};
 use concede_core::{
-    Capture, Decision, DecisionState, LinkOutcome, Log, MappedHunk, Mapping, ReviewStatus, Story,
-    StoryKey, StoryStatus, Why, WhyRecord,
+    Capture, CodeMap, Decision, DecisionState, LinkOutcome, Log, MapNode, MappedHunk, Mapping,
+    ReviewStatus, Story, StoryKey, StoryStatus, Why, WhyRecord,
 };
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -372,6 +372,61 @@ pub fn print_stories(log: &Log) {
     }
     println!();
     println!("Review with: concede review <id> --approve   (or --reject --note \"...\")");
+}
+
+// ---------------------------------------------------------------------------------------
+// Code map
+// ---------------------------------------------------------------------------------------
+
+/// Where a node is declared: `path:lines`, just `:lines` when it's in the same single
+/// file as its parent, or `N files` for merged namespaces and partial types.
+fn map_location_label(node: &MapNode, parent_path: Option<&str>) -> String {
+    match node.locations.as_slice() {
+        [] => String::new(),
+        [only] if Some(only.path.as_str()) == parent_path => format!(":{}", only.lines),
+        [only] => format!("{}:{}", only.path, only.lines),
+        many => {
+            let files: BTreeSet<&str> = many.iter().map(|l| l.path.as_str()).collect();
+            if files.len() == 1 {
+                let lines: Vec<String> = many.iter().map(|l| l.lines.to_string()).collect();
+                format!("{}:{}", many[0].path, lines.join(","))
+            } else {
+                format!("{} files", files.len())
+            }
+        }
+    }
+}
+
+fn print_map_node(node: &MapNode, depth: usize, parent_path: Option<&str>) {
+    let indent = "  ".repeat(depth + 1);
+    let head = format!("{indent}{} {}", node.kind.label(), node.name);
+    println!("{head:<56} {}", map_location_label(node, parent_path));
+    let own_path = match node.locations.as_slice() {
+        [only] => Some(only.path.as_str()),
+        _ => None,
+    };
+    for child in &node.children {
+        print_map_node(child, depth + 1, own_path);
+    }
+}
+
+pub fn print_map(map: &CodeMap) {
+    if map.roots.is_empty() {
+        println!("No supported source files found (the map reads C# for now).");
+        return;
+    }
+    let count = |pred: fn(&MapNode) -> bool| map.nodes().filter(|n| pred(n)).count();
+    println!(
+        "Code map: {} files, {} namespaces, {} types, {} members",
+        map.files.len(),
+        count(|n| n.kind.is_namespace()),
+        count(|n| n.kind.is_type()),
+        count(|n| n.kind.is_member()),
+    );
+    for root in &map.roots {
+        println!();
+        print_map_node(root, 0, None);
+    }
 }
 
 fn story_status_json(status: StoryStatus) -> &'static str {

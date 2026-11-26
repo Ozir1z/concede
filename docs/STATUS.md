@@ -115,5 +115,13 @@ ADR 0012):
 - Criticality, version-control-by-story and the agent loop remain on the roadmap
   after the map (ADR 0012).
 
-Likely new dependency: `tree-sitter` + `tree-sitter-c-sharp` (to be agreed per the
-working rules before adding).
+Progress:
+
+- **Step 1 — structure index (core) ✅** (ADR 0013): `CodeMap` built with tree-sitter
+  (`tree-sitter` 0.27 + `tree-sitter-c-sharp` 0.24): namespaces → types → members with
+  file + line spans, namespaces and partial types merged across files, deterministic
+  order, syntax errors mapped partly. Files come from the new `ChangeStore::files()`
+  (tracked + untracked, not ignored). `concede map [--json]` prints it.
+- Step 2 — map rendering (the new home) ⏳
+- Step 3 — change heat overlay
+- Step 4 — one-key zoom into code

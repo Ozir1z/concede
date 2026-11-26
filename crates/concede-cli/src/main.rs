@@ -72,6 +72,18 @@ fn run(cli: Cli) -> Result<()> {
                 Ok(())
             }
         }
+        Command::Map { json } => {
+            let map = concede.code_map()?;
+            for problem in &map.problems {
+                eprintln!("warning: {}: {}", problem.path, problem.message);
+            }
+            if json {
+                output::print_json(&map)
+            } else {
+                output::print_map(&map);
+                Ok(())
+            }
+        }
         Command::Review {
             id,
             approve,
