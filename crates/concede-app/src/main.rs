@@ -16,15 +16,24 @@
 //! - step 3: the inbox is grouped into change stories (by recorded intent, falling
 //!   back to session), each with an aggregate-status chip, and the whole story can
 //!   be approved or rejected in one key. See ADR 0011.
+//!
+//! Phase 4:
+//! - step 2: the Code Map is the home view — the repository's structure as nested
+//!   regions, read on a background task, with tree-following keyboard navigation;
+//!   `v` toggles to the story inbox and back. See ADR 0014 and `map_view`.
 
+mod map_view;
+
+use std::cell::Cell;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Local, Utc};
 use concede_core::{
-    ChangeStore, Concede, Decision, MappedHunk, Mapping, PRODUCT_NAME, ReviewStatus, Story,
-    StoryKey, StoryStatus, WhyRecord,
+    ChangeStore, Concede, Decision, MapStep, MappedHunk, Mapping, PRODUCT_NAME, ReviewStatus,
+    Story, StoryKey, StoryStatus, WhyRecord,
 };
 use gpui::{
     App, Bounds, Context, FocusHandle, KeyBinding, KeyDownEvent, MouseButton, MouseDownEvent,
@@ -48,9 +57,17 @@ actions!(
         EnterCode,
         ExitCode,
         Save,
-        Paste
+        Paste,
+        ToggleView
     ]
 );
+
+/// Which top-level view is showing: the Code Map (home) or the story inbox.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum View {
+    Map,
+    Stories,
+}
 
 /// Which area the keyboard drives: moving the selection, scrolling the detail, or
 /// editing the file in code mode.
@@ -78,7 +95,7 @@ struct KeyConfig {
 ///   bind <action> = <keystroke>     e.g. `bind approve = shift-y`
 /// Actions: select_next, select_prev, focus_detail, focus_list, approve, reject,
 /// approve_story, reject_story (review the whole story), code (enter code mode),
-/// save (write the file in code mode).
+/// save (write the file in code mode), toggle_view (map ⇄ stories).
 fn load_key_config() -> KeyConfig {
     let path = std::env::var_os("CONCEDE_KEYS")
         .map(PathBuf::from)
@@ -134,6 +151,9 @@ fn key_bindings(config: &KeyConfig) -> Vec<KeyBinding> {
             KeyBinding::new("shift-a", ApproveStory, CONTEXT),
             KeyBinding::new("shift-r", RejectStory, CONTEXT),
             KeyBinding::new("c", EnterCode, CONTEXT),
+            KeyBinding::new("v", ToggleView, CONTEXT),
+            KeyBinding::new("right", FocusDetail, CONTEXT),
+            KeyBinding::new("left", FocusList, CONTEXT),
         ]
     } else {
         vec![
@@ -146,6 +166,9 @@ fn key_bindings(config: &KeyConfig) -> Vec<KeyBinding> {
             KeyBinding::new("ctrl-a", ApproveStory, CONTEXT),
             KeyBinding::new("ctrl-r", RejectStory, CONTEXT),
             KeyBinding::new("c", EnterCode, CONTEXT),
+            KeyBinding::new("v", ToggleView, CONTEXT),
+            KeyBinding::new("right", FocusDetail, CONTEXT),
+            KeyBinding::new("left", FocusList, CONTEXT),
         ]
     };
 
@@ -174,6 +197,7 @@ fn key_bindings(config: &KeyConfig) -> Vec<KeyBinding> {
             "reject_story" => KeyBinding::new(key, RejectStory, CONTEXT),
             "code" => KeyBinding::new(key, EnterCode, CONTEXT),
             "save" => KeyBinding::new(key, Save, CODE),
+            "toggle_view" => KeyBinding::new(key, ToggleView, CONTEXT),
             _ => continue,
         };
         binds.push(bind);
@@ -831,6 +855,16 @@ struct ConcedeRoot {
     primed: bool,
     /// Frame-time instrumentation: warns when a render build exceeds the budget.
     frame_stats: FrameStats,
+    /// Which top-level view is showing (the map is home).
+    view: View,
+    /// The Code Map, read on a background task (ADR 0014).
+    map: map_view::MapState,
+    /// The selected map node, as child indices from the roots.
+    map_selected: Vec<usize>,
+    map_scroll: ScrollHandle,
+    /// Set when the map selection moves by keyboard; the selected node scrolls
+    /// itself into view after the next layout and clears it.
+    map_reveal: Rc<Cell<bool>>,
 }
 
 impl ConcedeRoot {
@@ -853,7 +887,46 @@ impl ConcedeRoot {
             drag: None,
             primed: false,
             frame_stats: FrameStats::from_env(),
+            view: View::Map,
+            map: map_view::MapState::Loading,
+            map_selected: Vec::new(),
+            map_scroll: ScrollHandle::new(),
+            map_reveal: Rc::new(Cell::new(false)),
         }
+    }
+
+    /// Read the Code Map on the background executor and swap it in when done, so
+    /// opening even a large repository never blocks a frame (ADR 0014).
+    ///
+    /// Rust note: `cx.spawn` runs an async block on the UI thread that may `await`
+    /// background work; it holds only a *weak* handle to the view (`this`), so a
+    /// closed window doesn't keep the view alive, and `update` fails harmlessly.
+    fn start_map_load(&mut self, cx: &mut Context<Self>) {
+        self.map = map_view::MapState::Loading;
+        let root = self.root.clone();
+        cx.spawn(async move |this, cx| {
+            let started = Instant::now();
+            let map = cx
+                .background_executor()
+                .spawn(async move { map_view::load_map(&root) })
+                .await;
+            if std::env::var_os("CONCEDE_FRAME_TRACE").is_some() {
+                eprintln!(
+                    "concede: code map read in {:.1}ms",
+                    millis(started.elapsed())
+                );
+            }
+            let _ = this.update(cx, |this, cx| {
+                this.map_selected = match &map {
+                    map_view::MapState::Ready(m) if !m.roots.is_empty() => vec![0],
+                    _ => Vec::new(),
+                };
+                this.map = map;
+                this.primed = false;
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     /// Reset the per-file scroll handles and the detail scroll when the selection
@@ -1133,6 +1206,12 @@ impl Render for ConcedeRoot {
 
         let hint = if self.code.is_some() {
             "editing · type to change · ⌘S save · esc discard & back"
+        } else if self.view == View::Map {
+            if self.vim {
+                "j/k sibling · l into · h out · v stories"
+            } else {
+                "↑/↓ sibling · →/enter into · ←/esc out · v stories"
+            }
         } else if self.vim {
             "j/k move · l detail · h list · a/r review · ⇧A/⇧R story · c edit"
         } else {
@@ -1152,16 +1231,20 @@ impl Render for ConcedeRoot {
                     .text_color(rgb(TEXT))
                     .child(self.title.clone()),
             )
-            .child(div().text_sm().text_color(rgb(MUTED)).child(format!(
-                "{} unreviewed · {} unexplained",
-                self.data.total(),
-                self.data.unexplained
-            )))
+            .child(self.view_tabs(cx))
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(rgb(MUTED))
+                    .child(self.header_counts()),
+            )
             .child(div().flex_1())
             .child(div().text_sm().text_color(rgb(FAINT)).child(hint));
 
         let body = if self.code.is_some() {
             self.code_pane(cx)
+        } else if self.view == View::Map {
+            self.map_pane(cx)
         } else if let Some(message) = &self.data.message {
             centered_message(message.clone())
         } else if self.data.total() == 0 {
@@ -1187,40 +1270,72 @@ impl Render for ConcedeRoot {
         let root = div()
             .track_focus(&self.focus)
             .key_context(key_context)
+            // In the map, the same move/focus actions walk the structure tree:
+            // next/prev sibling, into the first child, out to the parent.
             .on_action(cx.listener(|this, _: &SelectNext, _window, cx| {
-                this.select_next();
+                match this.view {
+                    View::Map => this.map_step(MapStep::Next),
+                    View::Stories => this.select_next(),
+                }
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &SelectPrev, _window, cx| {
-                this.select_prev();
+                match this.view {
+                    View::Map => this.map_step(MapStep::Prev),
+                    View::Stories => this.select_prev(),
+                }
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &FocusDetail, _window, cx| {
-                this.focus_area = FocusArea::Detail;
+                match this.view {
+                    View::Map => this.map_step(MapStep::Into),
+                    View::Stories => this.focus_area = FocusArea::Detail,
+                }
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &FocusList, _window, cx| {
-                this.focus_area = FocusArea::List;
+                match this.view {
+                    View::Map => this.map_step(MapStep::Out),
+                    View::Stories => this.focus_area = FocusArea::List,
+                }
                 cx.notify();
             }))
-            .on_action(cx.listener(|this, _: &Approve, _window, cx| {
-                this.review(ReviewStatus::Approved);
+            .on_action(cx.listener(|this, _: &ToggleView, _window, cx| {
+                this.view = match this.view {
+                    View::Map => View::Stories,
+                    View::Stories => View::Map,
+                };
+                this.primed = false;
                 cx.notify();
+            }))
+            // Review and code mode belong to the story inbox for now; zooming from a
+            // map node into its code is Phase 4 step 4.
+            .on_action(cx.listener(|this, _: &Approve, _window, cx| {
+                if this.view == View::Stories {
+                    this.review(ReviewStatus::Approved);
+                    cx.notify();
+                }
             }))
             .on_action(cx.listener(|this, _: &Reject, _window, cx| {
-                this.review(ReviewStatus::Rejected);
-                cx.notify();
+                if this.view == View::Stories {
+                    this.review(ReviewStatus::Rejected);
+                    cx.notify();
+                }
             }))
             .on_action(cx.listener(|this, _: &ApproveStory, _window, cx| {
-                this.review_story(ReviewStatus::Approved);
-                cx.notify();
+                if this.view == View::Stories {
+                    this.review_story(ReviewStatus::Approved);
+                    cx.notify();
+                }
             }))
             .on_action(cx.listener(|this, _: &RejectStory, _window, cx| {
-                this.review_story(ReviewStatus::Rejected);
-                cx.notify();
+                if this.view == View::Stories {
+                    this.review_story(ReviewStatus::Rejected);
+                    cx.notify();
+                }
             }))
             .on_action(cx.listener(|this, _: &EnterCode, window, cx| {
-                if this.enter_code() {
+                if this.view == View::Stories && this.enter_code() {
                     window.focus(&this.code_focus, cx);
                     cx.notify();
                 }
@@ -1286,6 +1401,51 @@ impl Render for ConcedeRoot {
 }
 
 impl ConcedeRoot {
+    /// The view switcher in the header: `Map  Stories`, the active one accented.
+    fn view_tabs(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let tab = |label: &'static str, view: View, cx: &mut Context<Self>| {
+            let active = self.view == view;
+            div()
+                .id(label)
+                .px_2()
+                .py_0p5()
+                .rounded_md()
+                .text_sm()
+                .cursor_pointer()
+                .text_color(rgb(if active { TEXT } else { FAINT }))
+                .when(active, |d| d.bg(rgb(ROW_SELECTED)))
+                .when(!active, |d| d.hover(|s| s.bg(rgb(ROW_HOVER))))
+                .on_click(cx.listener(move |this, _ev, _window, cx| {
+                    this.view = view;
+                    this.primed = false;
+                    cx.notify();
+                }))
+                .child(label)
+        };
+        div()
+            .flex()
+            .gap_1()
+            .child(tab("Map", View::Map, cx))
+            .child(tab("Stories", View::Stories, cx))
+            .into_any_element()
+    }
+
+    /// The header's summary for the current view.
+    fn header_counts(&self) -> String {
+        match (self.view, &self.map) {
+            (View::Map, map_view::MapState::Ready(map)) => {
+                let types = map.nodes().filter(|n| n.kind.is_type()).count();
+                format!("{} files · {types} types", map.files.len())
+            }
+            (View::Map, _) => String::new(),
+            (View::Stories, _) => format!(
+                "{} unreviewed · {} unexplained",
+                self.data.total(),
+                self.data.unexplained
+            ),
+        }
+    }
+
     /// The scrollable, grouped list of unreviewed decisions (left pane).
     fn inbox_list(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
         let selected = self.selected;
@@ -1866,7 +2026,11 @@ fn main() {
         // clear message is the right outcome here.
         let vim = key_config.vim;
         cx.open_window(options, |_, cx| {
-            cx.new(|cx| ConcedeRoot::new(root, data, vim, cx))
+            cx.new(|cx| {
+                let mut view = ConcedeRoot::new(root, data, vim, cx);
+                view.start_map_load(cx);
+                view
+            })
         })
         .expect("failed to open the main window");
         cx.activate(true);

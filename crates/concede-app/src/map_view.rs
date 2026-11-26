@@ -1,0 +1,632 @@
+//! The Code Map view (Phase 4, ADR 0014): the repository's structure drawn as nested
+//! regions — namespaces containing type cards containing member rows — laid out by
+//! flexbox, so positions are deterministic and the layout costs us no geometry code.
+//!
+//! The map is built from `concede_core::CodeMap` on a background task (see
+//! `ConcedeRoot::start_map_load`); this module only renders it and moves the
+//! selection, which is a path of child indices (`CodeMap::step` does the moving).
+
+use std::cell::Cell;
+use std::path::Path;
+use std::rc::Rc;
+
+use concede_core::{CodeMap, Concede, MapNode, MapStep, NodeKind};
+use gpui::{AnyElement, Context, ScrollHandle, canvas, div, point, prelude::*, px, rgb};
+
+use crate::{
+    ACCENT, ConcedeRoot, DIVIDER, FAINT, MUTED, PANEL, ROW_HOVER, ROW_SELECTED, TEXT,
+    centered_message, vertical_scrollbar,
+};
+
+/// Where the map is in its lifecycle: read in the background, then shown.
+#[derive(Debug)]
+pub(crate) enum MapState {
+    Loading,
+    Ready(CodeMap),
+    Failed(String),
+}
+
+/// Build the map for the repository containing `root`. Blocking (file I/O and
+/// parsing): run it on the background executor, never on the UI thread.
+pub(crate) fn load_map(root: &Path) -> MapState {
+    match Concede::discover(root).and_then(|concede| concede.code_map()) {
+        Ok(map) => MapState::Ready(map),
+        Err(error) => MapState::Failed(format!("Couldn't read the code structure: {error}")),
+    }
+}
+
+/// Cards with more members than this collapse, unless the selection is inside them.
+const COLLAPSE_OVER: usize = 12;
+/// How many members a collapsed card still shows.
+const COLLAPSED_SHOW: usize = 8;
+const CARD_WIDTH: f32 = 290.0;
+/// Above this many nodes in total, namespaces without the selection draw their types
+/// as compact chips (semantic zoom), keeping a big map's frame inside the budget. A
+/// full card costs ~10 elements per member; a chip costs ~3 in all.
+const DETAIL_BUDGET: usize = 600;
+const ROW_HEIGHT: f32 = 22.0;
+
+// Kind colours: types get distinct hues so a region's make-up reads at a glance;
+// members stay quieter.
+const NAMESPACE_BG: u32 = 0x222227;
+const SECTION_ACTIVE: u32 = 0x3d4766;
+const CARD_ACTIVE: u32 = 0x4a5578;
+const SIZE_BAR: u32 = 0x45454e;
+
+fn kind_color(kind: NodeKind) -> u32 {
+    match kind {
+        NodeKind::Namespace => ACCENT,
+        NodeKind::Class => 0x8ab4ff,
+        NodeKind::Interface => 0x6fd3b8,
+        NodeKind::Struct => 0xc3a6ff,
+        NodeKind::Record => 0xe8c46a,
+        NodeKind::Enum => 0xf0a070,
+        NodeKind::Delegate => 0xb0b0b8,
+        NodeKind::Method | NodeKind::Constructor | NodeKind::Destructor | NodeKind::Operator => {
+            0xd8c887
+        }
+        NodeKind::Property | NodeKind::Indexer => 0x9cc6e8,
+        NodeKind::Field | NodeKind::EnumMember => 0xa8a8b0,
+        NodeKind::Event => 0xe0a0c8,
+    }
+}
+
+/// A one- or two-character badge for a node kind.
+fn kind_glyph(kind: NodeKind) -> &'static str {
+    match kind {
+        NodeKind::Namespace => "N",
+        NodeKind::Class => "C",
+        NodeKind::Interface => "I",
+        NodeKind::Struct => "S",
+        NodeKind::Record => "R",
+        NodeKind::Enum => "E",
+        NodeKind::Delegate => "D",
+        NodeKind::Method => "m",
+        NodeKind::Constructor => "new",
+        NodeKind::Destructor => "~",
+        NodeKind::Operator => "op",
+        NodeKind::Property => "p",
+        NodeKind::Indexer => "[]",
+        NodeKind::Field => "f",
+        NodeKind::EnumMember => "·",
+        NodeKind::Event => "e",
+    }
+}
+
+/// Total declared lines over all of a node's locations.
+fn node_lines(node: &MapNode) -> u32 {
+    node.locations
+        .iter()
+        .map(|l| l.lines.end - l.lines.start + 1)
+        .sum()
+}
+
+/// Width of a member's size bar: grows with its line count, sub-linearly so a
+/// 200-line method doesn't drown out everything else.
+fn size_bar_width(lines: u32) -> f32 {
+    ((lines as f32).sqrt() * 7.0).min(56.0)
+}
+
+/// `path:lines` for a node's first location, plus how many more it has.
+pub(crate) fn location_label(node: &MapNode) -> String {
+    match node.locations.as_slice() {
+        [] => String::new(),
+        [only] => format!("{}:{}", only.path, only.lines),
+        [first, rest @ ..] => format!("{}:{}  (+{} more)", first.path, first.lines, rest.len()),
+    }
+}
+
+/// Whether `inner` is `outer` or inside it.
+fn is_within(inner: &[usize], outer: &[usize]) -> bool {
+    inner.starts_with(outer)
+}
+
+/// Per-render bookkeeping: hands out unique element ids, and knows the selection.
+struct Painter<'a> {
+    selected: &'a [usize],
+    /// Whether namespaces away from the selection are drawn compactly.
+    compact: bool,
+    next_id: usize,
+    scroll: &'a ScrollHandle,
+    reveal: &'a Rc<Cell<bool>>,
+}
+
+impl Painter<'_> {
+    fn id(&mut self) -> usize {
+        self.next_id += 1;
+        self.next_id
+    }
+
+    /// An invisible element filling the selected node that, right after layout,
+    /// scrolls the map so the node is in view — but only once per selection change
+    /// (`reveal`), so it never fights the user's own scrolling.
+    fn reveal_marker(&self) -> AnyElement {
+        let handle = self.scroll.clone();
+        let reveal = self.reveal.clone();
+        canvas(
+            move |bounds, window, _cx| {
+                if !reveal.replace(false) {
+                    return;
+                }
+                let viewport = handle.bounds();
+                let view_top = f32::from(viewport.origin.y);
+                let view_bottom = view_top + f32::from(viewport.size.height);
+                let top = f32::from(bounds.origin.y);
+                let bottom = top + f32::from(bounds.size.height);
+                const MARGIN: f32 = 24.0;
+                let delta = if top < view_top + MARGIN {
+                    top - (view_top + MARGIN)
+                } else if bottom > view_bottom - MARGIN {
+                    // Scroll down, but never so far that the top leaves the view.
+                    (bottom - (view_bottom - MARGIN)).min(top - (view_top + MARGIN))
+                } else {
+                    0.0
+                };
+                if delta.abs() > 0.5 {
+                    let max = f32::from(handle.max_offset().y);
+                    let scrolled = (-f32::from(handle.offset().y) + delta).clamp(0.0, max);
+                    handle.set_offset(point(handle.offset().x, px(-scrolled)));
+                    window.refresh();
+                }
+            },
+            |_, _, _, _| {},
+        )
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full()
+        .into_any_element()
+    }
+}
+
+impl ConcedeRoot {
+    /// Move the map selection one step through the tree.
+    pub(crate) fn map_step(&mut self, step: MapStep) {
+        if let MapState::Ready(map) = &self.map
+            && let Some(path) = map.step(&self.map_selected, step)
+        {
+            self.map_selected = path;
+            self.map_reveal.set(true);
+        }
+    }
+
+    /// Select the node at `path` (a mouse click).
+    fn map_select(&mut self, path: Vec<usize>) {
+        self.map_selected = path;
+    }
+
+    /// The map view's body: loading/empty states, or the map plus a breadcrumb bar.
+    pub(crate) fn map_pane(&self, cx: &mut Context<Self>) -> AnyElement {
+        let map = match &self.map {
+            MapState::Loading => {
+                return centered_message("Reading the code structure…".to_owned());
+            }
+            MapState::Failed(message) => return centered_message(message.clone()),
+            MapState::Ready(map) if map.roots.is_empty() => {
+                return centered_message(
+                    "No C# files found here. The Code Map reads C# for now.".to_owned(),
+                );
+            }
+            MapState::Ready(map) => map,
+        };
+
+        let mut painter = Painter {
+            selected: &self.map_selected,
+            compact: map.nodes().nth(DETAIL_BUDGET).is_some(),
+            next_id: 0,
+            scroll: &self.map_scroll,
+            reveal: &self.map_reveal,
+        };
+
+        // Namespaces each get a region; types declared outside any namespace share
+        // one "global" region at the end. Roots keep their indices for navigation.
+        let mut sections: Vec<AnyElement> = Vec::new();
+        let mut global: Vec<AnyElement> = Vec::new();
+        for (index, root) in map.roots.iter().enumerate() {
+            if root.kind.is_namespace() {
+                sections.push(self.namespace_section(root, vec![index], &mut painter, cx));
+            } else {
+                global.push(self.type_card(root, vec![index], false, &mut painter, cx));
+            }
+        }
+        if !global.is_empty() {
+            sections.push(section_frame(
+                false,
+                div()
+                    .px_2()
+                    .text_color(rgb(MUTED))
+                    .child("global namespace")
+                    .into_any_element(),
+                global,
+            ));
+        }
+
+        let scroll = div()
+            .id("map-scroll")
+            .flex()
+            .flex_col()
+            .size_full()
+            .gap_4()
+            .p_4()
+            .overflow_y_scroll()
+            .track_scroll(&self.map_scroll)
+            .on_scroll(cx.listener(|_this, _ev, _window, cx| cx.notify()))
+            .children(sections);
+
+        div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .child(
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .child(scroll)
+                    .children(vertical_scrollbar(&self.map_scroll, cx)),
+            )
+            .child(self.map_breadcrumb(map))
+            .into_any_element()
+    }
+
+    /// The bottom bar: where the selection is (namespace › type › member) and its
+    /// declaration site.
+    fn map_breadcrumb(&self, map: &CodeMap) -> AnyElement {
+        let trail = map.ancestry(&self.map_selected);
+        let mut bar = div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .px_4()
+            .py_2()
+            .border_t_1()
+            .border_color(rgb(DIVIDER))
+            .text_sm();
+        for (i, node) in trail.iter().enumerate() {
+            if i > 0 {
+                bar = bar.child(div().text_color(rgb(FAINT)).child("›"));
+            }
+            let last = i + 1 == trail.len();
+            bar = bar.child(
+                div()
+                    .text_color(rgb(if last { TEXT } else { MUTED }))
+                    .child(node.name.clone()),
+            );
+        }
+        if let Some(node) = trail.last() {
+            bar = bar
+                .child(div().text_color(rgb(FAINT)).child(node.kind.label()))
+                .child(div().flex_1())
+                .child(div().text_color(rgb(MUTED)).child(location_label(node)));
+        }
+        bar.into_any_element()
+    }
+
+    fn namespace_section(
+        &self,
+        node: &MapNode,
+        path: Vec<usize>,
+        painter: &mut Painter,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let selected = painter.selected == path.as_slice();
+        let active = is_within(painter.selected, &path);
+        let types = node.children.iter().filter(|c| c.kind.is_type()).count();
+        let files: std::collections::BTreeSet<&str> =
+            node.locations.iter().map(|l| l.path.as_str()).collect();
+        let summary = format!(
+            "{types} type{} · {} file{}",
+            if types == 1 { "" } else { "s" },
+            files.len(),
+            if files.len() == 1 { "" } else { "s" },
+        );
+
+        let click_path = path.clone();
+        let header = div()
+            .id(("map-node", painter.id()))
+            .relative()
+            .flex()
+            .items_baseline()
+            .gap_2()
+            .px_2()
+            .py_1()
+            .rounded_md()
+            .cursor_pointer()
+            .when(selected, |d| d.bg(rgb(ROW_SELECTED)))
+            .when(!selected, |d| d.hover(|s| s.bg(rgb(ROW_HOVER))))
+            .on_click(cx.listener(move |this, _ev, _window, cx| {
+                this.map_select(click_path.clone());
+                cx.notify();
+            }))
+            .child(
+                div()
+                    .text_color(rgb(kind_color(NodeKind::Namespace)))
+                    .text_sm()
+                    .child("namespace"),
+            )
+            .child(div().text_lg().child(node.name.clone()))
+            .child(div().text_sm().text_color(rgb(FAINT)).child(summary))
+            .when(selected, |d| d.child(painter.reveal_marker()));
+
+        let compact = painter.compact && !active;
+        let cards = node
+            .children
+            .iter()
+            .enumerate()
+            .map(|(i, child)| {
+                let mut child_path = path.clone();
+                child_path.push(i);
+                if compact {
+                    self.type_chip(child, child_path, painter, cx)
+                } else {
+                    self.type_card(child, child_path, false, painter, cx)
+                }
+            })
+            .collect();
+
+        section_frame(active, header.into_any_element(), cards)
+    }
+
+    /// A type as a card: a header (kind badge, name, size) and its members, with
+    /// nested types drawn as cards inside it.
+    fn type_card(
+        &self,
+        node: &MapNode,
+        path: Vec<usize>,
+        nested: bool,
+        painter: &mut Painter,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let selected = painter.selected == path.as_slice();
+        let active = is_within(painter.selected, &path);
+        let color = kind_color(node.kind);
+
+        let click_path = path.clone();
+        let header = div()
+            .id(("map-node", painter.id()))
+            .relative()
+            .flex()
+            .items_center()
+            .gap_2()
+            .px_2()
+            .py_1()
+            .rounded_t_md()
+            .cursor_pointer()
+            .when(selected, |d| d.bg(rgb(ROW_SELECTED)))
+            .when(!selected, |d| d.hover(|s| s.bg(rgb(ROW_HOVER))))
+            .on_click(cx.listener(move |this, _ev, _window, cx| {
+                this.map_select(click_path.clone());
+                cx.notify();
+            }))
+            .child(badge(kind_glyph(node.kind), color))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_color(rgb(TEXT))
+                    .child(node.name.clone()),
+            )
+            .when(node.locations.len() > 1, |d| {
+                d.child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(FAINT))
+                        .child(format!("{} parts", node.locations.len())),
+                )
+            })
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(FAINT))
+                    .child(format!("{}L", node_lines(node))),
+            )
+            .when(selected, |d| d.child(painter.reveal_marker()));
+
+        // Collapse long cards unless the selection is inside them.
+        let members = node.children.len();
+        let collapse = members > COLLAPSE_OVER && !active;
+        let shown = if collapse { COLLAPSED_SHOW } else { members };
+
+        let mut body = div().flex().flex_col().py_1();
+        for (i, child) in node.children.iter().enumerate().take(shown) {
+            let mut child_path = path.clone();
+            child_path.push(i);
+            body = body.child(if child.kind.is_type() {
+                div()
+                    .px_1()
+                    .py_1()
+                    .child(self.type_card(child, child_path, true, painter, cx))
+                    .into_any_element()
+            } else {
+                self.member_row(child, child_path, painter, cx)
+            });
+        }
+        if collapse {
+            body = body.child(
+                div()
+                    .px_2()
+                    .h(px(ROW_HEIGHT))
+                    .flex()
+                    .items_center()
+                    .text_xs()
+                    .text_color(rgb(FAINT))
+                    .child(format!("+{} more", members - shown)),
+            );
+        }
+
+        div()
+            .flex()
+            .flex_col()
+            .when(nested, |d| d.w_full())
+            .when(!nested, |d| d.w(px(CARD_WIDTH)))
+            .rounded_md()
+            .bg(rgb(PANEL))
+            .border_1()
+            .border_color(rgb(if selected {
+                ACCENT
+            } else if active {
+                CARD_ACTIVE
+            } else {
+                DIVIDER
+            }))
+            .child(header)
+            .when(members > 0, |d| {
+                d.child(div().h(px(1.0)).bg(rgb(DIVIDER))).child(body)
+            })
+            .into_any_element()
+    }
+
+    /// A type zoomed out: badge, name and member count, for namespaces away from the
+    /// selection on a big map. Selecting inside the namespace expands it to cards.
+    fn type_chip(
+        &self,
+        node: &MapNode,
+        path: Vec<usize>,
+        painter: &mut Painter,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let click_path = path;
+        div()
+            .id(("map-node", painter.id()))
+            .flex()
+            .items_center()
+            .gap_2()
+            .px_2()
+            .py_0p5()
+            .rounded_md()
+            .bg(rgb(PANEL))
+            .border_1()
+            .border_color(rgb(DIVIDER))
+            .cursor_pointer()
+            .hover(|s| s.bg(rgb(ROW_HOVER)))
+            .on_click(cx.listener(move |this, _ev, _window, cx| {
+                this.map_select(click_path.clone());
+                cx.notify();
+            }))
+            .child(badge(kind_glyph(node.kind), kind_color(node.kind)))
+            .child(div().text_sm().text_color(rgb(MUTED)).child(format!(
+                "{}  {}",
+                node.name,
+                node.children.len()
+            )))
+            .into_any_element()
+    }
+
+    fn member_row(
+        &self,
+        node: &MapNode,
+        path: Vec<usize>,
+        painter: &mut Painter,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let selected = painter.selected == path.as_slice();
+        let click_path = path;
+        div()
+            .id(("map-node", painter.id()))
+            .relative()
+            .flex()
+            .items_center()
+            .gap_2()
+            .px_2()
+            .h(px(ROW_HEIGHT))
+            .text_sm()
+            .cursor_pointer()
+            .when(selected, |d| d.bg(rgb(ROW_SELECTED)))
+            .when(!selected, |d| d.hover(|s| s.bg(rgb(ROW_HOVER))))
+            .on_click(cx.listener(move |this, _ev, _window, cx| {
+                this.map_select(click_path.clone());
+                cx.notify();
+            }))
+            .child(
+                div()
+                    .w(px(26.0))
+                    .flex_none()
+                    .text_xs()
+                    .text_color(rgb(kind_color(node.kind)))
+                    .child(kind_glyph(node.kind)),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_color(rgb(if selected { TEXT } else { MUTED }))
+                    .child(node.name.clone()),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .h(px(3.0))
+                    .w(px(size_bar_width(node_lines(node))))
+                    .rounded_full()
+                    .bg(rgb(SIZE_BAR)),
+            )
+            .when(selected, |d| d.child(painter.reveal_marker()))
+            .into_any_element()
+    }
+}
+
+/// A namespace-level region: a header above a wrapping grid of cards.
+fn section_frame(active: bool, header: AnyElement, cards: Vec<AnyElement>) -> AnyElement {
+    div()
+        .flex()
+        .flex_col()
+        .gap_2()
+        .p_3()
+        .rounded_lg()
+        .bg(rgb(NAMESPACE_BG))
+        .border_1()
+        .border_color(rgb(if active { SECTION_ACTIVE } else { DIVIDER }))
+        .child(header)
+        .child(
+            div()
+                .flex()
+                .flex_wrap()
+                .items_start()
+                .gap_3()
+                .children(cards),
+        )
+        .into_any_element()
+}
+
+/// A small coloured badge holding a kind glyph.
+fn badge(glyph: &'static str, color: u32) -> AnyElement {
+    div()
+        .flex_none()
+        .min_w(px(18.0))
+        .h(px(18.0))
+        .px_1()
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded_sm()
+        .border_1()
+        .border_color(rgb(color))
+        .text_xs()
+        .text_color(rgb(color))
+        .child(glyph)
+        .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn size_bar_grows_sublinearly_and_caps() {
+        assert!(size_bar_width(1) < size_bar_width(4));
+        // sqrt: 16x the lines is 4x the width.
+        assert_eq!(size_bar_width(16), 4.0 * size_bar_width(1));
+        assert_eq!(size_bar_width(10_000), 56.0);
+    }
+
+    #[test]
+    fn within_means_same_or_descendant() {
+        assert!(is_within(&[0, 1, 2], &[0, 1]));
+        assert!(is_within(&[0, 1], &[0, 1]));
+        assert!(!is_within(&[0], &[0, 1]));
+        assert!(!is_within(&[1, 0], &[0]));
+    }
+}

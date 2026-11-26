@@ -122,6 +122,9 @@ Progress:
   file + line spans, namespaces and partial types merged across files, deterministic
   order, syntax errors mapped partly. Files come from the new `ChangeStore::files()`
   (tracked + untracked, not ignored). `concede map [--json]` prints it.
-- Step 2 — map rendering (the new home) ⏳
+- **Step 2 — map rendering (the new home) ✅** (ADR 0014): the map is the app's home —
+  namespaces as regions, types as cards, members as rows; read on a background task;
+  tree navigation (`j/k` sibling, `l` into, `h` out; arrows too) via `CodeMap::step`;
+  `v` toggles to the story inbox; semantic zoom keeps big maps in budget.
 - Step 3 — change heat overlay
 - Step 4 — one-key zoom into code
