@@ -97,6 +97,28 @@ impl ChangeStore for GitCli {
             .filter(|name| !name.trim().is_empty()))
     }
 
+    fn files(&self) -> Result<Vec<RepoPath>> {
+        // -z: NUL-separated, unquoted paths. A tracked file deleted from the work tree is
+        // still listed by --cached, so keep only paths that exist on disk.
+        let out = self.git([
+            "ls-files",
+            "-z",
+            "--cached",
+            "--others",
+            "--exclude-standard",
+            "--deduplicate",
+        ])?;
+        let mut files: Vec<RepoPath> = out
+            .split('\0')
+            .filter(|p| !p.is_empty())
+            .filter(|p| self.root.join(p).is_file())
+            .filter_map(|p| RepoPath::new(p).ok())
+            .collect();
+        files.sort();
+        files.dedup();
+        Ok(files)
+    }
+
     fn snapshot(&self, path: &RepoPath) -> Result<Option<BlobId>> {
         if !self.root.join(path.as_str()).is_file() {
             return Ok(None);
@@ -440,6 +462,21 @@ pub(crate) mod tests {
             !git.blob_exists(&BlobId::new("1".repeat(40)).unwrap())
                 .unwrap()
         );
+    }
+
+    #[test]
+    fn files_lists_tracked_and_untracked_but_not_ignored_or_deleted() {
+        let repo = TestRepo::new();
+        repo.write(".gitignore", "bin/\n");
+        repo.write("src/a.cs", "class A {}\n");
+        repo.write("gone.cs", "x\n");
+        repo.commit_all("init");
+        fs::remove_file(repo.path().join("gone.cs")).unwrap();
+        repo.write("src/new.cs", "class N {}\n");
+        repo.write("bin/out.dll", "binary\n");
+
+        let files = repo.store().files().unwrap();
+        assert_eq!(files, vec![p(".gitignore"), p("src/a.cs"), p("src/new.cs")]);
     }
 
     #[test]

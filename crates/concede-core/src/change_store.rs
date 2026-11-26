@@ -26,6 +26,10 @@ pub trait ChangeStore {
     /// The configured user name, used as the default actor for reviews and links.
     fn user_name(&self) -> Result<Option<String>>;
 
+    /// Every file in the working tree that isn't ignored: tracked files plus untracked
+    /// ones not excluded by `.gitignore`, sorted. New files an agent just wrote count.
+    fn files(&self) -> Result<Vec<RepoPath>>;
+
     /// Store the current working-tree content of `path` and return its blob id, or
     /// `None` when the file doesn't exist (it was deleted).
     fn snapshot(&self, path: &RepoPath) -> Result<Option<BlobId>>;
