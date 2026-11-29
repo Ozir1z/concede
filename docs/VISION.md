@@ -6,9 +6,13 @@ Whiteboard: https://claude.ai/artifact/FzVe3gGvpkRHq7TwwTPFrR (private to the ow
 
 AI now writes most code, but developers lose agency. Agents produce more code than anyone wants to review, diffs are walls of text, and the reasoning behind each change disappears when the session ends. AI tools sit beside the IDE and take it over instead of being part of it.
 
+The deeper loss is understanding. With two or three agents running on different stories, or different codebases, people stop reading the code and stop holding the architecture in their heads. The art of problem solving fades: the human becomes a rubber stamp for output they no longer understand, and every context switch means rebuilding the picture from scratch. *(Amended 2026-11-29, ADR 0015.)*
+
 ## Goal
 
 A free, open-source, native IDE for a new era of writing code. Not another VS Code clone. The human mostly steers, reviews and decides, and types sometimes, so the IDE is visual first and drops into code on a keypress. Snappy is non-negotiable: Rust, GPU-rendered UI.
+
+Concede gives the thinking back to the human by letting them work *above* the code: at the level of architecture, constraints and intent. The AI does the legwork (writing, spotting problems, gathering evidence, laying out options); the human does the judgment, and dives into code only when it's worth it.
 
 ## Principles
 
@@ -18,10 +22,25 @@ A free, open-source, native IDE for a new era of writing code. Not another VS Co
 - Every automated decision is logged and needs human sign-off. Critical ones block the commit.
 - Decision history lives in the repo, next to the code.
 - Don't chase feature parity with VS Code. Build a great navigator and reviewer plus a good-enough editor.
+- Humans solve problems; AI does the legwork. Present problems with evidence and options, and let the human decide, rather than handing them code to read.
+- Attention is the scarce resource. Few, high-precision signals beat many noisy ones. Never steal focus; route attention to what needs it.
+- Facts and opinions look different. Deterministic facts (dependencies, rule violations, size) are always on; AI judgment is on demand, labelled as opinion, and cites facts as evidence.
 
 ## Interaction model
 
 - **Visual mode (home):** Code Map, story inbox, decision timelines. Fully keyboard-driven.
+- **Zoom levels are levels of thinking.** Each level has its own questions and its own kind of decision; the human mostly works at levels 0–2, agents mostly at level 4, and one key moves between them:
+
+  | Level | Shows | The human decides |
+  |---|---|---|
+  | 0. Portfolio | Every workspace and agent, sorted by who needs you | What deserves my attention next |
+  | 1. Architecture | Components (projects/layers), dependencies, declared constraints, health | Boundaries, patterns, constraints |
+  | 2. Story | Where an intent landed and what it ripples into | Is this the right shape for the feature |
+  | 3. Structure | Types and members | Does this type have one job |
+  | 4. Code | Lines, with reasoning and findings beside them | Is this line right |
+
+  Change heat, story lenses and findings show at every level, aggregated to that level.
+- **Workspaces and context switching:** several projects (or several agents on one project) are open at once as workspaces, switched instantly from a quick switcher or from Level 0. The unit of context is *(project, story)*: switching lands on that story's lens at the zoom level you left, with a "since you left" card (what changed, decisions made, what's waiting). Agents finishing or getting blocked never steal focus; they surface in the switcher and on Level 0.
 - **Code mode:** one key on any node zooms into the code for that symbol (not just the file). Esc zooms back to the same spot on the map. The transition is a real zoom, so the user never loses their place.
 - **Code in context:** while reviewing a story, code is shown inline in visual mode with criticality and history overlaid. Switch to code mode only to type.
 - **Keybinds:** sensible default keybinds (like Zed) plus an optional vim mode. Example vim-style bindings in visual mode: `hjkl` move between nodes, `a` approve, `r` reject, `/` search, `?` show why.
@@ -35,6 +54,8 @@ A free, open-source, native IDE for a new era of writing code. Not another VS Co
 4. **History in Place**: hover or select any symbol to see its decision timeline: prompt, reasoning, rejected options, commits. Captured at write time, not reconstructed.
 5. **AI Rules**: choose one or more models and give each a role (author, reviewer, test writer). Authority set per action and per zone. Rules stored in the repo.
 6. **One Surface**: visual mode by default, code mode on a key. Hand edits and AI suggestions in the same place; AI treats your edits as context.
+7. **Architecture Contract**: the architecture is a declared, versioned file in the repo: components and layers, allowed dependencies, patterns ("validation lives in the domain model"), constraints. For an existing codebase the AI *proposes* one inferred from the code and the human confirms or edits it; from then on it is declared. Agents read it before writing (via MCP) and log changes against it; Concede checks it after, with deterministic facts, and shows drift on the map. The Project Wizard writes the first contract for a new project.
+8. **Findings**: problems worth a human's judgment, as first-class records next to decisions. A finding states the problem at the right zoom level, points at evidence (nodes that light up on the map), says why it matters, and lays out options with trade-offs. The human decides; the decision becomes a constraint in the contract, a task for an agent, or both, and the map shows the fix landing. Findings are few and high-precision by design.
 
 ## Default AI rules (all editable)
 
@@ -57,7 +78,7 @@ Every AI action is logged against the rule that allowed it.
 
 Criticality is computed from layered signals, not by an LLM re-scanning code:
 
-1. **Declared**: wizard spec, zone rules, user tags (e.g. a `[Critical]` attribute or comment marker).
+1. **Declared**: the architecture contract, wizard spec, zone rules, user tags (e.g. a `[Critical]` attribute or comment marker).
 2. **Code facts**: static analysis via tree-sitter and the language server (Roslyn LSP for C#): touches auth, money, data writes, public API.
 3. **Blast radius**: number of dependents.
 4. **History**: churn, bug-fix commits, reverts.
@@ -93,13 +114,19 @@ Rust workspace. Language intelligence comes from standard protocols, not custom 
 - Debugging: DAP (netcoredbg for .NET).
 - Core is a library used by both the CLI and the app; an optional JSON-RPC interface lets other clients connect later.
 
+## Mission control (Level 0)
+
+With several agents running, Level 0 is air-traffic control: one lane per agent or story across all workspaces, ordered by who needs the human: blocked on a question, story ready for review (size, risk), finding raised or constraint bent, then quietly working. Within one repo, each agent's working area shows live on the map and overlapping areas are flagged before they become merge conflicts. Concede doesn't need to host the agents for this: status comes from agent hooks, the same way edits are captured today. Each workspace keeps its index warm in the background so switching stays instant.
+
 ## Prototype path
 
 1. Decision log: agent writes the why for each change into the repo.
 2. Change stories: group a real AI diff by intent and review it.
 3. Code map: tree-sitter + LSP graph of a real repo with change heat.
 4. Native shell: Rust + GPUI with visual mode and one-key zoom into code.
-5. Full IDE: open source, snappy, default or vim keybinds.
+5. Architecture contract and findings: AI proposes, human declares and decides, Concede checks.
+6. Mission control: several workspaces and agents, attention routed to what needs it.
+7. Full IDE: open source, snappy, default or vim keybinds.
 
 ## Open questions
 

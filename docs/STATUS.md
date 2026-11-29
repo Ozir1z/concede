@@ -96,7 +96,7 @@ story shows a `N of M reviewed` status.
 
 ~96 tests (`cargo test --workspace`), clippy and fmt clean.
 
-## Phase 4 — Code Map ⏳ (next)
+## Phase 4 — Code Map ⏳ (in progress)
 
 Decided after a step-back review (ADR 0012): the app so far is a strong *reviewer*
 but not yet the *navigator* the vision calls for — the home is a list, not a map.
@@ -126,5 +126,18 @@ Progress:
   namespaces as regions, types as cards, members as rows; read on a background task;
   tree navigation (`j/k` sibling, `l` into, `h` out; arrows too) via `CodeMap::step`;
   `v` toggles to the story inbox; semantic zoom keeps big maps in budget.
-- Step 3 — change heat overlay
-- Step 4 — one-key zoom into code
+
+**Re-planned 2026-11-29 (ADR 0015, VISION amended):** zoom levels are levels of thinking
+(0 Portfolio · 1 Architecture · 2 Story · 3 Structure · 4 Code). The step 2 cards are
+Level 3; the home becomes Level 1, Architecture. Reference codebase: eShopOnWeb in
+`scratch/eshop` (MIT, git-ignored). Remaining steps:
+
+- Step 3 — reference codebase with real agent stories + tree-sitter reference index
+  (edges); `j`/`k` in the default keymap ⏳
+- Step 4 — architecture level (components from `.csproj`, dependency arrows) as home;
+  per-repo `Workspace` refactor
+- Step 5 — change heat + story lens at every level, ripple along edges
+- Step 6 — zoom to code (Level 4)
+
+Then: Phase 5 Architecture Contract (declared, AI-proposed), Phase 6 Findings, Phase 7
+Workspaces and mission control (Level 0). See ADR 0015.
