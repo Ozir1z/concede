@@ -84,6 +84,28 @@ fn run(cli: Cli) -> Result<()> {
                 Ok(())
             }
         }
+        Command::Uses { name, json } => {
+            let map = concede.code_map()?;
+            let found = map.find_types(&name);
+            let node = match found.as_slice() {
+                [] => bail!("no type matches {name:?}"),
+                [only] => *only,
+                many => {
+                    let ids: Vec<&str> = many.iter().map(|n| n.id.as_str()).collect();
+                    bail!(
+                        "{name:?} matches {} types; qualify it:\n  {}",
+                        many.len(),
+                        ids.join("\n  ")
+                    )
+                }
+            };
+            if json {
+                output::print_json(&output::uses_json(&map, node))
+            } else {
+                output::print_uses(&map, node);
+                Ok(())
+            }
+        }
         Command::Review {
             id,
             approve,

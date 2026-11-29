@@ -54,6 +54,18 @@ pub enum Command {
         json: bool,
     },
 
+    /// Show what a type uses and what uses it (type-level, from tree-sitter).
+    #[command(
+        after_help = "Examples:\n  concede uses OrderService\n  concede uses Services.OrderService"
+    )]
+    Uses {
+        /// Type name, or a qualified suffix to disambiguate (e.g. Services.OrderService).
+        name: String,
+        /// Print JSON instead of text.
+        #[arg(long)]
+        json: bool,
+    },
+
     /// Approve or reject a decision, or an unexplained change.
     Review {
         /// Decision or capture id; a unique prefix is enough.

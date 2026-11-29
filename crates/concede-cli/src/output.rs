@@ -5,8 +5,8 @@ use std::collections::BTreeSet;
 use anyhow::Result;
 use chrono::{DateTime, Local, Utc};
 use concede_core::{
-    Capture, CodeMap, Decision, DecisionState, LinkOutcome, Log, MapNode, MappedHunk, Mapping,
-    ReviewStatus, Story, StoryKey, StoryStatus, Why, WhyRecord,
+    Capture, CodeMap, Decision, DecisionState, Edge, LinkOutcome, Log, MapNode, MappedHunk,
+    Mapping, ReviewStatus, Story, StoryKey, StoryStatus, Why, WhyRecord,
 };
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -427,6 +427,41 @@ pub fn print_map(map: &CodeMap) {
         println!();
         print_map_node(root, 0, None);
     }
+}
+
+fn print_edges(title: &str, edges: &[&Edge], other: impl Fn(&Edge) -> String) {
+    println!("\n  {title} ({})", edges.len());
+    for edge in edges {
+        let site = edge
+            .sites
+            .first()
+            .map(|s| format!("{}:{}", s.path, s.lines))
+            .unwrap_or_default();
+        println!("    {:<52} {:>3}x  {site}", other(edge), edge.count);
+    }
+}
+
+pub fn print_uses(map: &CodeMap, node: &MapNode) {
+    println!(
+        "{} {}  {}",
+        node.kind.label(),
+        node.id,
+        map_location_label(node, None)
+    );
+    let uses: Vec<&Edge> = map.uses(&node.id).collect();
+    let used_by: Vec<&Edge> = map.used_by(&node.id).collect();
+    print_edges("uses", &uses, |e| e.to.clone());
+    print_edges("used by", &used_by, |e| e.from.clone());
+}
+
+pub fn uses_json(map: &CodeMap, node: &MapNode) -> Value {
+    json!({
+        "type": node.id,
+        "kind": node.kind,
+        "locations": node.locations,
+        "uses": map.uses(&node.id).collect::<Vec<_>>(),
+        "used_by": map.used_by(&node.id).collect::<Vec<_>>(),
+    })
 }
 
 fn story_status_json(status: StoryStatus) -> &'static str {
