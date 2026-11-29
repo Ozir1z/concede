@@ -27,7 +27,7 @@ pub mod store;
 mod validate;
 
 pub use change_store::ChangeStore;
-pub use code_map::{CodeMap, Language, Location, MapNode, MapProblem, MapStep, NodeKind};
+pub use code_map::{CodeMap, Edge, Language, Location, MapNode, MapProblem, MapStep, NodeKind};
 pub use concede::{
     Concede, FileRef, LinkOutcome, MappedHunk, NewCapture, NewDecision, ReviewOutcome, Target,
     UNCONFIGURED_RULE, Why, WhyEntry, WhyRecord,

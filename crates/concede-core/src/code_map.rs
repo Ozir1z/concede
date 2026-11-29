@@ -13,9 +13,16 @@
 //! - Members never merge: overloads are separate nodes.
 //! - Namespaces and types are sorted by name; members keep source order.
 //!
+//! The map also carries type-level **edges** ("`OrderService` uses `Order`", ADR 0016):
+//! capitalised identifiers inside a type, resolved against the map's own types by
+//! enclosing scope, then `using` directives, then a repo-wide unique name. Ambiguous
+//! names are skipped — a missing edge is better than a wrong one. LSP will make this
+//! exact later; tree-sitter gets the shape right now.
+//!
 //! Building is synchronous and does file I/O: call it from the CLI directly, and from a
 //! background task in the app, never on the UI thread.
 
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use serde::Serialize;
@@ -104,6 +111,10 @@ pub struct Location {
 /// One node of the map: a namespace, type or member.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct MapNode {
+    /// Stable qualified id: `Shop.Orders` for a namespace, `Shop.Orders.Order` for a
+    /// type (nested: `Shop.Orders.Order.Line`), `Shop.Orders.Order.Submit` for a member
+    /// (overloads share an id). Edges refer to types by id.
+    pub id: String,
     pub kind: NodeKind,
     /// Display name. Namespaces use their full dotted name; generic types include their
     /// type parameters (`Repository<T>`).
@@ -117,6 +128,7 @@ pub struct MapNode {
 impl MapNode {
     fn new(kind: NodeKind, name: String, location: Location) -> Self {
         Self {
+            id: String::new(),
             kind,
             name,
             locations: vec![location],
@@ -142,11 +154,26 @@ pub struct MapProblem {
     pub message: String,
 }
 
+/// A type-level dependency: `from` mentions `to` (both type ids), `count` times.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Edge {
+    pub from: String,
+    pub to: String,
+    pub count: u32,
+    /// Where the mentions are (one line each), capped at [`MAX_EDGE_SITES`].
+    pub sites: Vec<Location>,
+}
+
+/// How many mention sites an [`Edge`] keeps; `count` still counts them all.
+pub const MAX_EDGE_SITES: usize = 10;
+
 /// The structure of a repository: the model behind the Code Map.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct CodeMap {
     /// Top-level nodes: namespaces first, then types declared outside any namespace.
     pub roots: Vec<MapNode>,
+    /// Type-to-type dependencies, sorted by (`from`, `to`).
+    pub edges: Vec<Edge>,
     /// The source files that were read, sorted.
     pub files: Vec<RepoPath>,
     /// Files with syntax errors (mapped partly) or that couldn't be read.
@@ -188,6 +215,38 @@ impl CodeMap {
     /// Every node in the map, depth first.
     pub fn nodes(&self) -> impl Iterator<Item = &MapNode> {
         self.roots.iter().flat_map(MapNode::descendants)
+    }
+
+    /// The node with this id (the first, for overloaded members).
+    pub fn node_by_id(&self, id: &str) -> Option<&MapNode> {
+        self.nodes().find(|n| n.id == id)
+    }
+
+    /// Types matching `query`: an exact id, an id suffix after a dot
+    /// (`Services.OrderService`), or a bare name with or without type parameters.
+    pub fn find_types(&self, query: &str) -> Vec<&MapNode> {
+        let exact: Vec<_> = self
+            .nodes()
+            .filter(|n| n.kind.is_type() && n.id == query)
+            .collect();
+        if !exact.is_empty() {
+            return exact;
+        }
+        let suffix = format!(".{query}");
+        self.nodes()
+            .filter(|n| n.kind.is_type())
+            .filter(|n| n.id.ends_with(&suffix) || base_name(&n.name) == query)
+            .collect()
+    }
+
+    /// Edges out of type `id`: what it uses.
+    pub fn uses<'a>(&'a self, id: &'a str) -> impl Iterator<Item = &'a Edge> {
+        self.edges.iter().filter(move |e| e.from == id)
+    }
+
+    /// Edges into type `id`: what uses it.
+    pub fn used_by<'a>(&'a self, id: &'a str) -> impl Iterator<Item = &'a Edge> {
+        self.edges.iter().filter(move |e| e.to == id)
     }
 
     /// The node at `path` (child indices from the roots), if it exists.
@@ -257,8 +316,24 @@ impl Language {
     }
 }
 
+/// An identifier inside a type that may name another type, resolved in `finish`.
+struct RawRef {
+    /// Id of the type the mention is in.
+    from: String,
+    /// The identifier, e.g. `Order`.
+    name: String,
+    site: Location,
+    /// Index into `CodeMapBuilder::usings` (the mentioning file's `using`s).
+    file: usize,
+}
+
 /// Accumulates parsed files into a [`CodeMap`].
 struct CodeMapBuilder {
+    /// Per file: the namespaces its `using` directives import.
+    usings: Vec<Vec<String>>,
+    /// `global using` namespaces, which apply to every file.
+    global_usings: Vec<String>,
+    refs: Vec<RawRef>,
     /// One parser reused for every file; creating parsers is cheap but not free.
     parser: Option<Parser>,
     /// Namespace nodes keyed by full name (kept as a Vec: few namespaces, stable order).
@@ -279,6 +354,9 @@ impl CodeMapBuilder {
             .is_ok()
             .then_some(parser);
         Self {
+            usings: Vec::new(),
+            global_usings: Vec::new(),
+            refs: Vec::new(),
             parser,
             namespaces: Vec::new(),
             global: Vec::new(),
@@ -306,8 +384,21 @@ impl CodeMapBuilder {
             src: source.as_bytes(),
             namespaces: Vec::new(),
             types: Vec::new(),
+            usings: Vec::new(),
+            global_usings: Vec::new(),
+            refs: Vec::new(),
         };
         file.walk_unit(root);
+        let file_index = self.usings.len();
+        self.usings.push(file.usings);
+        self.global_usings.append(&mut file.global_usings);
+        self.refs
+            .extend(file.refs.into_iter().map(|(from, name, site)| RawRef {
+                from,
+                name,
+                site,
+                file: file_index,
+            }));
         for (name, location) in file.namespaces {
             let node = MapNode::new(NodeKind::Namespace, name, location);
             merge_into(&mut self.namespaces, node);
@@ -336,12 +427,130 @@ impl CodeMapBuilder {
         // it holds something itself, so `namespace Acme { namespace Orders {…} }` shows
         // one `Acme.Orders` node rather than an empty `Acme` next to it.
         roots.retain(|n| !n.kind.is_namespace() || !n.children.is_empty());
+        for node in &mut roots {
+            assign_ids(node, None);
+        }
+        let edges = resolve_edges(&roots, &self.refs, &self.usings, &self.global_usings);
         self.files.sort();
         CodeMap {
             roots,
+            edges,
             files: self.files,
             problems: self.problems,
         }
+    }
+}
+
+/// Set `id` on `node` and its descendants. Namespace names are already full; types
+/// and members are qualified by their parent's id.
+fn assign_ids(node: &mut MapNode, parent: Option<&str>) {
+    node.id = match (node.kind.is_namespace(), parent) {
+        (true, _) | (false, None) => node.name.clone(),
+        (false, Some(parent)) => format!("{parent}.{}", node.name),
+    };
+    let id = node.id.clone();
+    for child in &mut node.children {
+        assign_ids(child, Some(&id));
+    }
+}
+
+/// A type's name without type parameters: `IRepository<T>` → `IRepository`.
+fn base_name(name: &str) -> &str {
+    name.split('<').next().unwrap_or(name)
+}
+
+/// The scope a type id is declared in: its namespace or enclosing type
+/// (`Shop.Orders.Order.Line` → `Shop.Orders.Order`), or `""` at the top level.
+fn scope_of(id: &str) -> &str {
+    id.rsplit_once('.').map_or("", |(scope, _)| scope)
+}
+
+/// Resolve raw identifier mentions into type-to-type edges (ADR 0016).
+fn resolve_edges(
+    roots: &[MapNode],
+    refs: &[RawRef],
+    usings: &[Vec<String>],
+    global_usings: &[String],
+) -> Vec<Edge> {
+    // Type ids by base name: the candidates an identifier could mean.
+    let mut by_name: HashMap<&str, Vec<&str>> = HashMap::new();
+    for node in roots.iter().flat_map(MapNode::descendants) {
+        if node.kind.is_type() {
+            by_name
+                .entry(base_name(&node.name))
+                .or_default()
+                .push(&node.id);
+        }
+    }
+    let global: HashSet<&str> = global_usings.iter().map(String::as_str).collect();
+
+    let mut edges: HashMap<(&str, &str), Edge> = HashMap::new();
+    for raw in refs {
+        let Some(candidates) = by_name.get(raw.name.as_str()) else {
+            continue;
+        };
+        let Some(to) = resolve(&raw.from, candidates, &usings[raw.file], &global) else {
+            continue;
+        };
+        // A type mentioning itself, its nested types or its enclosing type is
+        // containment, not a dependency.
+        if to == raw.from
+            || raw.from.starts_with(&format!("{to}."))
+            || to.starts_with(&format!("{}.", raw.from))
+        {
+            continue;
+        }
+        let edge = edges
+            .entry((raw.from.as_str(), to))
+            .or_insert_with(|| Edge {
+                from: raw.from.clone(),
+                to: to.to_owned(),
+                count: 0,
+                sites: Vec::new(),
+            });
+        edge.count += 1;
+        if edge.sites.len() < MAX_EDGE_SITES {
+            edge.sites.push(raw.site.clone());
+        }
+    }
+    let mut edges: Vec<Edge> = edges.into_values().collect();
+    edges.sort_by(|a, b| (&a.from, &a.to).cmp(&(&b.from, &b.to)));
+    edges
+}
+
+/// Which candidate type a name used inside type `from` means, following C#'s lookup
+/// order closely enough: the innermost enclosing scope that declares it, then the
+/// file's (and global) `using` namespaces. `None` when not visible or ambiguous.
+///
+/// There is deliberately no "unique name anywhere in the repo" fallback: on
+/// eShopOnWeb it turned `List<T>` into a Blazor page class named `List` and method
+/// calls like `SetQuantities` into test classes of that name. C# doesn't see a type
+/// that isn't in scope or imported, so neither do we.
+fn resolve<'a>(
+    from: &str,
+    candidates: &[&'a str],
+    usings: &[String],
+    global: &HashSet<&str>,
+) -> Option<&'a str> {
+    // Enclosing scopes, innermost first: `A.B.C` → `A.B.C`, `A.B`, `A`.
+    let mut scope = Some(from);
+    while let Some(s) = scope {
+        let found: Vec<_> = candidates.iter().filter(|c| scope_of(c) == s).collect();
+        if let [only] = found.as_slice() {
+            return Some(only);
+        }
+        scope = s.rsplit_once('.').map(|(outer, _)| outer);
+    }
+    let imported: Vec<_> = candidates
+        .iter()
+        .filter(|c| {
+            let scope = scope_of(c);
+            usings.iter().any(|u| u == scope) || global.contains(scope)
+        })
+        .collect();
+    match imported.as_slice() {
+        [only] => Some(only),
+        _ => None,
     }
 }
 
@@ -386,6 +595,12 @@ struct FileOutline<'a> {
     namespaces: Vec<(String, Location)>,
     /// Top-level types, with the full name of the namespace they're in (if any).
     types: Vec<(Option<String>, MapNode)>,
+    /// Namespaces imported by `using` directives anywhere in the file.
+    usings: Vec<String>,
+    /// Namespaces imported by `global using`.
+    global_usings: Vec<String>,
+    /// (type id, identifier, site) for each capitalised identifier inside a type.
+    refs: Vec<(String, String, Location)>,
 }
 
 impl FileOutline<'_> {
@@ -431,9 +646,38 @@ impl FileOutline<'_> {
         }
     }
 
+    /// Record a `using` directive's namespace. Aliases (`using X = Y;`) and
+    /// `using static` are skipped: they don't import a namespace's types by name.
+    fn record_using(&mut self, node: Node) {
+        if node.child_by_field_name("name").is_some() {
+            return;
+        }
+        let mut cursor = node.walk();
+        let mut is_global = false;
+        let mut target = None;
+        for child in node.children(&mut cursor) {
+            match child.kind() {
+                "global" => is_global = true,
+                "static" => return,
+                "identifier" | "qualified_name" if target.is_none() => {
+                    target = Some(self.text(child).split_whitespace().collect::<String>());
+                }
+                _ => {}
+            }
+        }
+        if let Some(target) = target {
+            if is_global {
+                self.global_usings.push(target);
+            } else {
+                self.usings.push(target);
+            }
+        }
+    }
+
     /// A declaration at namespace level (or inside an error-recovery node).
     fn walk_declaration(&mut self, node: Node, namespace: Option<&str>) {
         match node.kind() {
+            "using_directive" => self.record_using(node),
             "namespace_declaration" => {
                 let name = self.namespace_name(node, namespace);
                 self.namespaces.push((name.clone(), self.location(node)));
@@ -453,7 +697,7 @@ impl FileOutline<'_> {
                 }
             }
             _ => {
-                if let Some(ty) = self.type_node(node) {
+                if let Some(ty) = self.type_node(node, namespace) {
                     self.types.push((namespace.map(str::to_owned), ty));
                 }
             }
@@ -473,8 +717,9 @@ impl FileOutline<'_> {
     }
 
     /// A type declaration with its members and nested types, or `None` if `node` isn't
-    /// a type declaration.
-    fn type_node(&self, node: Node) -> Option<MapNode> {
+    /// a type declaration. `scope` is the enclosing namespace or type id, used to
+    /// record which type each identifier mention belongs to.
+    fn type_node(&mut self, node: Node, scope: Option<&str>) -> Option<MapNode> {
         let kind = match node.kind() {
             "class_declaration" => NodeKind::Class,
             "struct_declaration" => NodeKind::Struct,
@@ -492,17 +737,57 @@ impl FileOutline<'_> {
         {
             name.push_str(&self.text(params).split_whitespace().collect::<String>());
         }
+        let id = match scope {
+            Some(scope) => format!("{scope}.{name}"),
+            None => name.clone(),
+        };
+        self.collect_refs(node, &id);
         let mut ty = MapNode::new(kind, name, self.location(node));
         if let Some(body) = node.child_by_field_name("body") {
             let mut cursor = body.walk();
             for child in body.named_children(&mut cursor) {
-                match self.type_node(child) {
+                match self.type_node(child, Some(&id)) {
                     Some(nested) => ty.children.push(nested),
                     None => ty.children.extend(self.members(child)),
                 }
             }
         }
         Some(ty)
+    }
+
+    /// Record every capitalised identifier inside type declaration `node` (its base
+    /// list, signatures and bodies) as a possible type mention, skipping nested type
+    /// declarations, which record their own.
+    fn collect_refs(&mut self, node: Node, id: &str) {
+        // Children are pushed in reverse so the stack pops them in source order.
+        let mut stack = Vec::new();
+        let mut cursor = node.walk();
+        let children: Vec<_> = node.named_children(&mut cursor).collect();
+        stack.extend(children.into_iter().rev());
+        while let Some(current) = stack.pop() {
+            if is_type_declaration(current.kind()) {
+                continue;
+            }
+            if current.kind() == "identifier" {
+                if is_name_position(current) {
+                    continue;
+                }
+                let text = current.utf8_text(self.src).unwrap_or_default();
+                // C# type names are PascalCase; this cheaply drops locals and keywords.
+                if text.starts_with(|c: char| c.is_ascii_uppercase()) {
+                    let site = Location {
+                        path: self.path.clone(),
+                        lines: LineRange::line(current.start_position().row as u32 + 1)
+                            .unwrap_or(LineRange { start: 1, end: 1 }),
+                    };
+                    self.refs.push((id.to_owned(), text.to_owned(), site));
+                }
+                continue;
+            }
+            let mut cursor = current.walk();
+            let children: Vec<_> = current.named_children(&mut cursor).collect();
+            stack.extend(children.into_iter().rev());
+        }
     }
 
     /// The members a declaration inside a type body introduces (a field declaration can
@@ -550,6 +835,28 @@ impl FileOutline<'_> {
             _ => Vec::new(),
         }
     }
+}
+
+/// Whether an identifier is a *name* rather than a type mention: a declaration's own
+/// name (`void Submit()`, `int Total`), or the member after a dot (`basket.Items`).
+/// A qualified type name (`Entities.Order`) keeps its last part, which is the type.
+fn is_name_position(node: Node) -> bool {
+    let Some(parent) = node.parent() else {
+        return false;
+    };
+    parent.kind() != "qualified_name" && parent.child_by_field_name("name") == Some(node)
+}
+
+fn is_type_declaration(kind: &str) -> bool {
+    matches!(
+        kind,
+        "class_declaration"
+            | "struct_declaration"
+            | "interface_declaration"
+            | "record_declaration"
+            | "enum_declaration"
+            | "delegate_declaration"
+    )
 }
 
 /// The 1-based, inclusive lines a syntax node covers.
@@ -763,6 +1070,123 @@ namespace Shop.Orders
             .map(|n| n.name.as_str())
             .collect();
         assert_eq!(names, vec!["Shop.Orders", "Order", "Line", "Qty"]);
+    }
+
+    const SHOP: &str = "\
+namespace Shop.Orders
+{
+    public enum Status { Open }
+    public interface IRepo<T> { T Find(); }
+    public class Order
+    {
+        public Line[] Lines;
+        public class Line { public Order Parent; }
+    }
+    public class OrderService
+    {
+        private readonly IRepo<Order> repo;
+        public OrderService(IRepo<Order> repo) { this.repo = repo; }
+        public Order Get() => new Order();
+    }
+}
+";
+
+    fn edge<'a>(map: &'a CodeMap, from: &str, to: &str) -> Option<&'a Edge> {
+        map.edges.iter().find(|e| e.from == from && e.to == to)
+    }
+
+    #[test]
+    fn ids_are_qualified() {
+        let map = map(&[("a.cs", SHOP)]);
+        let ids: Vec<_> = map.nodes().map(|n| n.id.as_str()).collect();
+        assert!(ids.contains(&"Shop.Orders"));
+        assert!(ids.contains(&"Shop.Orders.IRepo<T>"));
+        assert!(ids.contains(&"Shop.Orders.Order.Line"));
+        assert!(ids.contains(&"Shop.Orders.OrderService.Get"));
+    }
+
+    #[test]
+    fn edges_count_mentions_and_skip_containment() {
+        let map = map(&[("a.cs", SHOP)]);
+        let uses = edge(&map, "Shop.Orders.OrderService", "Shop.Orders.Order").unwrap();
+        // IRepo<Order> twice, the return type, and `new Order()`.
+        assert_eq!(uses.count, 4);
+        assert_eq!(uses.sites[0].lines, LineRange::line(12).unwrap());
+        let repo = edge(&map, "Shop.Orders.OrderService", "Shop.Orders.IRepo<T>").unwrap();
+        assert_eq!(repo.count, 2);
+        // A nested type and its parent contain each other; that's not a dependency.
+        assert!(edge(&map, "Shop.Orders.Order", "Shop.Orders.Order.Line").is_none());
+        assert!(edge(&map, "Shop.Orders.Order.Line", "Shop.Orders.Order").is_none());
+        // Nobody mentions Status.
+        assert_eq!(map.used_by("Shop.Orders.Status").count(), 0);
+        assert_eq!(map.uses("Shop.Orders.OrderService").count(), 2);
+    }
+
+    #[test]
+    fn names_resolve_by_scope_then_usings_then_uniqueness() {
+        let map = map(&[
+            ("a.cs", SHOP),
+            (
+                "b.cs",
+                "namespace Shop.Billing { public enum Status { Due } class Invoice { Status s; } }\n",
+            ),
+            (
+                "c.cs",
+                "using Shop.Orders;\nnamespace Shop.Reporting { class Report { Status s; decimal Sum(Order o) => 0; } }\n",
+            ),
+            (
+                "d.cs",
+                "namespace Other { class X { Status s; OrderService svc; } }\n",
+            ),
+        ]);
+        // Same namespace wins.
+        assert!(edge(&map, "Shop.Billing.Invoice", "Shop.Billing.Status").is_some());
+        // A `using` picks between two `Status` types.
+        assert!(edge(&map, "Shop.Reporting.Report", "Shop.Orders.Status").is_some());
+        assert!(edge(&map, "Shop.Reporting.Report", "Shop.Billing.Status").is_none());
+        assert!(edge(&map, "Shop.Reporting.Report", "Shop.Orders.Order").is_some());
+        // Neither in scope nor imported: no edge, even for a repo-wide unique name.
+        assert_eq!(map.uses("Other.X").count(), 0);
+    }
+
+    #[test]
+    fn member_names_are_not_type_mentions() {
+        let map = map(&[
+            ("a.cs", SHOP),
+            (
+                "t.cs",
+                "using Shop.Orders;\nnamespace Tests { class Get { } class T { void Run(OrderService s) { s.Get(); } } }\n",
+            ),
+        ]);
+        // `s.Get()` calls a method; it isn't the test class `Get`.
+        assert!(edge(&map, "Tests.T", "Tests.Get").is_none());
+        assert!(edge(&map, "Tests.T", "Shop.Orders.OrderService").is_some());
+    }
+
+    #[test]
+    fn global_usings_apply_to_every_file() {
+        let map = map(&[
+            ("a.cs", SHOP),
+            (
+                "b.cs",
+                "namespace Shop.Billing { public enum Status { Due } }\n",
+            ),
+            ("g.cs", "global using Shop.Billing;\n"),
+            ("c.cs", "namespace Other { class X { Status s; } }\n"),
+        ]);
+        assert!(edge(&map, "Other.X", "Shop.Billing.Status").is_some());
+    }
+
+    #[test]
+    fn find_types_by_id_suffix_or_name() {
+        let map = map(&[("a.cs", SHOP)]);
+        let ids =
+            |q: &str| -> Vec<String> { map.find_types(q).iter().map(|n| n.id.clone()).collect() };
+        assert_eq!(ids("Shop.Orders.Order"), vec!["Shop.Orders.Order"]);
+        assert_eq!(ids("Orders.OrderService"), vec!["Shop.Orders.OrderService"]);
+        assert_eq!(ids("IRepo"), vec!["Shop.Orders.IRepo<T>"]);
+        assert_eq!(ids("Line"), vec!["Shop.Orders.Order.Line"]);
+        assert!(ids("Nope").is_empty());
     }
 
     #[test]
