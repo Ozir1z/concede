@@ -149,6 +149,14 @@ Then: Phase 5 Architecture Contract (declared, AI-proposed), Phase 6 Findings, P
 Workspaces and mission control (Level 0), then Extensions (MCP-client extensions,
 outside actions governed and logged; ADR 0017). See ADR 0015.
 
-Design constraint from ADR 0017, applying now: map overlays (structure, heat, edges) go
+Docs and whiteboard (ADR 0018): coding conventions join the contract (Phase 5); docs
+become map nodes (early, after Phase 4); a whiteboard on the map's canvas, promotable to
+the contract, with Mermaid interop (after Phase 5).
+
+To continue on any machine: `plans/prompts/CONTINUE.md` (always the latest handoff);
+test data via `examples/setup-eshop.sh` and `examples/try-it.sh`.
+
+Design constraints applying now: the step 4 canvas and layered layout are a reusable
+engine (ADR 0018). From ADR 0017: map overlays (structure, heat, edges) go
 through a fact-provider interface in core keyed by stable node ids, so first-party
 features are the first extensions.

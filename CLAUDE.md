@@ -26,7 +26,12 @@ CLI commands: `log`, `why <file>[:lines]`, `inbox`, `stories`, `map`, `uses <Typ
 `link`, `capture` (hook entry point, always exits 0) and `mcp` (MCP server over stdio).
 Read commands take `--json`. Setup for Claude Code is in `docs/capture.md`.
 
-Use `/scratch/` (git-ignored) for throwaway repos and probes.
+Use `/scratch/` (git-ignored) for throwaway repos and probes. Recreate test data with
+`examples/setup-eshop.sh` (eShopOnWeb, the reference codebase) and `examples/try-it.sh`
+(small C# sample).
+
+**Handoff:** `plans/prompts/CONTINUE.md` is always the latest prompt to continue from.
+At the end of every step, update it and `docs/STATUS.md` and commit them.
 
 Linux needs GPUI's system libraries (see `.github/workflows/ci.yml` for the apt list).
 
