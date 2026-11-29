@@ -54,7 +54,7 @@ Concede gives the thinking back to the human by letting them work *above* the co
 4. **History in Place**: hover or select any symbol to see its decision timeline: prompt, reasoning, rejected options, commits. Captured at write time, not reconstructed.
 5. **AI Rules**: choose one or more models and give each a role (author, reviewer, test writer). Authority set per action and per zone. Rules stored in the repo.
 6. **One Surface**: visual mode by default, code mode on a key. Hand edits and AI suggestions in the same place; AI treats your edits as context.
-7. **Architecture Contract**: the architecture is a declared, versioned file in the repo: components and layers, allowed dependencies, patterns ("validation lives in the domain model"), constraints. For an existing codebase the AI *proposes* one inferred from the code and the human confirms or edits it; from then on it is declared. Agents read it before writing (via MCP) and log changes against it; Concede checks it after, with deterministic facts, and shows drift on the map. The Project Wizard writes the first contract for a new project.
+7. **Architecture Contract**: the architecture is a declared, versioned file in the repo: components and layers, allowed dependencies, patterns ("validation lives in the domain model"), constraints. For an existing codebase the AI *proposes* one inferred from the code and the human confirms or edits it; from then on it is declared. Agents read it before writing (via MCP) and log changes against it; Concede checks it after, with deterministic facts, and shows drift on the map. The Project Wizard writes the first contract for a new project. The contract also holds **coding conventions**: deterministic ones come from existing tools (`.editorconfig`, formatters, Roslyn analyzers) and are facts; judgment ones are plain-language rules ("prefer guard clauses", "async all the way down") that agents read via MCP before writing and AI reviewers check against, labelled as opinion. As with the architecture, the AI proposes conventions inferred from the code and the human confirms them; one versioned, checked source replaces scattered agent instruction files.
 8. **Findings**: problems worth a human's judgment, as first-class records next to decisions. A finding states the problem at the right zoom level, points at evidence (nodes that light up on the map), says why it matters, and lays out options with trade-offs. The human decides; the decision becomes a constraint in the contract, a task for an agent, or both, and the map shows the fix landing. Findings are few and high-precision by design.
 9. **Extensions**: Concede is extensible at its core, not through a bolted-on plugin store. Everything it shows is *facts attached to nodes at a zoom level* plus *records* (decisions, findings); an extension contributes exactly those: facts and overlays on existing nodes ("runs as Azure Function X, 3% errors"), new nodes such as external systems at the architecture level (Azure SQL, Blob Storage, Stripe), findings, and actions governed by the AI rules. Concede's own features (structure, change heat, edges) are built as the first extensions, through the same provider contract. See "Extensions and outside actions" below.
 
@@ -117,6 +117,15 @@ Rust workspace. Language intelligence comes from standard protocols, not custom 
 - Debugging: DAP (netcoredbg for .NET).
 - Core is a library used by both the CLI and the app; an optional JSON-RPC interface lets other clients connect later.
 
+## Docs and whiteboard
+
+Thinking happens in words and drawings as well as code, so both live in Concede and are tied to the map.
+
+- **Docs as nodes.** Markdown (specs, ADRs, READMEs) renders natively with preview and is linked to the nodes it describes: a spec belongs to its component, an ADR to the code it shaped. "Which spec or decision explains this?" is one key away.
+- **Whiteboard on the same canvas as the map.** Boxes, arrows and notes, stored as text in the repo (diffable, versioned, AI-editable). Real components can be dropped onto a board and stay live (heat, findings, status). A drawing can be **promoted to the architecture contract**: boxes become components, arrows become allowed dependencies, so drawing it out *is* declaring the architecture.
+- **AI on the same board.** Agents read and propose changes through MCP; proposals appear as a suggestion layer the human accepts or rejects, like decisions. The human sketches the problem, the AI sketches options, the human picks.
+- **Mermaid for interop.** Import/export (GitHub renders it, agents write it); the common subset (flowchart, sequence) renders natively, sharing the deterministic layered layout engine with the architecture level. No embedded JavaScript.
+
 ## Mission control (Level 0)
 
 With several agents running, Level 0 is air-traffic control: one lane per agent or story across all workspaces, ordered by who needs the human: blocked on a question, story ready for review (size, risk), finding raised or constraint bent, then quietly working. Within one repo, each agent's working area shows live on the map and overlapping areas are flagged before they become merge conflicts. Concede doesn't need to host the agents for this: status comes from agent hooks, the same way edits are captured today. Each workspace keeps its index warm in the background so switching stays instant.
@@ -135,7 +144,7 @@ Agents increasingly act outside the repo through MCP servers (Azure, AWS, Google
 2. Change stories: group a real AI diff by intent and review it.
 3. Code map: tree-sitter + LSP graph of a real repo with change heat.
 4. Native shell: Rust + GPUI with visual mode and one-key zoom into code.
-5. Architecture contract and findings: AI proposes, human declares and decides, Concede checks.
+5. Architecture contract (with conventions) and findings: AI proposes, human declares and decides, Concede checks. Docs as map nodes; whiteboard on the map's canvas.
 6. Mission control: several workspaces and agents, attention routed to what needs it.
 7. Extensions: MCP-client extensions, capability grants, external systems on the map, outside-actions timeline.
 8. Full IDE: open source, snappy, default or vim keybinds.
