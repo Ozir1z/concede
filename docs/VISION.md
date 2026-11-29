@@ -56,6 +56,7 @@ Concede gives the thinking back to the human by letting them work *above* the co
 6. **One Surface**: visual mode by default, code mode on a key. Hand edits and AI suggestions in the same place; AI treats your edits as context.
 7. **Architecture Contract**: the architecture is a declared, versioned file in the repo: components and layers, allowed dependencies, patterns ("validation lives in the domain model"), constraints. For an existing codebase the AI *proposes* one inferred from the code and the human confirms or edits it; from then on it is declared. Agents read it before writing (via MCP) and log changes against it; Concede checks it after, with deterministic facts, and shows drift on the map. The Project Wizard writes the first contract for a new project.
 8. **Findings**: problems worth a human's judgment, as first-class records next to decisions. A finding states the problem at the right zoom level, points at evidence (nodes that light up on the map), says why it matters, and lays out options with trade-offs. The human decides; the decision becomes a constraint in the contract, a task for an agent, or both, and the map shows the fix landing. Findings are few and high-precision by design.
+9. **Extensions**: Concede is extensible at its core, not through a bolted-on plugin store. Everything it shows is *facts attached to nodes at a zoom level* plus *records* (decisions, findings); an extension contributes exactly those: facts and overlays on existing nodes ("runs as Azure Function X, 3% errors"), new nodes such as external systems at the architecture level (Azure SQL, Blob Storage, Stripe), findings, and actions governed by the AI rules. Concede's own features (structure, change heat, edges) are built as the first extensions, through the same provider contract. See "Extensions and outside actions" below.
 
 ## Default AI rules (all editable)
 
@@ -71,8 +72,10 @@ Concede gives the thinking back to the human by letting them work *above* the co
 | Install packages, network | Ask | Any |
 | Read outside project folder | Never | Human can grant a path |
 | Write outside project folder | Never | Human only |
+| Outside actions via tools (cloud, storage, trackers), read | Ask, or allowlist per tool | Any |
+| Outside actions via tools, write/deploy/delete | Never by default; grant per tool and zone | Human approves |
 
-Every AI action is logged against the rule that allowed it.
+Every AI action is logged against the rule that allowed it, including actions outside the repo through MCP tools.
 
 ## Criticality engine
 
@@ -118,6 +121,14 @@ Rust workspace. Language intelligence comes from standard protocols, not custom 
 
 With several agents running, Level 0 is air-traffic control: one lane per agent or story across all workspaces, ordered by who needs the human: blocked on a question, story ready for review (size, risk), finding raised or constraint bent, then quietly working. Within one repo, each agent's working area shows live on the map and overlapping areas are flagged before they become merge conflicts. Concede doesn't need to host the agents for this: status comes from agent hooks, the same way edits are captured today. Each workspace keeps its index warm in the background so switching stays instant.
 
+## Extensions and outside actions
+
+Agents increasingly act outside the repo through MCP servers (Azure, AWS, Google Drive, issue trackers), often with a bigger blast radius than any code change. Concede is the governance and overview layer for that, not just for code.
+
+- **Protocol: MCP, out of process.** Concede is an MCP server for agents and also an MCP client for extensions. An extension is an MCP server following a small Concede convention (e.g. a tool returning facts keyed by node id or `file:lines`). Any language works, existing servers plug in, and a slow or crashing extension never touches the UI thread: results arrive async, are cached, and the UI draws whatever has arrived. WASM (sandboxed, in process) comes later for latency-sensitive extensions such as language grammars. No native dylib plugins (no stable ABI, needs `unsafe`, one crash kills the IDE).
+- **Capabilities, granted explicitly.** Extensions declare what they need (read, write, network, which services); the human grants it per workspace. Secrets live in the OS keychain, never in the repo.
+- **Outside actions are logged like edits.** Agent tool calls are captured through the same hooks as file edits, recorded against the rule that allowed them, and reviewable. Each workspace has a connected-tools overview (permissions, health, recent actions); Level 0 summarises across workspaces; external systems appear as components at the edge of the architecture level.
+
 ## Prototype path
 
 1. Decision log: agent writes the why for each change into the repo.
@@ -126,7 +137,8 @@ With several agents running, Level 0 is air-traffic control: one lane per agent 
 4. Native shell: Rust + GPUI with visual mode and one-key zoom into code.
 5. Architecture contract and findings: AI proposes, human declares and decides, Concede checks.
 6. Mission control: several workspaces and agents, attention routed to what needs it.
-7. Full IDE: open source, snappy, default or vim keybinds.
+7. Extensions: MCP-client extensions, capability grants, external systems on the map, outside-actions timeline.
+8. Full IDE: open source, snappy, default or vim keybinds.
 
 ## Open questions
 

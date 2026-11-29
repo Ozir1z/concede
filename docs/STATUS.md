@@ -146,4 +146,9 @@ Level 3; the home becomes Level 1, Architecture. Reference codebase: eShopOnWeb 
 - Step 6 — zoom to code (Level 4)
 
 Then: Phase 5 Architecture Contract (declared, AI-proposed), Phase 6 Findings, Phase 7
-Workspaces and mission control (Level 0). See ADR 0015.
+Workspaces and mission control (Level 0), then Extensions (MCP-client extensions,
+outside actions governed and logged; ADR 0017). See ADR 0015.
+
+Design constraint from ADR 0017, applying now: map overlays (structure, heat, edges) go
+through a fact-provider interface in core keyed by stable node ids, so first-party
+features are the first extensions.
