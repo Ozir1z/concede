@@ -5,7 +5,9 @@ automatically, but only you can say why you made them.
 
 - After each logical change (one intent, possibly several files), call the
   `record_decision` tool with the task, your reasoning, the files you changed and
-  any alternatives you rejected. Pass your model id as `model`.
+  any alternatives you rejected. Pass your model id as `model`, and a short
+  kebab-case `intent` naming the feature or fix the change serves (e.g.
+  `order-cancellation`); reuse the same intent for every change toward it.
 - Before changing code you didn't write in this session, call `why` on the file or
   lines to see earlier decisions and their reasoning. Don't silently undo a decision
   that was approved; mention it instead.

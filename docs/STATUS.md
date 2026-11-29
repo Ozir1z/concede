@@ -134,6 +134,12 @@ Level 3; the home becomes Level 1, Architecture. Reference codebase: eShopOnWeb 
 
 - Step 3 — reference codebase with real agent stories + tree-sitter reference index
   (edges); `j`/`k` in the default keymap ⏳
+  - ✅ edges (ADR 0016): type-level `Edge`s with stable node ids, resolved by scope and
+    `using`s; `concede uses <Type>`. On eShopOnWeb: 478 edges, project roll-up matches
+    the declared clean architecture with no false cross-project edges.
+  - ✅ `j`/`k` in the default keymap.
+  - ✅ `scratch/eshop` set up for capture (hooks + MCP pointing at `target/debug/concede`).
+  - ⏳ real agent stories on eShopOnWeb (user runs the Claude Code sessions).
 - Step 4 — architecture level (components from `.csproj`, dependency arrows) as home;
   per-repo `Workspace` refactor
 - Step 5 — change heat + story lens at every level, ripple along edges

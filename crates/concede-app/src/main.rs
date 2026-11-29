@@ -159,6 +159,9 @@ fn key_bindings(config: &KeyConfig) -> Vec<KeyBinding> {
         vec![
             KeyBinding::new("down", SelectNext, CONTEXT),
             KeyBinding::new("up", SelectPrev, CONTEXT),
+            // j/k are unbound otherwise in this preset, so they work here too.
+            KeyBinding::new("j", SelectNext, CONTEXT),
+            KeyBinding::new("k", SelectPrev, CONTEXT),
             KeyBinding::new("enter", FocusDetail, CONTEXT),
             KeyBinding::new("escape", FocusList, CONTEXT),
             KeyBinding::new("shift-a", Approve, CONTEXT),
@@ -1210,7 +1213,7 @@ impl Render for ConcedeRoot {
             if self.vim {
                 "j/k sibling · l into · h out · v stories"
             } else {
-                "↑/↓ sibling · →/enter into · ←/esc out · v stories"
+                "j/k or ↑/↓ sibling · →/enter into · ←/esc out · v stories"
             }
         } else if self.vim {
             "j/k move · l detail · h list · a/r review · ⇧A/⇧R story · c edit"
