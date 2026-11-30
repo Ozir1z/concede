@@ -8,6 +8,7 @@ use std::path::{Component, Path};
 
 use crate::change_store::ChangeStore;
 use crate::code_map::CodeMap;
+use crate::components::ComponentMap;
 use crate::error::{Error, Result};
 use crate::git::GitCli;
 use crate::id::{CaptureId, DecisionId};
@@ -159,6 +160,13 @@ impl<C: ChangeStore> Concede<C> {
     /// Does file I/O and parsing: keep it off the UI thread.
     pub fn code_map(&self) -> Result<CodeMap> {
         CodeMap::build(&self.vcs)
+    }
+
+    /// Build the architecture map: components from `.csproj` files with the type edges
+    /// rolled up between them (ADR 0019). Does file I/O; keep it off the UI thread.
+    pub fn component_map(&self) -> Result<ComponentMap> {
+        let map = self.code_map()?;
+        ComponentMap::build(&self.vcs, &map)
     }
 
     /// Turn a user- or agent-supplied path into a repository path.

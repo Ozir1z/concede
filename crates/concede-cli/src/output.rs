@@ -5,8 +5,8 @@ use std::collections::BTreeSet;
 use anyhow::Result;
 use chrono::{DateTime, Local, Utc};
 use concede_core::{
-    Capture, CodeMap, Decision, DecisionState, Edge, LinkOutcome, Log, MapNode, MappedHunk,
-    Mapping, ReviewStatus, Story, StoryKey, StoryStatus, Why, WhyRecord,
+    Capture, CodeMap, ComponentMap, Decision, DecisionState, DepStatus, Edge, LinkOutcome, Log,
+    MapNode, MappedHunk, Mapping, ReviewStatus, Story, StoryKey, StoryStatus, Why, WhyRecord,
 };
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -462,6 +462,56 @@ pub fn uses_json(map: &CodeMap, node: &MapNode) -> Value {
         "uses": map.uses(&node.id).collect::<Vec<_>>(),
         "used_by": map.used_by(&node.id).collect::<Vec<_>>(),
     })
+}
+
+/// A short tag for a dependency's status.
+fn dep_tag(status: DepStatus) -> &'static str {
+    match status {
+        DepStatus::Declared => "",
+        DepStatus::Undeclared => "  [undeclared]",
+        DepStatus::DeclaredUnused => "  [declared, unused]",
+    }
+}
+
+pub fn print_components(arch: &ComponentMap) {
+    if arch.components.is_empty() {
+        println!("No .csproj projects found here.");
+        return;
+    }
+    let edges = arch.edges.len();
+    println!(
+        "Architecture: {} component{}, {edges} dependenc{}{}",
+        arch.components.len(),
+        if arch.components.len() == 1 { "" } else { "s" },
+        if edges == 1 { "y" } else { "ies" },
+        if arch.ungrouped_types > 0 {
+            format!(", {} ungrouped types", arch.ungrouped_types)
+        } else {
+            String::new()
+        },
+    );
+    for component in &arch.components {
+        println!();
+        println!(
+            "{}  ({} type{}, {})",
+            component.name,
+            component.type_count,
+            if component.type_count == 1 { "" } else { "s" },
+            component.project_file,
+        );
+        let deps: Vec<&_> = arch.depends_on(&component.id).collect();
+        for edge in deps {
+            let to = arch
+                .component(&edge.to)
+                .map_or(edge.to.as_str(), |c| c.name.as_str());
+            let count = if edge.count > 0 {
+                format!("{:>3}x", edge.count)
+            } else {
+                "   ·".to_owned()
+            };
+            println!("    → {:<28} {count}{}", to, dep_tag(edge.status));
+        }
+    }
 }
 
 fn story_status_json(status: StoryStatus) -> &'static str {

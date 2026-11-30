@@ -14,6 +14,7 @@
 
 pub mod change_store;
 pub mod code_map;
+pub mod components;
 mod concede;
 pub mod error;
 pub mod git;
@@ -28,6 +29,7 @@ mod validate;
 
 pub use change_store::ChangeStore;
 pub use code_map::{CodeMap, Edge, Language, Location, MapNode, MapProblem, MapStep, NodeKind};
+pub use components::{Component, ComponentEdge, ComponentMap, DepStatus};
 pub use concede::{
     Concede, FileRef, LinkOutcome, MappedHunk, NewCapture, NewDecision, ReviewOutcome, Target,
     UNCONFIGURED_RULE, Why, WhyEntry, WhyRecord,

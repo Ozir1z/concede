@@ -1,0 +1,549 @@
+//! Architecture-level **components** (VISION Level 1, ADR 0019).
+//!
+//! A component is one .NET project (`.csproj`). This module builds, from the repository's
+//! project files and the type-level [`CodeMap`] (ADR 0013, 0016):
+//! - one [`Component`] per project file, with its declared `<ProjectReference>`s;
+//! - each type assigned to the component whose directory is the longest path-prefix of the
+//!   type's file (so a nested project wins over its parent);
+//! - [`ComponentEdge`]s: the roll-up of type-to-type edges between components, each marked
+//!   [`Declared`](DepStatus::Declared), [`Undeclared`](DepStatus::Undeclared) or
+//!   [`DeclaredUnused`](DepStatus::DeclaredUnused) — declared-but-unused and
+//!   used-but-undeclared are both architecture signals.
+//!
+//! The component id is the project file's repo path: unique and stable, so overlays and
+//! extensions can key facts to it (ADR 0017). Parsing `.csproj` does file I/O; building is
+//! synchronous — call it off the UI thread, like the map.
+
+use std::collections::BTreeMap;
+use std::path::Path;
+
+use serde::Serialize;
+
+use crate::change_store::ChangeStore;
+use crate::code_map::CodeMap;
+use crate::error::Result;
+use crate::model::RepoPath;
+
+/// One .NET project.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Component {
+    /// Stable id: the project file's repo path (e.g. `src/Core/Core.csproj`).
+    pub id: String,
+    /// Display name: the project file's stem (e.g. `Core`).
+    pub name: String,
+    /// The project directory, repo-relative (`""` for a project at the repo root).
+    pub dir: String,
+    /// The project file.
+    pub project_file: RepoPath,
+    /// Ids of the components this project declares a `<ProjectReference>` to, sorted.
+    /// References that don't resolve to a known project are dropped.
+    pub declared_refs: Vec<String>,
+    /// How many types the map assigns to this component.
+    pub type_count: u32,
+}
+
+/// Whether a dependency is declared, used, or both.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DepStatus {
+    /// Declared as a `<ProjectReference>` and actually used.
+    Declared,
+    /// Types reference across the components but no `<ProjectReference>` declares it.
+    Undeclared,
+    /// A `<ProjectReference>` with no actual type usage.
+    DeclaredUnused,
+}
+
+/// A component-to-component dependency: `from` depends on `to`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ComponentEdge {
+    pub from: String,
+    pub to: String,
+    /// Rolled-up count of type mentions across the components (0 when declared but unused).
+    pub count: u32,
+    pub status: DepStatus,
+}
+
+/// The architecture of a repository: its components and the dependencies between them.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct ComponentMap {
+    /// Components, sorted by id.
+    pub components: Vec<Component>,
+    /// Dependencies, sorted by (`from`, `to`).
+    pub edges: Vec<ComponentEdge>,
+    /// Types that fall under no project directory.
+    pub ungrouped_types: u32,
+}
+
+/// A project file parsed into the inputs [`ComponentMap::assemble`] needs, before it is
+/// matched against the map. Kept separate so the roll-up logic is tested without disk I/O.
+#[derive(Debug, Clone)]
+struct RawProject {
+    file: RepoPath,
+    /// Raw `Include` values of `<ProjectReference>` elements, as written.
+    ref_includes: Vec<String>,
+}
+
+impl ComponentMap {
+    /// Read the repository's project files and roll the map's type edges up into
+    /// component dependencies. Does file I/O (reads each `.csproj`); keep it off the UI
+    /// thread.
+    pub fn build(vcs: &impl ChangeStore, map: &CodeMap) -> Result<Self> {
+        let files = vcs.files()?;
+        Ok(Self::from_disk(vcs.root(), &files, map))
+    }
+
+    /// Build from `files` under `root`, reading the `.csproj` files among them. Project
+    /// files that can't be read are skipped.
+    pub fn from_disk(root: &Path, files: &[RepoPath], map: &CodeMap) -> Self {
+        let projects = files
+            .iter()
+            .filter(|p| is_project_file(p))
+            .filter_map(|p| {
+                let source = std::fs::read_to_string(root.join(p.as_str())).ok()?;
+                Some(RawProject {
+                    file: p.clone(),
+                    ref_includes: parse_project_refs(&source),
+                })
+            })
+            .collect();
+        Self::assemble(projects, map)
+    }
+
+    /// Build from in-memory project files (path, contents) and a map; for tests.
+    pub fn from_sources<'a>(
+        projects: impl IntoIterator<Item = (RepoPath, &'a str)>,
+        map: &CodeMap,
+    ) -> Self {
+        let projects = projects
+            .into_iter()
+            .map(|(file, source)| RawProject {
+                file,
+                ref_includes: parse_project_refs(source),
+            })
+            .collect();
+        Self::assemble(projects, map)
+    }
+
+    /// The component with this id.
+    pub fn component(&self, id: &str) -> Option<&Component> {
+        self.components.iter().find(|c| c.id == id)
+    }
+
+    /// Edges out of component `id`: what it depends on.
+    pub fn depends_on<'a>(&'a self, id: &'a str) -> impl Iterator<Item = &'a ComponentEdge> {
+        self.edges.iter().filter(move |e| e.from == id)
+    }
+
+    /// Edges into component `id`: what depends on it.
+    pub fn dependents<'a>(&'a self, id: &'a str) -> impl Iterator<Item = &'a ComponentEdge> {
+        self.edges.iter().filter(move |e| e.to == id)
+    }
+
+    /// The core roll-up: match parsed projects against the map's types and edges.
+    fn assemble(projects: Vec<RawProject>, map: &CodeMap) -> Self {
+        // Build the component list first; the id is the project-file path.
+        let mut components: Vec<Component> = projects
+            .iter()
+            .map(|p| Component {
+                id: p.file.as_str().to_owned(),
+                name: project_name(&p.file),
+                dir: project_dir(&p.file).to_owned(),
+                project_file: p.file.clone(),
+                declared_refs: Vec::new(),
+                type_count: 0,
+            })
+            .collect();
+        components.sort_by(|a, b| a.id.cmp(&b.id));
+
+        // Resolve each project's `<ProjectReference>` includes to component ids. `known` is
+        // owned so it doesn't hold a borrow across the `iter_mut` below.
+        let known: std::collections::HashSet<String> =
+            components.iter().map(|c| c.id.clone()).collect();
+        for project in &projects {
+            let dir = project_dir(&project.file);
+            let mut refs: Vec<String> = project
+                .ref_includes
+                .iter()
+                .filter_map(|inc| resolve_ref(dir, inc))
+                .filter(|id| known.contains(id))
+                .collect();
+            refs.sort();
+            refs.dedup();
+            if let Some(c) = components
+                .iter_mut()
+                .find(|c| c.id == project.file.as_str())
+            {
+                c.declared_refs = refs;
+            }
+        }
+
+        // Assign every type to a component by longest directory prefix, counting types.
+        // `dirs` is sorted longest-first so the first prefix match is the most specific.
+        let mut dirs: Vec<(String, String)> = components
+            .iter()
+            .map(|c| (c.dir.clone(), c.id.clone()))
+            .collect();
+        dirs.sort_by_key(|(dir, _)| std::cmp::Reverse(dir.len()));
+
+        let mut type_component: BTreeMap<&str, String> = BTreeMap::new();
+        let mut ungrouped_types = 0u32;
+        let mut counts: BTreeMap<String, u32> = BTreeMap::new();
+        for node in map.nodes().filter(|n| n.kind.is_type()) {
+            let Some(file) = node.locations.first().map(|l| l.path.as_str()) else {
+                continue;
+            };
+            match dirs.iter().find(|(dir, _)| dir_contains(dir, file)) {
+                Some((_, id)) => {
+                    type_component.insert(node.id.as_str(), id.clone());
+                    *counts.entry(id.clone()).or_default() += 1;
+                }
+                None => ungrouped_types += 1,
+            }
+        }
+        for c in &mut components {
+            c.type_count = counts.get(&c.id).copied().unwrap_or(0);
+        }
+
+        // Roll type edges up into used (from, to) component pairs.
+        let mut used: BTreeMap<(String, String), u32> = BTreeMap::new();
+        for edge in &map.edges {
+            let (Some(from), Some(to)) = (
+                type_component.get(edge.from.as_str()),
+                type_component.get(edge.to.as_str()),
+            ) else {
+                continue;
+            };
+            if from != to {
+                *used.entry((from.clone(), to.clone())).or_default() += edge.count;
+            }
+        }
+
+        // Merge used pairs with declared references into one edge set.
+        let mut edges: BTreeMap<(String, String), ComponentEdge> = BTreeMap::new();
+        for ((from, to), count) in used {
+            let declared = components
+                .iter()
+                .find(|c| c.id == from)
+                .is_some_and(|c| c.declared_refs.contains(&to));
+            let status = if declared {
+                DepStatus::Declared
+            } else {
+                DepStatus::Undeclared
+            };
+            edges.insert(
+                (from.clone(), to.clone()),
+                ComponentEdge {
+                    from,
+                    to,
+                    count,
+                    status,
+                },
+            );
+        }
+        for c in &components {
+            for to in &c.declared_refs {
+                edges
+                    .entry((c.id.clone(), to.clone()))
+                    .or_insert_with(|| ComponentEdge {
+                        from: c.id.clone(),
+                        to: to.clone(),
+                        count: 0,
+                        status: DepStatus::DeclaredUnused,
+                    });
+            }
+        }
+        let edges = edges.into_values().collect();
+
+        ComponentMap {
+            components,
+            edges,
+            ungrouped_types,
+        }
+    }
+}
+
+/// Whether `path` is a .NET project file.
+fn is_project_file(path: &RepoPath) -> bool {
+    path.as_str()
+        .rsplit_once('.')
+        .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("csproj"))
+}
+
+/// A project file's directory, repo-relative (`""` at the repo root).
+fn project_dir(file: &RepoPath) -> &str {
+    file.as_str().rsplit_once('/').map_or("", |(dir, _)| dir)
+}
+
+/// A project file's display name: its stem (`src/Core/Core.csproj` → `Core`).
+fn project_name(file: &RepoPath) -> String {
+    let base = file
+        .as_str()
+        .rsplit_once('/')
+        .map_or(file.as_str(), |(_, b)| b);
+    base.strip_suffix(".csproj")
+        .or_else(|| base.rsplit_once('.').map(|(stem, _)| stem))
+        .unwrap_or(base)
+        .to_owned()
+}
+
+/// Whether directory `dir` contains `file` (a path-segment prefix). `""` contains
+/// everything, so a root-level project is the fallback owner.
+fn dir_contains(dir: &str, file: &str) -> bool {
+    dir.is_empty()
+        || file
+            .strip_prefix(dir)
+            .is_some_and(|rest| rest.starts_with('/'))
+}
+
+/// Resolve a `<ProjectReference Include="…">` value against the project's directory into a
+/// repo-relative path (the referenced component's id). Backslashes are normalised and
+/// `.`/`..` segments are applied; `None` if it escapes the repository root.
+fn resolve_ref(project_dir: &str, include: &str) -> Option<String> {
+    // `normalized` outlives the borrows in `parts`, so the segments can be `&str`.
+    let normalized = include.replace('\\', "/");
+    let mut parts: Vec<&str> = if project_dir.is_empty() {
+        Vec::new()
+    } else {
+        project_dir.split('/').collect()
+    };
+    for seg in normalized.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                parts.pop()?;
+            }
+            s => parts.push(s),
+        }
+    }
+    Some(parts.join("/"))
+}
+
+/// Extract the `Include` values of every `<ProjectReference>` element in a `.csproj`.
+/// Uses quick-xml so commented-out references and attribute order don't trip it up.
+pub fn parse_project_refs(source: &str) -> Vec<String> {
+    use quick_xml::events::Event;
+    use quick_xml::reader::Reader;
+
+    let mut reader = Reader::from_str(source);
+    reader.config_mut().trim_text(true);
+    let mut includes = Vec::new();
+    let mut buf = Vec::new();
+    loop {
+        match reader.read_event_into(&mut buf) {
+            Ok(Event::Empty(e)) | Ok(Event::Start(e))
+                if local_eq(e.local_name().into_inner(), b"ProjectReference") =>
+            {
+                for attr in e.attributes().flatten() {
+                    if local_eq(attr.key.local_name().into_inner(), b"Include")
+                        && let Ok(value) = quick_xml::escape::unescape(&attr.value)
+                    {
+                        includes.push(value.into_owned());
+                    }
+                }
+            }
+            Ok(Event::Eof) | Err(_) => break,
+            _ => {}
+        }
+        buf.clear();
+    }
+    includes
+}
+
+/// Local-name equality against a byte-string literal, regardless of whether quick-xml
+/// hands back `&str` or `&[u8]`.
+fn local_eq(name: impl AsRef<[u8]>, want: &[u8]) -> bool {
+    name.as_ref() == want
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn p(path: &str) -> RepoPath {
+        RepoPath::new(path).unwrap()
+    }
+
+    #[test]
+    fn parses_project_references() {
+        let csproj = r#"<Project Sdk="Microsoft.NET.Sdk">
+  <ItemGroup>
+    <ProjectReference Include="..\Core\Core.csproj" />
+    <!-- <ProjectReference Include="..\Dead\Dead.csproj" /> -->
+    <PackageReference Include="Serilog" Version="3.0.0" />
+    <ProjectReference Include="../Shared/Shared.csproj"></ProjectReference>
+  </ItemGroup>
+</Project>
+"#;
+        assert_eq!(
+            parse_project_refs(csproj),
+            vec!["..\\Core\\Core.csproj", "../Shared/Shared.csproj"]
+        );
+    }
+
+    #[test]
+    fn resolves_references_relative_to_the_project_dir() {
+        assert_eq!(
+            resolve_ref("src/Web", "..\\Core\\Core.csproj").as_deref(),
+            Some("src/Core/Core.csproj")
+        );
+        assert_eq!(
+            resolve_ref("src/Web", "../../lib/Util/Util.csproj").as_deref(),
+            Some("lib/Util/Util.csproj")
+        );
+        assert_eq!(
+            resolve_ref("App", "./App.csproj").as_deref(),
+            Some("App/App.csproj")
+        );
+        // Escapes the repo root.
+        assert_eq!(resolve_ref("", "../Outside.csproj"), None);
+    }
+
+    /// Clean-architecture shape: Web → Infrastructure → Core, Web → Core.
+    const CORE: &str = "\
+namespace Shop.Core {
+  public interface IRepo<T> { T Get(); }
+  public class Order { public int Id; }
+}
+";
+    const INFRA: &str = "\
+using Shop.Core;
+namespace Shop.Infra {
+  public class SqlRepo : IRepo<Order> { public Order Get() => new Order(); }
+}
+";
+    const WEB: &str = "\
+using Shop.Core;
+using Shop.Infra;
+namespace Shop.Web {
+  public class OrdersController { SqlRepo repo; Order o; }
+}
+";
+
+    fn eshop_like() -> ComponentMap {
+        let map = CodeMap::from_sources([
+            (p("src/Core/Order.cs"), CORE),
+            (p("src/Infra/SqlRepo.cs"), INFRA),
+            (p("src/Web/OrdersController.cs"), WEB),
+        ]);
+        ComponentMap::from_sources(
+            [
+                (p("src/Core/Core.csproj"), "<Project></Project>"),
+                (
+                    p("src/Infra/Infra.csproj"),
+                    r#"<Project><ItemGroup><ProjectReference Include="..\Core\Core.csproj"/></ItemGroup></Project>"#,
+                ),
+                (
+                    p("src/Web/Web.csproj"),
+                    r#"<Project><ItemGroup>
+                        <ProjectReference Include="..\Core\Core.csproj"/>
+                        <ProjectReference Include="..\Infra\Infra.csproj"/>
+                    </ItemGroup></Project>"#,
+                ),
+            ],
+            &map,
+        )
+    }
+
+    #[test]
+    fn components_carry_name_dir_and_type_count() {
+        let arch = eshop_like();
+        let names: Vec<_> = arch.components.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, vec!["Core", "Infra", "Web"]);
+        let core = arch.component("src/Core/Core.csproj").unwrap();
+        assert_eq!(core.dir, "src/Core");
+        assert_eq!(core.type_count, 2); // IRepo<T>, Order
+        assert_eq!(arch.ungrouped_types, 0);
+    }
+
+    #[test]
+    fn edges_roll_up_type_usage_and_match_declarations() {
+        let arch = eshop_like();
+        let edge = |from: &str, to: &str| {
+            arch.edges
+                .iter()
+                .find(|e| e.from.contains(from) && e.to.contains(to))
+                .cloned()
+        };
+        // Web uses both Core and Infra, both declared.
+        assert_eq!(edge("Web", "Core").unwrap().status, DepStatus::Declared);
+        assert_eq!(edge("Web", "Infra").unwrap().status, DepStatus::Declared);
+        // Infra uses Core, declared.
+        assert_eq!(edge("Infra", "Core").unwrap().status, DepStatus::Declared);
+        // Core depends on nobody.
+        assert_eq!(arch.depends_on("src/Core/Core.csproj").count(), 0);
+        assert_eq!(arch.dependents("src/Core/Core.csproj").count(), 2);
+    }
+
+    #[test]
+    fn flags_undeclared_and_declared_unused() {
+        let map = CodeMap::from_sources([
+            (p("src/Core/Order.cs"), CORE),
+            (p("src/Web/OrdersController.cs"), WEB),
+        ]);
+        // Web uses Core and Infra in code, but declares only Util (which nothing uses) and
+        // has no Infra project at all, so Infra usage is dropped (unknown component).
+        let arch = ComponentMap::from_sources(
+            [
+                (p("src/Core/Core.csproj"), "<Project></Project>"),
+                (p("src/Util/Util.csproj"), "<Project></Project>"),
+                (
+                    p("src/Web/Web.csproj"),
+                    r#"<Project><ItemGroup>
+                        <ProjectReference Include="..\Util\Util.csproj"/>
+                    </ItemGroup></Project>"#,
+                ),
+            ],
+            &map,
+        );
+        let edge = |from: &str, to: &str| {
+            arch.edges
+                .iter()
+                .find(|e| e.from.contains(from) && e.to.contains(to))
+                .cloned()
+        };
+        // Web uses Core but never declared it: used-but-undeclared.
+        assert_eq!(edge("Web", "Core").unwrap().status, DepStatus::Undeclared);
+        // Web declared Util but never uses it: declared-but-unused, count 0.
+        let util = edge("Web", "Util").unwrap();
+        assert_eq!(util.status, DepStatus::DeclaredUnused);
+        assert_eq!(util.count, 0);
+    }
+
+    #[test]
+    fn nested_projects_win_over_their_parent() {
+        let map = CodeMap::from_sources([
+            (p("src/Outer/A.cs"), "namespace O { class A {} }"),
+            (p("src/Outer/Inner/B.cs"), "namespace I { class B {} }"),
+        ]);
+        let arch = ComponentMap::from_sources(
+            [
+                (p("src/Outer/Outer.csproj"), "<Project></Project>"),
+                (p("src/Outer/Inner/Inner.csproj"), "<Project></Project>"),
+            ],
+            &map,
+        );
+        assert_eq!(
+            arch.component("src/Outer/Outer.csproj").unwrap().type_count,
+            1
+        );
+        assert_eq!(
+            arch.component("src/Outer/Inner/Inner.csproj")
+                .unwrap()
+                .type_count,
+            1
+        );
+    }
+
+    #[test]
+    fn types_outside_any_project_are_ungrouped() {
+        let map = CodeMap::from_sources([(p("loose/X.cs"), "namespace N { class X {} }")]);
+        let arch =
+            ComponentMap::from_sources([(p("src/Core/Core.csproj"), "<Project></Project>")], &map);
+        assert_eq!(arch.ungrouped_types, 1);
+        assert_eq!(
+            arch.component("src/Core/Core.csproj").unwrap().type_count,
+            0
+        );
+    }
+}

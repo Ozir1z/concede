@@ -84,6 +84,15 @@ fn run(cli: Cli) -> Result<()> {
                 Ok(())
             }
         }
+        Command::Components { json } => {
+            let arch = concede.component_map()?;
+            if json {
+                output::print_json(&arch)
+            } else {
+                output::print_components(&arch);
+                Ok(())
+            }
+        }
         Command::Uses { name, json } => {
             let map = concede.code_map()?;
             let found = map.find_types(&name);

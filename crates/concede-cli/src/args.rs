@@ -54,6 +54,13 @@ pub enum Command {
         json: bool,
     },
 
+    /// Show the architecture: components (from .csproj) and their dependencies.
+    Components {
+        /// Print JSON instead of text.
+        #[arg(long)]
+        json: bool,
+    },
+
     /// Show what a type uses and what uses it (type-level, from tree-sitter).
     #[command(
         after_help = "Examples:\n  concede uses OrderService\n  concede uses Services.OrderService"
