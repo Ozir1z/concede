@@ -51,7 +51,9 @@ write time) is the differentiator.
   - Design round (ADR 0020): Level 1 draws the declared skeleton + undeclared uses, tests
     in one *Tests* box, layers from structure only, merged ports, two-line labels.
     Templates: Level 0 portfolio (`levels.rs`; Esc at the top of Level 1), Level 2 story
-    lens (`s`), Level 4 read-only code (Enter on a Level 3 leaf).
+    lens (`s`), Level 4 read-only code (Enter on a Level 3 leaf). A level bar under the
+    header shows where you are and jumps on click; double-click = Enter everywhere (a class
+    or member opens its code); mouse back = Esc.
 - Tests green (`cargo test --workspace`), clippy and fmt clean.
 
 ## Open items from the user

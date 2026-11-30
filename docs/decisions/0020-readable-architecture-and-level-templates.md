@@ -61,6 +61,17 @@ placeholder depth:
 - **Level 4, Code:** Enter on a leaf in Level 3 shows its file read-only with the node's
   lines highlighted. Esc returns to the same spot.
 
+**Where am I, and the mouse everywhere** (follow-up the same day):
+- A **level bar** under the header shows all five levels (`0 Portfolio › 1 Architecture ›
+  2 Story › 3 Structure › 4 Code`), with the current one lit and the place inside it on the
+  right. Click a level to jump there, keeping your place: the selected project, the
+  Level 3 selection. Levels that need a selection first (Structure needs a project, Code
+  needs a type or member) are shown faded.
+- **Double-click does what Enter does**, everywhere: a project zooms in, a story zooms into
+  its main project, the portfolio card opens the repo, and a namespace opens up. A
+  **class or member opens its code** directly. Clicking empty canvas clears the Level 1
+  selection, and the mouse's **back button** steps up a level like Esc.
+
 ## Alternatives rejected
 
 - **An HTML prototype for the design rounds.** Faster to tweak, but it would judge a

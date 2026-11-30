@@ -221,9 +221,23 @@ impl ConcedeRoot {
         true
     }
 
-    /// Select the node at `path` (a mouse click).
-    fn map_select(&mut self, path: Vec<usize>) {
+    /// A click on the node at `path`: select it; a double-click zooms in like Enter,
+    /// except that a type or member opens its code directly (a namespace opens up).
+    fn map_click(&mut self, path: Vec<usize>, clicks: usize) {
         self.ws.map_selected = path;
+        if clicks < 2 {
+            return;
+        }
+        let namespace = self
+            .ws
+            .structure()
+            .and_then(|m| m.node(&self.ws.map_selected))
+            .is_some_and(|n| n.kind.is_namespace());
+        if namespace {
+            self.map_step(MapStep::Into);
+        } else {
+            self.open_code();
+        }
     }
 
     /// The map view's body: loading/empty states, or the map plus a breadcrumb bar.
@@ -369,10 +383,12 @@ impl ConcedeRoot {
             .cursor_pointer()
             .when(selected, |d| d.bg(rgb(ROW_SELECTED)))
             .when(!selected, |d| d.hover(|s| s.bg(rgb(ROW_HOVER))))
-            .on_click(cx.listener(move |this, _ev, _window, cx| {
-                this.map_select(click_path.clone());
-                cx.notify();
-            }))
+            .on_click(
+                cx.listener(move |this, ev: &gpui::ClickEvent, _window, cx| {
+                    this.map_click(click_path.clone(), ev.click_count());
+                    cx.notify();
+                }),
+            )
             .child(
                 div()
                     .text_color(rgb(kind_color(NodeKind::Namespace)))
@@ -429,10 +445,12 @@ impl ConcedeRoot {
             .cursor_pointer()
             .when(selected, |d| d.bg(rgb(ROW_SELECTED)))
             .when(!selected, |d| d.hover(|s| s.bg(rgb(ROW_HOVER))))
-            .on_click(cx.listener(move |this, _ev, _window, cx| {
-                this.map_select(click_path.clone());
-                cx.notify();
-            }))
+            .on_click(
+                cx.listener(move |this, ev: &gpui::ClickEvent, _window, cx| {
+                    this.map_click(click_path.clone(), ev.click_count());
+                    cx.notify();
+                }),
+            )
             .child(badge(kind_glyph(node.kind), color))
             .child(
                 div()
@@ -535,10 +553,12 @@ impl ConcedeRoot {
             .border_color(rgb(DIVIDER))
             .cursor_pointer()
             .hover(|s| s.bg(rgb(ROW_HOVER)))
-            .on_click(cx.listener(move |this, _ev, _window, cx| {
-                this.map_select(click_path.clone());
-                cx.notify();
-            }))
+            .on_click(
+                cx.listener(move |this, ev: &gpui::ClickEvent, _window, cx| {
+                    this.map_click(click_path.clone(), ev.click_count());
+                    cx.notify();
+                }),
+            )
             .child(badge(kind_glyph(node.kind), kind_color(node.kind)))
             .child(div().text_sm().text_color(rgb(MUTED)).child(format!(
                 "{}  {}",
@@ -569,10 +589,12 @@ impl ConcedeRoot {
             .cursor_pointer()
             .when(selected, |d| d.bg(rgb(ROW_SELECTED)))
             .when(!selected, |d| d.hover(|s| s.bg(rgb(ROW_HOVER))))
-            .on_click(cx.listener(move |this, _ev, _window, cx| {
-                this.map_select(click_path.clone());
-                cx.notify();
-            }))
+            .on_click(
+                cx.listener(move |this, ev: &gpui::ClickEvent, _window, cx| {
+                    this.map_click(click_path.clone(), ev.click_count());
+                    cx.notify();
+                }),
+            )
             .child(
                 div()
                     .w(px(26.0))

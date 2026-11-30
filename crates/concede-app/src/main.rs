@@ -1254,27 +1254,22 @@ impl Render for ConcedeRoot {
         let hint = if self.ws.code.is_some() {
             "editing · type to change · ⌘S save · esc discard & back"
         } else if self.ws.view == View::Map && self.ws.zoom == ZoomLevel::Portfolio {
-            "enter open · v stories"
+            "enter or double-click open"
         } else if self.ws.view == View::Map && self.ws.zoom == ZoomLevel::Story {
-            "j/k story · enter zoom into its main project · s/esc lens off · v stories"
+            "j/k story · enter or double-click: its main project · s/esc lens off"
         } else if self.ws.view == View::Map && self.ws.zoom == ZoomLevel::Code {
-            "esc back to the structure · v stories"
+            "j/k scroll · esc back to the structure"
         } else if self.ws.view == View::Map && self.ws.zoom == ZoomLevel::Architecture {
             if self.vim {
-                "j/k project · l zoom in · s story lens · h overview, portfolio · v stories"
+                "j/k project · l or double-click zoom in · s story lens · h up"
             } else {
-                "j/k project · enter zoom in · s story lens · esc overview, portfolio · v stories"
+                "j/k project · enter or double-click zoom in · s story lens · esc up"
             }
         } else if self.ws.view == View::Map {
-            match (self.vim, self.ws.component.is_some()) {
-                (true, true) => {
-                    "j/k sibling · l into · h out (to architecture at the top) · v stories"
-                }
-                (true, false) => "j/k sibling · l into · h out · v stories",
-                (false, true) => {
-                    "j/k sibling · enter into · esc out (to architecture at the top) · v stories"
-                }
-                (false, false) => "j/k or ↑/↓ sibling · →/enter into · ←/esc out · v stories",
+            if self.vim {
+                "j/k sibling · l into, code at a leaf · double-click: code · h up"
+            } else {
+                "j/k sibling · enter into, code at a leaf · double-click: code · esc up"
             }
         } else if self.vim {
             "j/k move · l detail · h list · a/r review · ⇧A/⇧R story · c edit"
@@ -1304,6 +1299,9 @@ impl Render for ConcedeRoot {
             )
             .child(div().flex_1())
             .child(div().text_sm().text_color(rgb(FAINT)).child(hint));
+
+        let level_bar =
+            (self.ws.view == View::Map && self.ws.code.is_none()).then(|| self.level_bar(cx));
 
         let body = if self.ws.code.is_some() {
             self.code_pane(cx)
@@ -1386,28 +1384,9 @@ impl Render for ConcedeRoot {
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &FocusList, _window, cx| {
-                match (this.ws.view, this.ws.zoom) {
-                    // Esc clears the selection first, then zooms out to the portfolio.
-                    (View::Map, ZoomLevel::Architecture) => {
-                        if this.ws.arch_selected.is_some() {
-                            this.arch_clear();
-                        } else {
-                            this.open_portfolio();
-                        }
-                    }
-                    (View::Map, ZoomLevel::Story) => this.toggle_story_lens(),
-                    (View::Map, ZoomLevel::Structure) => {
-                        if !this.map_step(MapStep::Out) {
-                            if this.ws.component.is_some() {
-                                this.zoom_out();
-                            } else {
-                                this.open_portfolio();
-                            }
-                        }
-                    }
-                    (View::Map, ZoomLevel::Code) => this.close_code(),
-                    (View::Map, ZoomLevel::Portfolio) => {}
-                    (View::Stories, _) => this.ws.focus_area = FocusArea::List,
+                match this.ws.view {
+                    View::Map => this.go_back(),
+                    View::Stories => this.ws.focus_area = FocusArea::List,
                 }
                 cx.notify();
             }))
@@ -1509,7 +1488,18 @@ impl Render for ConcedeRoot {
                     }
                 }),
             )
+            // The mouse's back button steps up a level, like Esc.
+            .on_mouse_down(
+                MouseButton::Navigate(gpui::NavigationDirection::Back),
+                cx.listener(|this, _ev: &gpui::MouseDownEvent, _window, cx| {
+                    if this.ws.view == View::Map && this.ws.code.is_none() {
+                        this.go_back();
+                        cx.notify();
+                    }
+                }),
+            )
             .child(header)
+            .children(level_bar)
             .child(body);
 
         self.frame_stats.record(build_start.elapsed());
@@ -1549,37 +1539,11 @@ impl ConcedeRoot {
 
     /// The header's summary for the current view.
     fn header_counts(&self) -> String {
-        match (
-            self.ws.view,
-            self.ws.zoom,
-            self.ws.arch(),
-            self.ws.structure(),
-        ) {
-            (View::Map, ZoomLevel::Portfolio, ..) => "Portfolio".to_owned(),
-            (View::Map, ZoomLevel::Architecture, Some(_), _) => {
-                format!("{} › Architecture", self.ws.display_name)
-            }
-            (View::Map, ZoomLevel::Story, ..) => {
-                format!("{} › Architecture › Story lens", self.ws.display_name)
-            }
-            (View::Map, ZoomLevel::Code, ..) => {
-                let place = self
-                    .ws
-                    .code_view
-                    .as_ref()
-                    .map_or(String::new(), |v| v.title.clone());
-                format!("{} › Code › {place}", self.ws.display_name)
-            }
-            (View::Map, ZoomLevel::Structure, arch, Some(map)) => {
+        // In the map, where you are is the level bar's job; the header keeps the sizes.
+        match (self.ws.view, self.ws.zoom, self.ws.structure()) {
+            (View::Map, ZoomLevel::Structure, Some(map)) => {
                 let types = map.nodes().filter(|n| n.kind.is_type()).count();
-                let counts = format!("{} files · {types} types", map.files.len());
-                match (arch, self.ws.component) {
-                    (Some(arch), Some(i)) => format!(
-                        "{} › {} · {counts}",
-                        self.ws.display_name, arch.nodes[i].name
-                    ),
-                    _ => counts,
-                }
+                format!("{} files · {types} types", map.files.len())
             }
             (View::Map, ..) => String::new(),
             (View::Stories, ..) => format!(

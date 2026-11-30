@@ -167,7 +167,11 @@ Level 3; the home becomes Level 1, Architecture. Reference codebase: eShopOnWeb 
     Level 1), Level 2 story lens (`s`: touched projects glow, dependents marked "may be
     affected"; `CONCEDE_FIXTURES=1` for labelled examples), Level 4 read-only code (Enter
     on a leaf in Level 3).
-  - ⏳ the user's hands-on check of the whole zoom path.
+  - Level bar (all five levels, current lit, click to jump; place on the right) and mouse
+    parity: double-click = Enter everywhere, a class or member opens its code, canvas
+    click clears, mouse back = Esc.
+  - ⏳ the user's hands-on check of the whole zoom path (mouse included: clicks can't be
+    driven in the snapshot session).
 - Step 5 — change heat + story lens at every level, ripple along edges (Level 2 lens
   template exists; heat via the fact seam and the Level 3 lens remain)
 - Step 6 — zoom to code (Level 4; read-only template exists)

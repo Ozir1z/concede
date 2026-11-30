@@ -632,6 +632,11 @@ impl ConcedeRoot {
         handle.set_offset(point(handle.offset().x, px(-target.clamp(0.0, max))));
     }
 
+    /// Scroll the selected box into view (after a jump back to Level 1).
+    pub(crate) fn arch_reveal_selected(&self) {
+        self.arch_reveal();
+    }
+
     /// Zoom from Level 1 into the selected box's structure (Level 3).
     pub(crate) fn zoom_in(&mut self) {
         let Some(index) = self.arch_selected_index() else {
@@ -866,6 +871,8 @@ impl ConcedeRoot {
                     .when(!is_selected, |d| d.hover(|s| s.bg(rgb(ROW_HOVER))))
                     .on_click(
                         cx.listener(move |this, ev: &gpui::ClickEvent, _window, cx| {
+                            // The canvas behind clears the selection; this click is the box's.
+                            cx.stop_propagation();
                             this.arch_select(pos);
                             if ev.click_count() >= 2 {
                                 this.zoom_in();
@@ -894,6 +901,13 @@ impl ConcedeRoot {
             .overflow_scroll()
             .track_scroll(&self.ws.arch_scroll)
             .on_scroll(cx.listener(|_this, _ev, _window, cx| cx.notify()))
+            // A click on empty canvas clears the selection.
+            .on_click(cx.listener(|this, _: &gpui::ClickEvent, _window, cx| {
+                if this.ws.zoom == ZoomLevel::Architecture {
+                    this.arch_clear();
+                    cx.notify();
+                }
+            }))
             .child(graph);
 
         let graph_area = div()

@@ -94,7 +94,229 @@ pub(crate) fn example_stories(arch: &ArchModel) -> Vec<LensStory> {
     .collect()
 }
 
+/// The levels in zoom order, with their number and name for the level bar.
+const LEVELS: [(ZoomLevel, &str); 5] = [
+    (ZoomLevel::Portfolio, "Portfolio"),
+    (ZoomLevel::Architecture, "Architecture"),
+    (ZoomLevel::Story, "Story"),
+    (ZoomLevel::Structure, "Structure"),
+    (ZoomLevel::Code, "Code"),
+];
+
 impl ConcedeRoot {
+    // ---- Moving between levels -----------------------------------------------------
+
+    /// One step up (Esc, the mouse's back button): clear a Level 1 selection first, then
+    /// zoom out level by level to the portfolio.
+    pub(crate) fn go_back(&mut self) {
+        match self.ws.zoom {
+            ZoomLevel::Portfolio => {}
+            ZoomLevel::Architecture => {
+                if self.ws.arch_selected.is_some() {
+                    self.arch_clear();
+                } else {
+                    self.open_portfolio();
+                }
+            }
+            ZoomLevel::Story => self.toggle_story_lens(),
+            ZoomLevel::Structure => {
+                if !self.map_step(concede_core::MapStep::Out) {
+                    if self.ws.component.is_some() {
+                        self.zoom_out();
+                    } else {
+                        self.open_portfolio();
+                    }
+                }
+            }
+            ZoomLevel::Code => self.close_code(),
+        }
+    }
+
+    /// Whether the level bar can jump to `level` from here: Level 3 needs a project
+    /// (selected, or zoomed into) when the repo has projects; Level 4 needs a type or
+    /// member selected in Level 3. Levels 1 and 2 need projects.
+    fn level_reachable(&self, level: ZoomLevel) -> bool {
+        let has_arch = self.ws.arch().is_some();
+        match level {
+            ZoomLevel::Portfolio => true,
+            ZoomLevel::Architecture | ZoomLevel::Story => has_arch,
+            ZoomLevel::Structure => {
+                !has_arch || self.ws.component.is_some() || self.ws.arch_selected.is_some()
+            }
+            ZoomLevel::Code => {
+                self.ws.zoom == ZoomLevel::Code
+                    || (self.ws.zoom == ZoomLevel::Structure
+                        && self
+                            .ws
+                            .structure()
+                            .and_then(|m| m.node(&self.ws.map_selected))
+                            .is_some_and(|n| !n.kind.is_namespace()))
+            }
+        }
+    }
+
+    /// Jump straight to `level` (a click on the level bar), keeping the place where it
+    /// makes sense: the selected project, the Level 3 selection.
+    pub(crate) fn jump_to(&mut self, level: ZoomLevel) {
+        if level == self.ws.zoom || !self.level_reachable(level) {
+            return;
+        }
+        let leaving_code = self.ws.zoom == ZoomLevel::Code;
+        if leaving_code {
+            self.close_code();
+        }
+        match level {
+            ZoomLevel::Portfolio => self.open_portfolio(),
+            ZoomLevel::Architecture | ZoomLevel::Story => {
+                self.ws.component = None;
+                self.ws.zoom = level;
+                self.arch_reveal_selected();
+                self.primed = false;
+            }
+            ZoomLevel::Structure => {
+                if leaving_code {
+                    return;
+                }
+                if self.ws.arch().is_none() {
+                    self.ws.zoom = ZoomLevel::Structure;
+                } else if self.ws.component.is_some() {
+                    self.ws.zoom = ZoomLevel::Structure;
+                    self.ws.map_reveal.set(true);
+                } else {
+                    self.zoom_in();
+                }
+                self.primed = false;
+            }
+            ZoomLevel::Code => {
+                self.open_code();
+            }
+        }
+    }
+
+    /// The bar under the header: every level as a step, the current one lit, reachable
+    /// ones clickable; then where you are inside it.
+    pub(crate) fn level_bar(&self, cx: &mut Context<Self>) -> AnyElement {
+        let current = self.ws.zoom;
+        let mut steps = div().flex().items_center().gap_1();
+        for (i, &(level, name)) in LEVELS.iter().enumerate() {
+            let active = level == current;
+            let reachable = self.level_reachable(level);
+            if i > 0 {
+                steps = steps.child(div().text_xs().text_color(rgb(DIVIDER)).child("›"));
+            }
+            steps = steps.child(
+                div()
+                    .id(("level", i))
+                    .flex()
+                    .items_baseline()
+                    .gap_1()
+                    .px_2()
+                    .py_0p5()
+                    .rounded_md()
+                    .text_sm()
+                    .when(active, |d| d.bg(rgb(ROW_SELECTED)))
+                    .when(!active && reachable, |d| {
+                        d.cursor_pointer()
+                            .hover(|s| s.bg(rgb(crate::ROW_HOVER)))
+                            .on_click(cx.listener(move |this, _: &gpui::ClickEvent, _w, cx| {
+                                this.jump_to(level);
+                                cx.notify();
+                            }))
+                    })
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(if active { ACCENT } else { FAINT }))
+                            .child(i.to_string()),
+                    )
+                    .child(
+                        div()
+                            .text_color(rgb(if active {
+                                TEXT
+                            } else if reachable {
+                                MUTED
+                            } else {
+                                DIVIDER
+                            }))
+                            .child(name),
+                    ),
+            );
+        }
+        div()
+            .flex()
+            .items_center()
+            .gap_4()
+            .px_4()
+            .py_1p5()
+            .border_b_1()
+            .border_color(rgb(DIVIDER))
+            .bg(rgb(PANEL))
+            .child(steps)
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_sm()
+                    .text_color(rgb(FAINT))
+                    .child(self.place()),
+            )
+            .into_any_element()
+    }
+
+    /// Where you are inside the current level, for the level bar.
+    fn place(&self) -> String {
+        let repo = &self.ws.display_name;
+        let project = || {
+            self.ws
+                .arch()
+                .zip(self.ws.component)
+                .map(|(a, i)| a.nodes[i].name.clone())
+        };
+        match self.ws.zoom {
+            ZoomLevel::Portfolio => "all repositories".to_owned(),
+            ZoomLevel::Architecture => {
+                let selected = self
+                    .ws
+                    .arch()
+                    .zip(self.ws.arch_selected)
+                    .and_then(|(a, pos)| a.at(pos).map(|i| a.nodes[i].name.clone()));
+                match selected {
+                    Some(name) => format!("{repo} · {name} selected"),
+                    None => repo.clone(),
+                }
+            }
+            ZoomLevel::Story => match self.lens_story() {
+                Some(story) => format!("{repo} · {}", story.title),
+                None => repo.clone(),
+            },
+            ZoomLevel::Structure => {
+                let trail = self
+                    .ws
+                    .structure()
+                    .map(|m| {
+                        m.ancestry(&self.ws.map_selected)
+                            .iter()
+                            .map(|n| n.name.clone())
+                            .collect::<Vec<_>>()
+                            .join(" › ")
+                    })
+                    .unwrap_or_default();
+                match project() {
+                    Some(p) => format!("{repo} · {p} · {trail}"),
+                    None => format!("{repo} · {trail}"),
+                }
+            }
+            ZoomLevel::Code => match (&self.ws.code_view, project()) {
+                (Some(v), Some(p)) => {
+                    format!("{repo} · {p} · {}  ({}:{})", v.title, v.path, v.start)
+                }
+                (Some(v), None) => format!("{repo} · {}  ({}:{})", v.title, v.path, v.start),
+                _ => repo.clone(),
+            },
+        }
+    }
+
     // ---- Level 0 -------------------------------------------------------------------
 
     /// Zoom out from Level 1 to the portfolio.
@@ -303,10 +525,15 @@ impl ConcedeRoot {
                     .rounded_md()
                     .when(is_selected, |d| d.bg(rgb(ROW_SELECTED)))
                     .cursor_pointer()
-                    .on_click(cx.listener(move |this, _: &gpui::ClickEvent, _window, cx| {
-                        this.ws.story_selected = i;
-                        cx.notify();
-                    }))
+                    .on_click(
+                        cx.listener(move |this, ev: &gpui::ClickEvent, _window, cx| {
+                            this.ws.story_selected = i;
+                            if ev.click_count() >= 2 {
+                                this.story_zoom_in();
+                            }
+                            cx.notify();
+                        }),
+                    )
                     .child(
                         div()
                             .text_sm()
