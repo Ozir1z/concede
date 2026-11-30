@@ -15,6 +15,8 @@ use gpui::{
     px, rgb,
 };
 
+use crate::levels::{LENS, LENS_BG, LensStory, RIPPLE};
+use crate::workspace::ZoomLevel;
 use crate::{
     ACCENT, ConcedeRoot, DIVIDER, FAINT, MUTED, PANEL, ROW_HOVER, TEXT, centered_message,
     vertical_scrollbar,
@@ -57,6 +59,11 @@ pub(crate) struct ArchNode {
 }
 
 impl ArchNode {
+    /// How many types the box holds.
+    pub(crate) fn types(&self) -> u32 {
+        self.types
+    }
+
     /// The name split for a two-line label: the dotted prefix (`Infrastructure.`), shown
     /// small, and the last segment (`Persistence`), shown large.
     fn label(&self) -> (Option<&str>, &str) {
@@ -94,6 +101,12 @@ impl ArchEdge {
         !self.from_group
             && (self.status == DepStatus::Undeclared || (self.structural() && !self.implied))
     }
+}
+
+/// A story seen on Level 1 (Level 2): files touched per box, and the ripple.
+pub(crate) struct Lens {
+    pub(crate) touched: Vec<u32>,
+    pub(crate) ripple: Vec<bool>,
 }
 
 /// Level 1, ready to draw: computed once on the background task with the map.
@@ -203,6 +216,120 @@ impl ArchModel {
             self.layout.width + 2.0 * PAD,
             self.layout.height + 2.0 * PAD + U_DEPTH,
         )
+    }
+
+    /// A small picture of the architecture for the portfolio card: the boxes as blocks
+    /// and the skeleton's arrows as lines, scaled to fit.
+    pub(crate) fn thumbnail(&self) -> AnyElement {
+        const W: f32 = 306.0;
+        const H: f32 = 120.0;
+        let scale = (W / self.layout.width.max(1.0))
+            .min(H / self.layout.height.max(1.0))
+            .min(0.5);
+        let (dx, dy) = (
+            (W - self.layout.width * scale) / 2.0,
+            (H - self.layout.height * scale) / 2.0,
+        );
+        let at = |x: f32, y: f32| (dx + x * scale, dy + y * scale);
+        let blocks: Vec<(f32, f32, f32, f32, bool)> = self
+            .layout
+            .nodes
+            .iter()
+            .map(|p| {
+                let (x, y) = at(p.x, p.y);
+                let group = self.nodes.iter().any(|n| n.id == p.id && n.group);
+                (x, y, p.width * scale, p.height * scale, group)
+            })
+            .collect();
+        let lines: Vec<((f32, f32), (f32, f32))> = self
+            .routes
+            .iter()
+            .map(|r| {
+                let centre = |id: &str, y: f32| {
+                    let x = self.layout.get(id).map_or(0.0, |p| p.x + p.width / 2.0);
+                    at(x, y)
+                };
+                (centre(&r.from, r.start.1), centre(&r.to, r.end.1))
+            })
+            .collect();
+        canvas(
+            |_, _, _| {},
+            move |bounds: Bounds<Pixels>, _, window, _| {
+                let o = bounds.origin;
+                for &((x0, y0), (x1, y1)) in &lines {
+                    let mut line = PathBuilder::stroke(px(1.0));
+                    line.move_to(point(o.x + px(x0), o.y + px(y0)));
+                    let mid = (y0 + y1) / 2.0;
+                    line.cubic_bezier_to(
+                        point(o.x + px(x1), o.y + px(y1)),
+                        point(o.x + px(x0), o.y + px(mid)),
+                        point(o.x + px(x1), o.y + px(mid)),
+                    );
+                    if let Ok(path) = line.build() {
+                        window.paint_path(path, Hsla::from(rgb(EDGE_DECLARED)));
+                    }
+                }
+                for &(x, y, w, h, group) in &blocks {
+                    window.paint_quad(gpui::fill(
+                        Bounds::new(point(o.x + px(x), o.y + px(y)), gpui::size(px(w), px(h))),
+                        rgb(if group { GROUP_BG } else { BOX_ACTIVE }),
+                    ));
+                    window.paint_quad(gpui::outline(
+                        Bounds::new(point(o.x + px(x), o.y + px(y)), gpui::size(px(w), px(h))),
+                        rgb(DIVIDER),
+                        gpui::BorderStyle::Solid,
+                    ));
+                }
+            },
+        )
+        .w(px(W))
+        .h(px(H))
+        .into_any_element()
+    }
+
+    /// How many box-to-box dependencies there are.
+    pub(crate) fn dependency_count(&self) -> usize {
+        self.edges.len()
+    }
+
+    /// The project most others depend on (most incoming arrows, groups aside).
+    pub(crate) fn most_depended_on(&self) -> Option<usize> {
+        (0..self.nodes.len())
+            .filter(|&i| !self.nodes[i].group)
+            .max_by_key(|&i| (self.into(i).count(), std::cmp::Reverse(i)))
+    }
+
+    /// The story lens over these boxes: how many of `files` each box owns, and which
+    /// boxes depend (directly or through others) on a touched one — the ripple.
+    pub(crate) fn lens(&self, files: &[String]) -> Lens {
+        let mut touched = vec![0u32; self.nodes.len()];
+        for file in files {
+            let Some(owner) = self.components.owner_of(file) else {
+                continue;
+            };
+            let Some(c) = self
+                .components
+                .components
+                .iter()
+                .position(|c| c.id == owner.id)
+            else {
+                continue;
+            };
+            if let Some(n) = self.nodes.iter().position(|n| n.members.contains(&c)) {
+                touched[n] += 1;
+            }
+        }
+        let mut ripple = vec![false; self.nodes.len()];
+        let mut stack: Vec<usize> = (0..touched.len()).filter(|&i| touched[i] > 0).collect();
+        while let Some(at) = stack.pop() {
+            for e in self.into(at) {
+                if touched[e.from] == 0 && !ripple[e.from] {
+                    ripple[e.from] = true;
+                    stack.push(e.from);
+                }
+            }
+        }
+        Lens { touched, ripple }
     }
 
     /// Edges out of node `i`.
@@ -511,7 +638,8 @@ impl ConcedeRoot {
             return;
         };
         self.ws.component = Some(index);
-        self.ws.zoom = crate::workspace::ZoomLevel::Structure;
+        self.ws.zoomed_from = ZoomLevel::Architecture;
+        self.ws.zoom = ZoomLevel::Structure;
         self.ws.map_selected = match self.ws.structure() {
             Some(map) if !map.roots.is_empty() => vec![0],
             _ => Vec::new(),
@@ -521,12 +649,13 @@ impl ConcedeRoot {
         self.primed = false;
     }
 
-    /// Zoom back out to Level 1, on the box we zoomed in from.
+    /// Zoom back out to the level we came from (Level 1, or the Level 2 lens), on the
+    /// box we zoomed in from.
     pub(crate) fn zoom_out(&mut self) {
         if self.ws.arch().is_none() {
             return;
         }
-        self.ws.zoom = crate::workspace::ZoomLevel::Architecture;
+        self.ws.zoom = self.ws.zoomed_from;
         self.ws.component = None;
         self.arch_reveal();
         self.primed = false;
@@ -537,7 +666,20 @@ impl ConcedeRoot {
         let Some(arch) = self.ws.arch() else {
             return centered_message("No projects found here.".to_owned());
         };
-        let selected = self.arch_selected_index();
+        // Level 2 is this view through a story lens; the lens replaces the selection.
+        let lens = (self.ws.zoom == ZoomLevel::Story)
+            .then(|| self.lens_story().map(|s| arch.lens(&s.files)))
+            .flatten();
+        let selected = match lens {
+            Some(_) => None,
+            None => self.arch_selected_index(),
+        };
+        // In the lens, an edge into a touched or rippling box from a rippling one carries
+        // the story's effect.
+        let in_ripple = |e: &ArchEdge| {
+            lens.as_ref()
+                .is_some_and(|l| l.ripple[e.from] && (l.touched[e.to] > 0 || l.ripple[e.to]))
+        };
 
         // The overview draws the skeleton; a selection adds all of its own edges, which
         // are routed on demand (a handful of edges: microseconds).
@@ -549,10 +691,18 @@ impl ConcedeRoot {
         let shown: Vec<&ArchEdge> = arch
             .edges
             .iter()
-            .filter(|e| e.in_overview() || relation(e) != Relation::Unrelated)
+            .filter(|e| {
+                e.in_overview()
+                    || relation(e) != Relation::Unrelated
+                    // The lens adds direct, non-implied arrows into what the story touched
+                    // (a test project's, say); the skeleton already carries the rest.
+                    || (in_ripple(e)
+                        && !e.implied
+                        && lens.as_ref().is_some_and(|l| l.touched[e.to] > 0))
+            })
             .collect();
         let routed;
-        let routes: &[Route] = if selected.is_some() {
+        let routes: &[Route] = if selected.is_some() || lens.is_some() {
             let pairs: Vec<(String, String)> = shown
                 .iter()
                 .map(|e| (arch.nodes[e.from].id.clone(), arch.nodes[e.to].id.clone()))
@@ -591,7 +741,17 @@ impl ConcedeRoot {
                     waypoints: route.waypoints.iter().copied().map(shift).collect(),
                     end: shift(centre(&route.to, route.end)),
                     forward: route.forward,
-                    style: arrow_style(edge.status, edge.count, relation(edge)),
+                    style: match &lens {
+                        None => arrow_style(edge.status, edge.count, relation(edge)),
+                        Some(l) => {
+                            let mut style =
+                                arrow_style(edge.status, edge.count, Relation::Unrelated);
+                            if in_ripple(edge) {
+                                style.color = if l.touched[edge.to] > 0 { LENS } else { RIPPLE };
+                            }
+                            style
+                        }
+                    },
                 })
             })
             .collect();
@@ -626,9 +786,21 @@ impl ConcedeRoot {
             let placed = arch.layout.get(&node.id)?;
             let is_selected = selected == Some(index);
             let related = neighbours.contains(&index);
-            let lit = selected.is_none() || is_selected || related;
+            let touched = lens.as_ref().map_or(0, |l| l.touched[index]);
+            let ripple = lens.as_ref().is_some_and(|l| l.ripple[index]);
+            let lit = match &lens {
+                Some(_) => touched > 0 || ripple,
+                None => selected.is_none() || is_selected || related,
+            };
             let (prefix, leaf) = node.label();
-            let detail = if node.group {
+            let detail = if touched > 0 {
+                format!(
+                    "{touched} file{} changed",
+                    if touched == 1 { "" } else { "s" }
+                )
+            } else if ripple {
+                "may be affected".to_owned()
+            } else if node.group {
                 format!("{} projects · {} types", node.members.len(), node.types)
             } else {
                 format!("{} types", node.types)
@@ -641,10 +813,16 @@ impl ConcedeRoot {
                 .text_xs()
                 .text_color(rgb(FAINT))
                 .child(div().truncate().child(prefix.unwrap_or("").to_owned()))
-                .child(div().flex_none().child(detail));
+                .child(
+                    div()
+                        .flex_none()
+                        .when(touched > 0, |d| d.text_color(rgb(LENS)))
+                        .when(ripple, |d| d.text_color(rgb(RIPPLE)))
+                        .child(detail),
+                );
             let title = div()
                 .truncate()
-                .text_color(rgb(if node.group && !is_selected {
+                .text_color(rgb(if node.group && !is_selected && lens.is_none() {
                     MUTED
                 } else if lit {
                     TEXT
@@ -665,7 +843,9 @@ impl ConcedeRoot {
                     .justify_center()
                     .px_3()
                     .rounded_md()
-                    .bg(rgb(if is_selected || related {
+                    .bg(rgb(if touched > 0 {
+                        LENS_BG
+                    } else if is_selected || related {
                         BOX_ACTIVE
                     } else if node.group {
                         GROUP_BG
@@ -673,7 +853,15 @@ impl ConcedeRoot {
                         PANEL
                     }))
                     .border_1()
-                    .border_color(rgb(if is_selected { ACCENT } else { DIVIDER }))
+                    .border_color(rgb(if touched > 0 {
+                        LENS
+                    } else if ripple {
+                        RIPPLE
+                    } else if is_selected {
+                        ACCENT
+                    } else {
+                        DIVIDER
+                    }))
                     .cursor_pointer()
                     .when(!is_selected, |d| d.hover(|s| s.bg(rgb(ROW_HOVER))))
                     .on_click(
@@ -708,20 +896,32 @@ impl ConcedeRoot {
             .on_scroll(cx.listener(|_this, _ev, _window, cx| cx.notify()))
             .child(graph);
 
+        let graph_area = div()
+            .relative()
+            .flex_1()
+            .min_h_0()
+            .min_w_0()
+            .child(scroll)
+            .children(vertical_scrollbar(&self.ws.arch_scroll, cx));
+        let middle = div()
+            .flex()
+            .flex_1()
+            .min_h_0()
+            .when(lens.is_some() || self.ws.zoom == ZoomLevel::Story, |row| {
+                row.child(self.story_list(cx))
+            })
+            .child(graph_area);
+        let bar = match (&lens, self.lens_story()) {
+            (Some(l), Some(story)) if self.ws.zoom == ZoomLevel::Story => lens_bar(arch, l, &story),
+            _ => self.arch_bar(arch, selected),
+        };
         div()
             .flex()
             .flex_col()
             .flex_1()
             .min_h_0()
-            .child(
-                div()
-                    .relative()
-                    .flex_1()
-                    .min_h_0()
-                    .child(scroll)
-                    .children(vertical_scrollbar(&self.ws.arch_scroll, cx)),
-            )
-            .child(self.arch_bar(arch, selected))
+            .child(middle)
+            .child(bar)
             .into_any_element()
     }
 
@@ -813,6 +1013,47 @@ impl ConcedeRoot {
             .when(selected.is_none(), |bar| bar.child(legend))
             .into_any_element()
     }
+}
+
+/// Level 2's bar: what the story touched and what may feel it.
+fn lens_bar(arch: &ArchModel, lens: &Lens, story: &LensStory) -> AnyElement {
+    let names = |pick: &dyn Fn(usize) -> bool| {
+        let list: Vec<&str> = arch
+            .order
+            .iter()
+            .copied()
+            .filter(|&i| pick(i))
+            .map(|i| arch.nodes[i].name.as_str())
+            .collect();
+        if list.is_empty() {
+            "nothing".to_owned()
+        } else {
+            list.join(", ")
+        }
+    };
+    div()
+        .flex()
+        .items_center()
+        .gap_3()
+        .px_4()
+        .py_2()
+        .border_t_1()
+        .border_color(rgb(DIVIDER))
+        .text_sm()
+        .overflow_hidden()
+        .whitespace_nowrap()
+        .child(div().text_color(rgb(TEXT)).child(story.title.clone()))
+        .child(
+            div()
+                .text_color(rgb(LENS))
+                .child(format!("touches {}", names(&|i| lens.touched[i] > 0))),
+        )
+        .child(
+            div()
+                .text_color(rgb(RIPPLE))
+                .child(format!("may affect {}", names(&|i| lens.ripple[i]))),
+        )
+        .into_any_element()
 }
 
 /// One legend entry: a short line sample and its label.
@@ -911,6 +1152,31 @@ mod tests {
         assert!(find("Web", "Infra").in_overview());
         // Test edges never show in the overview.
         assert!(!find("Tests", "Web").in_overview());
+    }
+
+    #[test]
+    fn the_lens_counts_touched_files_and_ripples_to_dependents() {
+        use DepStatus::*;
+        let map = ComponentMap {
+            components: vec![
+                component("Core", &[], false),
+                component("Infra", &["Core"], false),
+                component("Web", &["Infra"], false),
+                component("Tool", &[], false),
+            ],
+            edges: vec![
+                edge("Infra", "Core", Declared),
+                edge("Web", "Infra", Declared),
+            ],
+            ungrouped_types: 0,
+        };
+        let arch = ArchModel::build(&CodeMap::default(), map).unwrap();
+        let lens = arch.lens(&["Core/Order.cs".to_owned(), "Core/Line.cs".to_owned()]);
+        let at = |name: &str| arch.nodes.iter().position(|n| n.name == name).unwrap();
+        assert_eq!(lens.touched[at("Core")], 2);
+        // Infra uses Core directly, Web through Infra; Tool is unrelated.
+        assert!(lens.ripple[at("Infra")] && lens.ripple[at("Web")]);
+        assert!(!lens.ripple[at("Tool")] && !lens.ripple[at("Core")]);
     }
 
     #[test]

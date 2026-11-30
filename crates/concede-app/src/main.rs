@@ -23,6 +23,7 @@
 //!   `v` toggles to the story inbox and back. See ADR 0014 and `map_view`.
 
 mod arch_view;
+mod levels;
 mod map_view;
 mod snapshot;
 mod workspace;
@@ -60,7 +61,8 @@ actions!(
         ExitCode,
         Save,
         Paste,
-        ToggleView
+        ToggleView,
+        StoryLens
     ]
 );
 
@@ -154,6 +156,7 @@ fn key_bindings(config: &KeyConfig) -> Vec<KeyBinding> {
             KeyBinding::new("shift-r", RejectStory, CONTEXT),
             KeyBinding::new("c", EnterCode, CONTEXT),
             KeyBinding::new("v", ToggleView, CONTEXT),
+            KeyBinding::new("s", StoryLens, CONTEXT),
             KeyBinding::new("right", FocusDetail, CONTEXT),
             KeyBinding::new("left", FocusList, CONTEXT),
         ]
@@ -172,6 +175,7 @@ fn key_bindings(config: &KeyConfig) -> Vec<KeyBinding> {
             KeyBinding::new("ctrl-r", RejectStory, CONTEXT),
             KeyBinding::new("c", EnterCode, CONTEXT),
             KeyBinding::new("v", ToggleView, CONTEXT),
+            KeyBinding::new("s", StoryLens, CONTEXT),
             KeyBinding::new("right", FocusDetail, CONTEXT),
             KeyBinding::new("left", FocusList, CONTEXT),
         ]
@@ -203,6 +207,7 @@ fn key_bindings(config: &KeyConfig) -> Vec<KeyBinding> {
             "code" => KeyBinding::new(key, EnterCode, CONTEXT),
             "save" => KeyBinding::new(key, Save, CODE),
             "toggle_view" => KeyBinding::new(key, ToggleView, CONTEXT),
+            "story_lens" => KeyBinding::new(key, StoryLens, CONTEXT),
             _ => continue,
         };
         binds.push(bind);
@@ -224,6 +229,13 @@ const TEXT: u32 = 0xf0f0f0;
 const MUTED: u32 = 0x9a9aa2;
 const FAINT: u32 = 0x6c6c74;
 const ACCENT: u32 = 0x8ab4ff;
+/// A monospace font that ships with each platform (GPUI has no generic `monospace`).
+#[cfg(target_os = "macos")]
+const MONO_FONT: &str = "Menlo";
+#[cfg(target_os = "windows")]
+const MONO_FONT: &str = "Consolas";
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+const MONO_FONT: &str = "DejaVu Sans Mono";
 
 /// Smallest scrollbar thumb, in pixels, so it stays grabbable on long content.
 const MIN_THUMB: f32 = 28.0;
@@ -337,6 +349,8 @@ struct StoryRow {
     decisions: Vec<DecisionRow>,
     /// Full ids of the unreviewed decisions here, for whole-story review.
     ids: Vec<String>,
+    /// Every file the story touched (repo paths), for the story lens (Level 2).
+    files: Vec<String>,
 }
 
 /// The heading for a story's group (its intent, or the session/ungrouped fallback).
@@ -665,6 +679,7 @@ fn load_app(root: &Path) -> AppData {
             status: story_status_label(story),
             decisions: rows,
             ids,
+            files: story.files.iter().map(|f| f.to_string()).collect(),
         });
     }
 
@@ -902,6 +917,13 @@ impl ConcedeRoot {
                     Some(m) if !m.roots.is_empty() => vec![0],
                     _ => Vec::new(),
                 };
+                if levels::fixtures_enabled() && this.ws.data.stories.is_empty() {
+                    this.ws.example_stories = this
+                        .ws
+                        .arch()
+                        .map(levels::example_stories)
+                        .unwrap_or_default();
+                }
                 this.apply_snapshot();
                 this.primed = false;
                 cx.notify();
@@ -927,6 +949,17 @@ impl ConcedeRoot {
         }
         if snap.zoom {
             self.zoom_in();
+        }
+        if snap.code {
+            while self.map_step(MapStep::Into) {}
+            self.open_code();
+        }
+        if let Some(story) = snap.lens {
+            self.toggle_story_lens();
+            self.ws.story_selected = story;
+        }
+        if snap.portfolio {
+            self.open_portfolio();
         }
         if snap.stories {
             self.ws.view = View::Stories;
@@ -1001,6 +1034,15 @@ impl ConcedeRoot {
     }
 
     /// Scroll the detail pane by `delta` pixels (positive is down).
+    /// Level 4: j/k scroll the code a few lines.
+    fn scroll_code(&self, direction: i32) {
+        let handle = &self.ws.code_view_scroll;
+        let max = f32::from(handle.max_offset().y);
+        let current = -f32::from(handle.offset().y);
+        let next = (current + direction as f32 * 60.0).clamp(0.0, max);
+        handle.set_offset(point(px(0.0), px(-next)));
+    }
+
     fn scroll_detail(&self, delta: f32) {
         let max = f32::from(self.ws.detail_scroll.max_offset().y);
         let current = -f32::from(self.ws.detail_scroll.offset().y);
@@ -1211,11 +1253,17 @@ impl Render for ConcedeRoot {
 
         let hint = if self.ws.code.is_some() {
             "editing · type to change · ⌘S save · esc discard & back"
+        } else if self.ws.view == View::Map && self.ws.zoom == ZoomLevel::Portfolio {
+            "enter open · v stories"
+        } else if self.ws.view == View::Map && self.ws.zoom == ZoomLevel::Story {
+            "j/k story · enter zoom into its main project · s/esc lens off · v stories"
+        } else if self.ws.view == View::Map && self.ws.zoom == ZoomLevel::Code {
+            "esc back to the structure · v stories"
         } else if self.ws.view == View::Map && self.ws.zoom == ZoomLevel::Architecture {
             if self.vim {
-                "j/k project · l zoom in · h overview · v stories"
+                "j/k project · l zoom in · s story lens · h overview, portfolio · v stories"
             } else {
-                "j/k or ↑/↓ project · enter zoom in · esc overview · v stories"
+                "j/k project · enter zoom in · s story lens · esc overview, portfolio · v stories"
             }
         } else if self.ws.view == View::Map {
             match (self.vim, self.ws.component.is_some()) {
@@ -1259,10 +1307,13 @@ impl Render for ConcedeRoot {
 
         let body = if self.ws.code.is_some() {
             self.code_pane(cx)
-        } else if self.ws.view == View::Map && self.ws.zoom == ZoomLevel::Architecture {
-            self.arch_pane(cx)
         } else if self.ws.view == View::Map {
-            self.map_pane(cx)
+            match self.ws.zoom {
+                ZoomLevel::Portfolio => self.portfolio_pane(cx),
+                ZoomLevel::Architecture | ZoomLevel::Story => self.arch_pane(cx),
+                ZoomLevel::Structure => self.map_pane(cx),
+                ZoomLevel::Code => self.code_view_pane(cx),
+            }
         } else if let Some(message) = &self.ws.data.message {
             centered_message(message.clone())
         } else if self.ws.data.total() == 0 {
@@ -1295,9 +1346,12 @@ impl Render for ConcedeRoot {
             .on_action(cx.listener(|this, _: &SelectNext, _window, cx| {
                 match (this.ws.view, this.ws.zoom) {
                     (View::Map, ZoomLevel::Architecture) => this.arch_step(1),
+                    (View::Map, ZoomLevel::Story) => this.story_step(1),
                     (View::Map, ZoomLevel::Structure) => {
                         this.map_step(MapStep::Next);
                     }
+                    (View::Map, ZoomLevel::Code) => this.scroll_code(1),
+                    (View::Map, ZoomLevel::Portfolio) => {}
                     (View::Stories, _) => this.select_next(),
                 }
                 cx.notify();
@@ -1305,34 +1359,63 @@ impl Render for ConcedeRoot {
             .on_action(cx.listener(|this, _: &SelectPrev, _window, cx| {
                 match (this.ws.view, this.ws.zoom) {
                     (View::Map, ZoomLevel::Architecture) => this.arch_step(-1),
+                    (View::Map, ZoomLevel::Story) => this.story_step(-1),
                     (View::Map, ZoomLevel::Structure) => {
                         this.map_step(MapStep::Prev);
                     }
+                    (View::Map, ZoomLevel::Code) => this.scroll_code(-1),
+                    (View::Map, ZoomLevel::Portfolio) => {}
                     (View::Stories, _) => this.select_prev(),
                 }
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &FocusDetail, _window, cx| {
                 match (this.ws.view, this.ws.zoom) {
+                    (View::Map, ZoomLevel::Portfolio) => this.enter_repository(),
                     (View::Map, ZoomLevel::Architecture) => this.zoom_in(),
+                    (View::Map, ZoomLevel::Story) => this.story_zoom_in(),
+                    // At a leaf (a member, or a type without members), zoom into the code.
                     (View::Map, ZoomLevel::Structure) => {
-                        this.map_step(MapStep::Into);
+                        if !this.map_step(MapStep::Into) {
+                            this.open_code();
+                        }
                     }
+                    (View::Map, ZoomLevel::Code) => {}
                     (View::Stories, _) => this.ws.focus_area = FocusArea::Detail,
                 }
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &FocusList, _window, cx| {
                 match (this.ws.view, this.ws.zoom) {
-                    (View::Map, ZoomLevel::Architecture) => this.arch_clear(),
-                    (View::Map, ZoomLevel::Structure) => {
-                        if !this.map_step(MapStep::Out) && this.ws.component.is_some() {
-                            this.zoom_out();
+                    // Esc clears the selection first, then zooms out to the portfolio.
+                    (View::Map, ZoomLevel::Architecture) => {
+                        if this.ws.arch_selected.is_some() {
+                            this.arch_clear();
+                        } else {
+                            this.open_portfolio();
                         }
                     }
+                    (View::Map, ZoomLevel::Story) => this.toggle_story_lens(),
+                    (View::Map, ZoomLevel::Structure) => {
+                        if !this.map_step(MapStep::Out) {
+                            if this.ws.component.is_some() {
+                                this.zoom_out();
+                            } else {
+                                this.open_portfolio();
+                            }
+                        }
+                    }
+                    (View::Map, ZoomLevel::Code) => this.close_code(),
+                    (View::Map, ZoomLevel::Portfolio) => {}
                     (View::Stories, _) => this.ws.focus_area = FocusArea::List,
                 }
                 cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &StoryLens, _window, cx| {
+                if this.ws.view == View::Map {
+                    this.toggle_story_lens();
+                    cx.notify();
+                }
             }))
             .on_action(cx.listener(|this, _: &ToggleView, _window, cx| {
                 this.ws.view = match this.ws.view {
@@ -1472,14 +1555,29 @@ impl ConcedeRoot {
             self.ws.arch(),
             self.ws.structure(),
         ) {
-            (View::Map, ZoomLevel::Architecture, Some(_), _) => "Architecture".to_owned(),
+            (View::Map, ZoomLevel::Portfolio, ..) => "Portfolio".to_owned(),
+            (View::Map, ZoomLevel::Architecture, Some(_), _) => {
+                format!("{} › Architecture", self.ws.display_name)
+            }
+            (View::Map, ZoomLevel::Story, ..) => {
+                format!("{} › Architecture › Story lens", self.ws.display_name)
+            }
+            (View::Map, ZoomLevel::Code, ..) => {
+                let place = self
+                    .ws
+                    .code_view
+                    .as_ref()
+                    .map_or(String::new(), |v| v.title.clone());
+                format!("{} › Code › {place}", self.ws.display_name)
+            }
             (View::Map, ZoomLevel::Structure, arch, Some(map)) => {
                 let types = map.nodes().filter(|n| n.kind.is_type()).count();
                 let counts = format!("{} files · {types} types", map.files.len());
                 match (arch, self.ws.component) {
-                    (Some(arch), Some(i)) => {
-                        format!("Architecture › {} · {counts}", arch.nodes[i].name)
-                    }
+                    (Some(arch), Some(i)) => format!(
+                        "{} › {} · {counts}",
+                        self.ws.display_name, arch.nodes[i].name
+                    ),
                     _ => counts,
                 }
             }

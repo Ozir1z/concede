@@ -16,22 +16,31 @@ use concede_core::CodeMap;
 use gpui::ScrollHandle;
 
 use crate::arch_view::ArchModel;
+use crate::levels::{CodeView, LensStory};
 use crate::{AppData, CodeMode, FocusArea, View, code_scroll_pool, map_view};
 
-/// Which level of thinking the map shows (ADR 0015). Levels 0 (portfolio), 2 (story)
-/// and 4 (code) come in later steps.
+/// Which level of thinking the map shows (ADR 0015). Levels 0, 2 and 4 are templates
+/// for now (see `levels.rs`): real layout and data, placeholder depth.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ZoomLevel {
+    /// Level 0: every open repository as a card (Phase 7 fills this with workspaces).
+    Portfolio,
     /// Level 1: components and their dependencies. Home, when the repo has projects.
     Architecture,
+    /// Level 2: Level 1 seen through one change story — what it touched, what ripples.
+    Story,
     /// Level 3: namespaces, types and members — of one component when zoomed in from
     /// Level 1, or of the whole repo when it has no projects.
     Structure,
+    /// Level 4: one member's or type's code.
+    Code,
 }
 
 pub(crate) struct Workspace {
     /// The repository root, kept so reviews can reopen the log and reload.
     pub(crate) root: PathBuf,
+    /// The repository's display name: its directory's name.
+    pub(crate) display_name: String,
     pub(crate) data: AppData,
     /// Flat index of the selected decision across all sessions.
     pub(crate) selected: usize,
@@ -66,11 +75,29 @@ pub(crate) struct Workspace {
     /// in from Level 1.
     pub(crate) component: Option<usize>,
     pub(crate) arch_scroll: ScrollHandle,
+    /// Level 2: the story the lens shows (an index into `lens_stories`).
+    pub(crate) story_selected: usize,
+    /// Example stories, when `CONCEDE_FIXTURES` asks for them and none are recorded.
+    pub(crate) example_stories: Vec<LensStory>,
+    /// The level Level 3 returns to when stepping out of its top (Level 1 or 2).
+    pub(crate) zoomed_from: ZoomLevel,
+    /// Level 4: the code being shown.
+    pub(crate) code_view: Option<CodeView>,
+    pub(crate) code_view_scroll: ScrollHandle,
 }
 
 impl Workspace {
     pub(crate) fn new(root: PathBuf, data: AppData) -> Self {
+        let display_name = root
+            .canonicalize()
+            .unwrap_or_else(|_| root.clone())
+            .file_name()
+            .map_or_else(
+                || "repository".to_owned(),
+                |n| n.to_string_lossy().into_owned(),
+            );
         Self {
+            display_name,
             root,
             code_scrolls: code_scroll_pool(&data),
             data,
@@ -89,6 +116,11 @@ impl Workspace {
             arch_selected: None,
             component: None,
             arch_scroll: ScrollHandle::new(),
+            story_selected: 0,
+            example_stories: Vec::new(),
+            zoomed_from: ZoomLevel::Architecture,
+            code_view: None,
+            code_view_scroll: ScrollHandle::new(),
         }
     }
 
@@ -99,6 +131,24 @@ impl Workspace {
             map_view::MapState::Ready(loaded) => loaded.arch.as_ref(),
             _ => None,
         }
+    }
+
+    /// The stories the lens can show: the recorded ones, or the examples.
+    pub(crate) fn lens_stories(&self) -> Vec<LensStory> {
+        if self.data.stories.is_empty() {
+            return self.example_stories.clone();
+        }
+        self.data
+            .stories
+            .iter()
+            .map(|s| LensStory {
+                title: s.heading.clone(),
+                status: s.status.clone(),
+                decisions: s.decisions.len(),
+                files: s.files.clone(),
+                example: false,
+            })
+            .collect()
     }
 
     /// The structure Level 3 shows: one component's slice when zoomed in, else the

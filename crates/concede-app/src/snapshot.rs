@@ -4,7 +4,9 @@
 //! `CONCEDE_SNAPSHOT` holds space-separated tokens, applied once the map is read:
 //! - `select=<Name>`: select that component on Level 1 (by display name);
 //! - `zoom`: zoom into the selected component (Level 3);
-//! - `stories`: show the story inbox instead of the map.
+//! - `stories`: show the story inbox instead of the map;
+//! - `portfolio`: Level 0; `lens` or `lens=<n>`: the Level 2 story lens (on story n);
+//! - `code`: after `zoom`, walk into the first member and open its code (Level 4).
 //!
 //! `CONCEDE_WINDOW=<w>x<h>` sets the initial window size. Both are developer aids: they
 //! never change what the app shows unless set.
@@ -15,6 +17,9 @@ pub(crate) struct Snapshot {
     pub(crate) select: Option<String>,
     pub(crate) zoom: bool,
     pub(crate) stories: bool,
+    pub(crate) portfolio: bool,
+    pub(crate) lens: Option<usize>,
+    pub(crate) code: bool,
 }
 
 impl Snapshot {
@@ -31,6 +36,10 @@ impl Snapshot {
                 Some(("select", name)) => snap.select = Some(name.to_owned()),
                 None if token == "zoom" => snap.zoom = true,
                 None if token == "stories" => snap.stories = true,
+                None if token == "portfolio" => snap.portfolio = true,
+                None if token == "lens" => snap.lens = Some(0),
+                Some(("lens", n)) if n.parse::<usize>().is_ok() => snap.lens = n.parse().ok(),
+                None if token == "code" => snap.code = true,
                 _ => eprintln!("concede: ignoring snapshot token {token:?}"),
             }
         }
