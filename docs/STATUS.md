@@ -141,7 +141,17 @@ Level 3; the home becomes Level 1, Architecture. Reference codebase: eShopOnWeb 
   - ✅ `scratch/eshop` set up for capture (hooks + MCP pointing at `target/debug/concede`).
   - ⏳ real agent stories on eShopOnWeb (user runs the Claude Code sessions).
 - Step 4 — architecture level (components from `.csproj`, dependency arrows) as home;
-  per-repo `Workspace` refactor
+  per-repo `Workspace` refactor ⏳ (ADR 0019)
+  - ✅ 4a components model (core): `ComponentMap` from `.csproj` (quick-xml), types assigned
+    by longest dir-prefix, type edges rolled up into component deps marked
+    Declared / Undeclared / DeclaredUnused; `concede components [--json]`.
+  - ✅ 4b layered layout engine (core): pure, deterministic, reusable (ADR 0018) — longest
+    -path layering, cycle breaking, barycenter ordering.
+  - ✅ 4c fact-provider seam (core, ADR 0017): `FactProvider`/`Facts`, `StructureFacts` as
+    the first provider.
+  - ⏳ 4d `Workspace` refactor (app): move per-repo state out of `ConcedeRoot`.
+  - ⏳ 4e architecture view (app): component boxes + dependency arrows (canvas) + zoom
+    (Enter → Level 3 filtered, Esc back). Needs running the app to verify.
 - Step 5 — change heat + story lens at every level, ripple along edges
 - Step 6 — zoom to code (Level 4)
 

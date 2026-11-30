@@ -4,7 +4,9 @@ This file is the **current** handoff prompt. It is updated at the end of every s
 committed, so after `git pull` on any machine you can paste everything below the line into
 Claude Code at the repo root and carry on. Older prompts in this folder are history.
 
-*Last updated: 2026-11-29, after Phase 4 step 3 (edges) and the design ADRs 0015–0018.*
+*Last updated: 2026-11-29, after Phase 4 step 4 core half (ADR 0019): components,
+layout engine, fact-provider seam. UI half (4d Workspace refactor, 4e architecture view)
+still to do.*
 
 ---
 
@@ -51,26 +53,29 @@ write time) is the differentiator.
   order cancellation; stock per catalog item; a discount code) and check
   `concede stories` / `concede inbox`. Ask the user how it went; fix capture problems first.
 
-## Next: Phase 4 step 4 — the architecture level (Level 1) as home
+## Next: Phase 4 step 4 UI half — the architecture view (ADR 0019)
 
-**Show a plan and wait for the user's OK before writing code.** Starting points:
+The **core half is done** (all on `main`, tests/clippy/fmt green): `components` (4a),
+`layout` engine (4b) and the `facts` seam (4c). Inspect with `concede components [--json]`.
+ADR 0019 records the decisions. Two steps remain, both in `concede-app`:
 
-- **Components from `.csproj` files** (core): projects found via `ChangeStore::files()`,
-  each type assigned to the project whose directory contains its file; declared
-  `ProjectReference`s parsed from the XML (needs a crate such as `quick-xml`: **ask before
-  adding**). Component edges = roll-up of type edges, shown alongside declared references
-  (declared-but-unused and used-but-undeclared are both signals).
-- **A reusable canvas + layout engine** (ADR 0018 constraint): a deterministic layered
-  graph layout (pure, in core, tested) used now for components and later for boards and
-  Mermaid. Arrows drawn in GPUI with `canvas` paint between laid-out bounds.
-- **Zoom**: Enter on a component goes to Level 3 for that component (the existing cards,
-  filtered); Esc returns to the same spot on Level 1.
-- **`Workspace` refactor** (ADR 0015): split the single-repo state in `ConcedeRoot` into a
-  per-repo `Workspace` (core instance, map, selection, zoom level), without building the
-  switcher yet.
-- **Fact-provider interface** (ADR 0017): overlays (structure, edges, later heat) go
-  through a provider contract in core keyed by node ids. Introduce the minimal version
-  this step needs.
+- **4d — `Workspace` refactor** (ADR 0015): move the per-repo state out of `ConcedeRoot`
+  into a `Workspace` struct (root, `AppData`, map state + selection + scroll + reveal,
+  `view`, the new zoom level, and the component model/layout). `ConcedeRoot` holds one for
+  now; no switcher (Phase 7). Mechanical, no behaviour change — verify with build + tests +
+  clippy. Keep it its own commit so the diff is reviewable.
+- **4e — architecture view** (`crates/concede-app/src/arch_view.rs`): the new home (Level
+  1). Components as boxes positioned from `concede_core::layout` coords; all dependency
+  arrows painted in one full-size `canvas` overlay computed from the same coords (no
+  element-bounds round-trip), with distinct styles for Declared / Undeclared (used-but
+  -undeclared) / DeclaredUnused (declared-but-unused). `j/k`/arrows move between components;
+  Enter → Level 3 filtered to that component (reuse `map_view`, restrict roots to the
+  component's types); Esc → back to Level 1 at the same component. `v` → Stories stays.
+  **Needs running the app to verify first impression — do this when you can launch it.**
+
+Building blocks already in core: `ComponentMap` (`component_map()` on `Concede`),
+`layout::layout(nodes, edges, opts)`, and `Facts`/`StructureFacts`. Add a `ZoomLevel` enum
+in the app.
 
 After step 4: step 5 change heat + story lens at every level (ripple along edges), step 6
 zoom to code. Then Phase 5 Architecture Contract (with conventions), Phase 6 Findings,
