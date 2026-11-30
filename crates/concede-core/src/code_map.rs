@@ -22,7 +22,7 @@
 //! Building is synchronous and does file I/O: call it from the CLI directly, and from a
 //! background task in the app, never on the UI thread.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::Path;
 
 use serde::Serialize;
@@ -215,6 +215,84 @@ impl CodeMap {
     /// Every node in the map, depth first.
     pub fn nodes(&self) -> impl Iterator<Item = &MapNode> {
         self.roots.iter().flat_map(MapNode::descendants)
+    }
+
+    /// A copy of the map keeping only the top-level types (with everything inside them)
+    /// for which `keep` holds, and the namespaces that still contain one. Namespace
+    /// locations, files and problems narrow to the kept types' files; edges keep those
+    /// whose `from` type is kept (what the kept code uses, wherever it lives). Ids stay
+    /// the same, so facts keyed by id still apply. Used to show one component at Level 3.
+    pub fn retain_types(&self, keep: impl Fn(&MapNode) -> bool) -> CodeMap {
+        fn prune(node: &MapNode, keep: &dyn Fn(&MapNode) -> bool) -> Option<MapNode> {
+            if !node.kind.is_namespace() {
+                return keep(node).then(|| node.clone());
+            }
+            let children: Vec<MapNode> = node
+                .children
+                .iter()
+                .filter_map(|c| prune(c, keep))
+                .collect();
+            if children.is_empty() {
+                return None;
+            }
+            let files: BTreeSet<&RepoPath> = children
+                .iter()
+                .flat_map(MapNode::descendants)
+                .flat_map(|n| n.locations.iter().map(|l| &l.path))
+                .collect();
+            let locations = node
+                .locations
+                .iter()
+                .filter(|l| files.contains(&l.path))
+                .cloned()
+                .collect();
+            Some(MapNode {
+                id: node.id.clone(),
+                kind: node.kind,
+                name: node.name.clone(),
+                locations,
+                children,
+            })
+        }
+
+        let roots: Vec<MapNode> = self.roots.iter().filter_map(|r| prune(r, &keep)).collect();
+        let kept = CodeMap {
+            roots,
+            ..CodeMap::default()
+        };
+        let type_ids: BTreeSet<&str> = kept
+            .nodes()
+            .filter(|n| n.kind.is_type())
+            .map(|n| n.id.as_str())
+            .collect();
+        let files: BTreeSet<&RepoPath> = kept
+            .nodes()
+            .flat_map(|n| n.locations.iter().map(|l| &l.path))
+            .collect();
+        let edges = self
+            .edges
+            .iter()
+            .filter(|e| type_ids.contains(e.from.as_str()))
+            .cloned()
+            .collect();
+        let file_list = self
+            .files
+            .iter()
+            .filter(|f| files.contains(f))
+            .cloned()
+            .collect();
+        let problems = self
+            .problems
+            .iter()
+            .filter(|p| files.contains(&p.path))
+            .cloned()
+            .collect();
+        CodeMap {
+            edges,
+            files: file_list,
+            problems,
+            ..kept
+        }
     }
 
     /// The node with this id (the first, for overloaded members).
@@ -1209,5 +1287,53 @@ namespace Shop.Orders
         let orders = find(&map, "Shop.Orders");
         let types: Vec<_> = orders.children.iter().map(|c| c.name.as_str()).collect();
         assert_eq!(types, vec!["Order", "OrderStatus", "Refund"]);
+    }
+
+    #[test]
+    fn retain_types_keeps_matching_types_and_their_namespaces() {
+        let map = CodeMap::from_sources([
+            (
+                p("core/Order.cs"),
+                "namespace Shop { public class Order { class Line {} } }",
+            ),
+            (
+                p("web/Page.cs"),
+                "namespace Shop { public class Page { Order o; } }",
+            ),
+            (
+                p("web/Other.cs"),
+                "using Shop; namespace Web { public class Home { Page p; } }",
+            ),
+        ]);
+        let web = map.retain_types(|t| t.locations[0].path.as_str().starts_with("web/"));
+        let ids: Vec<_> = web.nodes().map(|n| n.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec![
+                "Shop",
+                "Shop.Page",
+                "Shop.Page.o",
+                "Web",
+                "Web.Home",
+                "Web.Home.p"
+            ]
+        );
+        // The merged namespace narrows to the kept file.
+        let shop = web.node_by_id("Shop").unwrap();
+        assert_eq!(shop.locations.len(), 1);
+        assert_eq!(shop.locations[0].path.as_str(), "web/Page.cs");
+        assert_eq!(web.files.len(), 2);
+        // Edges out of kept types stay, even to types outside the subset.
+        let edges: Vec<_> = web
+            .edges
+            .iter()
+            .map(|e| (e.from.as_str(), e.to.as_str()))
+            .collect();
+        assert_eq!(
+            edges,
+            vec![("Shop.Page", "Shop.Order"), ("Web.Home", "Shop.Page")]
+        );
+        // Nothing kept: an empty map.
+        assert!(map.retain_types(|_| false).roots.is_empty());
     }
 }

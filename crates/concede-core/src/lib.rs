@@ -42,7 +42,9 @@ pub use facts::{
 };
 pub use git::GitCli;
 pub use id::{CaptureId, DecisionId, EventId};
-pub use layout::{Layout, LayoutNode, LayoutOptions, Orientation, Placed, layout};
+pub use layout::{
+    Layout, LayoutNode, LayoutOptions, Orientation, Placed, Route, layout, route_edges,
+};
 pub use linemap::{MappedRange, Mapping};
 pub use log::{
     CaptureHit, DecisionHit, DecisionState, Inbox, Log, SessionGroup, Story, StoryKey, StoryReview,

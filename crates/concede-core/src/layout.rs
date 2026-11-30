@@ -78,6 +78,117 @@ impl Layout {
     }
 }
 
+/// Where one edge's line attaches to its two boxes, in the layout's coordinates.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Route {
+    pub from: String,
+    pub to: String,
+    /// The attachment point on `from`'s box.
+    pub start: (f32, f32),
+    /// The attachment point on `to`'s box (where an arrowhead goes).
+    pub end: (f32, f32),
+    /// `true` when `to` sits in a later layer (the usual direction); `false` for an edge
+    /// pointing back or sideways, e.g. one that closed a cycle.
+    pub forward: bool,
+}
+
+/// Which side of a box a line attaches to, relative to the layer direction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Side {
+    /// Facing the previous layer (top, or left).
+    Near,
+    /// Facing the next layer (bottom, or right).
+    Far,
+}
+
+/// One line end waiting for a slot on a box side: the other end's cross-axis position,
+/// the other end's id, the edge index, and whether this is the edge's start.
+type PortEnd<'a> = (f32, &'a str, usize, bool);
+
+/// Attach each edge to its boxes. A forward edge leaves `from` on the side facing the next
+/// layer and enters `to` on the side facing back; a backward edge does the reverse. Where
+/// several lines share one side of a box they are spread evenly along it, ordered by where
+/// their other end is, so they fan out instead of crossing at the box. Edges with unknown
+/// ids and self-loops are skipped. Deterministic, like [`layout`].
+pub fn route_edges(
+    layout: &Layout,
+    edges: &[(String, String)],
+    orientation: Orientation,
+) -> Vec<Route> {
+    // The cross-axis centre of a box: where along a layer it sits.
+    let cross = |p: &Placed| match orientation {
+        Orientation::TopDown => p.x + p.width / 2.0,
+        Orientation::LeftRight => p.y + p.height / 2.0,
+    };
+
+    // Each edge's two ends, before the ports are spread.
+    let ends: Vec<(&Placed, &Placed, bool)> = edges
+        .iter()
+        .filter(|(f, t)| f != t)
+        .filter_map(|(f, t)| {
+            let (from, to) = (layout.get(f)?, layout.get(t)?);
+            Some((from, to, to.layer > from.layer))
+        })
+        .collect();
+
+    // Group the ends by (box, side).
+    let mut ports: BTreeMap<(&str, Side), Vec<PortEnd>> = BTreeMap::new();
+    for (i, &(from, to, forward)) in ends.iter().enumerate() {
+        let (out_side, in_side) = if forward {
+            (Side::Far, Side::Near)
+        } else {
+            (Side::Near, Side::Far)
+        };
+        ports
+            .entry((from.id.as_str(), out_side))
+            .or_default()
+            .push((cross(to), to.id.as_str(), i, true));
+        ports.entry((to.id.as_str(), in_side)).or_default().push((
+            cross(from),
+            from.id.as_str(),
+            i,
+            false,
+        ));
+    }
+
+    let mut starts = vec![(0.0, 0.0); ends.len()];
+    let mut finishes = vec![(0.0, 0.0); ends.len()];
+    for ((id, side), mut list) in ports {
+        let Some(node) = layout.get(id) else { continue };
+        list.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(b.1)).then(a.2.cmp(&b.2)));
+        let k = list.len() as f32;
+        for (slot, &(_, _, edge, is_start)) in list.iter().enumerate() {
+            let t = (slot as f32 + 1.0) / (k + 1.0);
+            let point = match (orientation, side) {
+                (Orientation::TopDown, Side::Near) => (node.x + node.width * t, node.y),
+                (Orientation::TopDown, Side::Far) => {
+                    (node.x + node.width * t, node.y + node.height)
+                }
+                (Orientation::LeftRight, Side::Near) => (node.x, node.y + node.height * t),
+                (Orientation::LeftRight, Side::Far) => {
+                    (node.x + node.width, node.y + node.height * t)
+                }
+            };
+            if is_start {
+                starts[edge] = point;
+            } else {
+                finishes[edge] = point;
+            }
+        }
+    }
+
+    ends.iter()
+        .enumerate()
+        .map(|(i, &(from, to, forward))| Route {
+            from: from.id.clone(),
+            to: to.id.clone(),
+            start: starts[i],
+            end: finishes[i],
+            forward,
+        })
+        .collect()
+}
+
 /// How many ordering sweeps to run; the graphs here are small, so a few passes suffice to
 /// settle the within-layer order.
 const SWEEPS: usize = 4;
@@ -468,5 +579,54 @@ mod tests {
     fn empty_input_is_empty() {
         let out = layout(&[], &[], LayoutOptions::default());
         assert_eq!(out, Layout::default());
+    }
+
+    #[test]
+    fn routes_attach_to_facing_sides_and_fan_out() {
+        let nodes = vec![
+            LayoutNode {
+                id: "a".into(),
+                width: 100.0,
+                height: 40.0,
+            },
+            LayoutNode {
+                id: "b".into(),
+                width: 100.0,
+                height: 40.0,
+            },
+            LayoutNode {
+                id: "c".into(),
+                width: 100.0,
+                height: 40.0,
+            },
+        ];
+        let edges = vec![
+            ("a".to_owned(), "b".to_owned()),
+            ("a".to_owned(), "c".to_owned()),
+            ("c".to_owned(), "a".to_owned()), // closes a cycle: drawn backwards
+            ("a".to_owned(), "missing".to_owned()),
+        ];
+        let opts = LayoutOptions::default();
+        let placed = layout(&nodes, &edges, opts);
+        let routes = route_edges(&placed, &edges, opts.orientation);
+        assert_eq!(routes.len(), 3);
+        let a = placed.get("a").unwrap();
+        let route = |f: &str, t: &str| routes.iter().find(|r| r.from == f && r.to == t).unwrap();
+        let (ab, ac) = (route("a", "b"), route("a", "c"));
+        // Forward edges leave a's bottom and enter their target's top.
+        assert!(ab.forward && ac.forward);
+        assert_eq!(ab.start.1, a.y + a.height);
+        assert_eq!(ab.end.1, placed.get("b").unwrap().y);
+        // Two lines out of a's bottom are spread apart, ordered like their targets.
+        let (bx, cx) = (placed.get("b").unwrap().x, placed.get("c").unwrap().x);
+        assert_ne!(ab.start.0, ac.start.0);
+        assert_eq!(ab.start.0 < ac.start.0, bx < cx);
+        // The back edge leaves c's top and enters a's bottom.
+        let ca = route("c", "a");
+        assert!(!ca.forward);
+        assert_eq!(ca.start.1, placed.get("c").unwrap().y);
+        assert_eq!(ca.end.1, a.y + a.height);
+        // Deterministic.
+        assert_eq!(routes, route_edges(&placed, &edges, opts.orientation));
     }
 }

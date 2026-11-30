@@ -143,6 +143,26 @@ impl ComponentMap {
         self.edges.iter().filter(move |e| e.to == id)
     }
 
+    /// The component that owns the file at `path`: the one whose directory is the longest
+    /// path-prefix of it (the same rule types are assigned by).
+    pub fn owner_of(&self, path: &str) -> Option<&Component> {
+        self.components
+            .iter()
+            .filter(|c| dir_contains(&c.dir, path))
+            .max_by_key(|c| c.dir.len())
+    }
+
+    /// The part of `map` that belongs to component `id`: its types, in their namespaces
+    /// (Level 3 for one component). Empty if the id is unknown.
+    pub fn structure_of(&self, id: &str, map: &CodeMap) -> CodeMap {
+        map.retain_types(|t| {
+            t.locations
+                .first()
+                .and_then(|l| self.owner_of(l.path.as_str()))
+                .is_some_and(|c| c.id == id)
+        })
+    }
+
     /// The core roll-up: match parsed projects against the map's types and edges.
     fn assemble(projects: Vec<RawProject>, map: &CodeMap) -> Self {
         // Build the component list first; the id is the project-file path.
@@ -608,5 +628,27 @@ namespace Shop.Web {
             arch.component("src/Core/Core.csproj").unwrap().type_count,
             0
         );
+    }
+
+    #[test]
+    fn structure_of_a_component_holds_only_its_types() {
+        let map = CodeMap::from_sources([
+            (p("src/Outer/A.cs"), "namespace O { class A {} }"),
+            (p("src/Outer/Inner/B.cs"), "namespace I { class B {} }"),
+        ]);
+        let arch = ComponentMap::from_sources(
+            [
+                (p("src/Outer/Outer.csproj"), "<Project></Project>"),
+                (p("src/Outer/Inner/Inner.csproj"), "<Project></Project>"),
+            ],
+            &map,
+        );
+        assert_eq!(arch.owner_of("src/Outer/Inner/B.cs").unwrap().name, "Inner");
+        assert_eq!(arch.owner_of("src/Outer/A.cs").unwrap().name, "Outer");
+        assert!(arch.owner_of("elsewhere/C.cs").is_none());
+        let outer = arch.structure_of("src/Outer/Outer.csproj", &map);
+        let ids: Vec<_> = outer.nodes().map(|n| n.id.as_str()).collect();
+        assert_eq!(ids, vec!["O", "O.A"]);
+        assert!(arch.structure_of("nope", &map).roots.is_empty());
     }
 }

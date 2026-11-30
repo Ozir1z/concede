@@ -166,7 +166,13 @@ impl<C: ChangeStore> Concede<C> {
     /// rolled up between them (ADR 0019). Does file I/O; keep it off the UI thread.
     pub fn component_map(&self) -> Result<ComponentMap> {
         let map = self.code_map()?;
-        ComponentMap::build(&self.vcs, &map)
+        self.component_map_of(&map)
+    }
+
+    /// Build the architecture map from a code map already read (so a caller that needs
+    /// both reads the sources once). Does file I/O; keep it off the UI thread.
+    pub fn component_map_of(&self, map: &CodeMap) -> Result<ComponentMap> {
+        ComponentMap::build(&self.vcs, map)
     }
 
     /// Turn a user- or agent-supplied path into a repository path.
