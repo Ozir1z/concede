@@ -63,12 +63,27 @@ pub struct Placed {
     pub layer: usize,
 }
 
-/// The result of a layout: every node placed, plus the overall size.
+/// The result of a layout: every node placed, the waypoints of edges that span several
+/// layers, and the overall size.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Layout {
     pub nodes: Vec<Placed>,
+    /// One entry per edge that crosses intermediate layers, sorted by (`from`, `to`).
+    pub edges: Vec<EdgePath>,
     pub width: f32,
     pub height: f32,
+}
+
+/// The lane an edge takes through the layers between its ends, so it passes between
+/// boxes instead of through them.
+#[derive(Debug, Clone, PartialEq)]
+pub struct EdgePath {
+    pub from: String,
+    pub to: String,
+    /// Points in `from` → `to` order: for each intermediate layer, where the lane enters
+    /// and leaves that layer's band (same cross position, so the lane runs straight
+    /// through the band).
+    pub waypoints: Vec<(f32, f32)>,
 }
 
 impl Layout {
@@ -76,7 +91,18 @@ impl Layout {
     pub fn get(&self, id: &str) -> Option<&Placed> {
         self.nodes.iter().find(|p| p.id == id)
     }
+
+    /// The waypoints of edge `from → to` (empty when it joins adjacent layers).
+    pub fn waypoints(&self, from: &str, to: &str) -> &[(f32, f32)] {
+        self.edges
+            .iter()
+            .find(|e| e.from == from && e.to == to)
+            .map_or(&[], |e| e.waypoints.as_slice())
+    }
 }
+
+/// Cross-axis size of the virtual node that holds an edge's lane in a layer it crosses.
+const LANE_WIDTH: f32 = 6.0;
 
 /// Where one edge's line attaches to its two boxes, in the layout's coordinates.
 #[derive(Debug, Clone, PartialEq)]
@@ -87,6 +113,8 @@ pub struct Route {
     pub start: (f32, f32),
     /// The attachment point on `to`'s box (where an arrowhead goes).
     pub end: (f32, f32),
+    /// The lane through intermediate layers, from [`Layout::waypoints`].
+    pub waypoints: Vec<(f32, f32)>,
     /// `true` when `to` sits in a later layer (the usual direction); `false` for an edge
     /// pointing back or sideways, e.g. one that closed a cycle.
     pub forward: bool,
@@ -105,6 +133,9 @@ enum Side {
 /// the other end's id, the edge index, and whether this is the edge's start.
 type PortEnd<'a> = (f32, &'a str, usize, bool);
 
+/// An edge to route: its two boxes, whether it points forward, and its lane.
+type RouteEnds<'a> = (&'a Placed, &'a Placed, bool, &'a [(f32, f32)]);
+
 /// Attach each edge to its boxes. A forward edge leaves `from` on the side facing the next
 /// layer and enters `to` on the side facing back; a backward edge does the reverse. Where
 /// several lines share one side of a box they are spread evenly along it, ordered by where
@@ -121,30 +152,37 @@ pub fn route_edges(
         Orientation::LeftRight => p.y + p.height / 2.0,
     };
 
-    // Each edge's two ends, before the ports are spread.
-    let ends: Vec<(&Placed, &Placed, bool)> = edges
+    // Each edge's two ends and lane, before the ports are spread.
+    let ends: Vec<RouteEnds> = edges
         .iter()
         .filter(|(f, t)| f != t)
         .filter_map(|(f, t)| {
             let (from, to) = (layout.get(f)?, layout.get(t)?);
-            Some((from, to, to.layer > from.layer))
+            Some((from, to, to.layer > from.layer, layout.waypoints(f, t)))
         })
         .collect();
+    let point_cross = |p: (f32, f32)| match orientation {
+        Orientation::TopDown => p.0,
+        Orientation::LeftRight => p.1,
+    };
 
     // Group the ends by (box, side).
     let mut ports: BTreeMap<(&str, Side), Vec<PortEnd>> = BTreeMap::new();
-    for (i, &(from, to, forward)) in ends.iter().enumerate() {
+    for (i, &(from, to, forward, lane)) in ends.iter().enumerate() {
         let (out_side, in_side) = if forward {
             (Side::Far, Side::Near)
         } else {
             (Side::Near, Side::Far)
         };
+        // Order ports by where the line heads next: its lane if it has one.
+        let toward_to = lane.first().map_or(cross(to), |&p| point_cross(p));
+        let toward_from = lane.last().map_or(cross(from), |&p| point_cross(p));
         ports
             .entry((from.id.as_str(), out_side))
             .or_default()
-            .push((cross(to), to.id.as_str(), i, true));
+            .push((toward_to, to.id.as_str(), i, true));
         ports.entry((to.id.as_str(), in_side)).or_default().push((
-            cross(from),
+            toward_from,
             from.id.as_str(),
             i,
             false,
@@ -179,11 +217,12 @@ pub fn route_edges(
 
     ends.iter()
         .enumerate()
-        .map(|(i, &(from, to, forward))| Route {
+        .map(|(i, &(from, to, forward, lane))| Route {
             from: from.id.clone(),
             to: to.id.clone(),
             start: starts[i],
             end: finishes[i],
+            waypoints: lane.to_vec(),
             forward,
         })
         .collect()
@@ -221,17 +260,82 @@ pub fn layout(nodes: &[LayoutNode], edges: &[(String, String)], opts: LayoutOpti
     e.sort_unstable();
     e.dedup();
 
-    let layers_of = assign_layers(n.len(), &e);
+    let real = n.len();
+    let mut layers_of = assign_layers(real, &e);
     let num_layers = layers_of.iter().copied().max().map_or(0, |m| m + 1);
 
-    // Group node ranks by layer, each layer's initial order by rank (= id order).
+    // Split edges that span several layers into chains through virtual "lane" nodes, one
+    // per layer crossed, so ordering can steer them between boxes. Every ordering edge
+    // then joins adjacent layers. A back edge (from a deeper layer) gets its chain built
+    // top-down and its waypoints reversed afterwards. Lane ranks come after the real ones.
+    let lane_node = LayoutNode {
+        id: String::new(),
+        width: LANE_WIDTH,
+        height: LANE_WIDTH,
+    };
+    let mut segments: Vec<(usize, usize)> = Vec::new();
+    // Per edge with lanes: (from rank, to rank, lane ranks top-down, reversed).
+    let mut chains: Vec<(usize, usize, Vec<usize>, bool)> = Vec::new();
+    for &(f, t) in &e {
+        let reversed = layers_of[f] > layers_of[t];
+        let (a, b) = if reversed { (t, f) } else { (f, t) };
+        if layers_of[b] <= layers_of[a] + 1 {
+            segments.push((a, b));
+            continue;
+        }
+        let mut lanes = Vec::new();
+        let mut prev = a;
+        for layer in layers_of[a] + 1..layers_of[b] {
+            let rank = layers_of.len();
+            layers_of.push(layer);
+            segments.push((prev, rank));
+            lanes.push(rank);
+            prev = rank;
+        }
+        segments.push((prev, b));
+        chains.push((f, t, lanes, reversed));
+    }
+    let all: Vec<&LayoutNode> = n
+        .iter()
+        .copied()
+        .chain(std::iter::repeat_n(&lane_node, layers_of.len() - real))
+        .collect();
+
+    // Group ranks by layer, each layer's initial order by rank (= id order, lanes last).
     let mut layers: Vec<Vec<usize>> = vec![Vec::new(); num_layers];
-    for rank in 0..n.len() {
-        layers[layers_of[rank]].push(rank);
+    for (rank, &layer) in layers_of.iter().enumerate() {
+        layers[layer].push(rank);
     }
 
-    order_layers(&mut layers, &layers_of, &e);
-    place(&n, &layers, &layers_of, opts)
+    order_layers(&mut layers, &layers_of, &segments);
+    let (mut out, lanes_at) = place(&all, real, &layers, opts);
+
+    let mut paths: Vec<EdgePath> = chains
+        .into_iter()
+        .map(|(f, t, lanes, reversed)| {
+            let mut waypoints: Vec<(f32, f32)> = lanes
+                .iter()
+                .flat_map(|&rank| {
+                    let (cross, band_start, band_end) = lanes_at[rank - real];
+                    match opts.orientation {
+                        Orientation::TopDown => [(cross, band_start), (cross, band_end)],
+                        Orientation::LeftRight => [(band_start, cross), (band_end, cross)],
+                    }
+                })
+                .collect();
+            if reversed {
+                waypoints.reverse();
+            }
+            EdgePath {
+                from: n[f].id.clone(),
+                to: n[t].id.clone(),
+                waypoints,
+            }
+        })
+        .collect();
+    paths.sort_by(|a, b| (&a.from, &a.to).cmp(&(&b.from, &b.to)));
+    out.edges = paths;
+    out
 }
 
 /// Assign each node to a layer by longest path, after breaking cycles. Layer 0 holds the
@@ -383,12 +487,15 @@ fn order_layers(layers: &mut [Vec<usize>], layer_of: &[usize], edges: &[(usize, 
 /// Assign coordinates. Each layer is a row (top-down) or column (left-to-right); within a
 /// layer, nodes are packed along the cross axis and the whole layer is centred, so the
 /// picture is tidy and symmetric.
+///
+/// Ranks from `real` on are lane nodes: they take a narrow slot (with a narrower gap) and
+/// come back as `(cross centre, band start, band end)` instead of as placed boxes.
 fn place(
     nodes: &[&LayoutNode],
+    real: usize,
     layers: &[Vec<usize>],
-    _layer_of: &[usize],
     opts: LayoutOptions,
-) -> Layout {
+) -> (Layout, Vec<(f32, f32, f32)>) {
     let top_down = opts.orientation == Orientation::TopDown;
     // Along-axis size of a node: height when stacking top-down, width when left-right.
     let main = |r: usize| {
@@ -406,23 +513,45 @@ fn place(
         }
     };
 
+    // The gap between neighbours in a layer: full between boxes, narrow next to a lane.
+    let gap = |a: usize, b: usize| {
+        if a >= real || b >= real {
+            opts.node_gap * 0.4
+        } else {
+            opts.node_gap
+        }
+    };
     // Cross-axis length of each layer, and the maximum (the diagram's cross size).
     let cross_len = |layer: &[usize]| -> f32 {
-        if layer.is_empty() {
-            return 0.0;
-        }
         let sum: f32 = layer.iter().map(|&r| cross(r)).sum();
-        sum + opts.node_gap * (layer.len() as f32 - 1.0)
+        let gaps: f32 = layer.windows(2).map(|w| gap(w[0], w[1])).sum();
+        sum + gaps
     };
     let diagram_cross = layers.iter().map(|l| cross_len(l)).fold(0.0f32, f32::max);
 
     let mut placed = Vec::new();
+    let mut lanes = vec![(0.0, 0.0, 0.0); nodes.len() - real];
     let mut main_cursor = 0.0f32;
     for (li, layer) in layers.iter().enumerate() {
-        let layer_main = layer.iter().map(|&r| main(r)).fold(0.0f32, f32::max);
+        // The band's depth comes from its boxes; lanes just run through it.
+        let layer_main = layer
+            .iter()
+            .filter(|&&r| r < real)
+            .map(|&r| main(r))
+            .fold(0.0f32, f32::max);
         // Centre this layer along the cross axis.
         let mut cross_cursor = (diagram_cross - cross_len(layer)) / 2.0;
-        for &r in layer {
+        for (slot, &r) in layer.iter().enumerate() {
+            let next_gap = layer.get(slot + 1).map_or(0.0, |&next| gap(r, next));
+            if r >= real {
+                lanes[r - real] = (
+                    cross_cursor + cross(r) / 2.0,
+                    main_cursor,
+                    main_cursor + layer_main,
+                );
+                cross_cursor += cross(r) + next_gap;
+                continue;
+            }
             // Centre each node on its layer's main-axis band.
             let main_pos = main_cursor + (layer_main - main(r)) / 2.0;
             let (x, y) = if top_down {
@@ -438,7 +567,7 @@ fn place(
                 height: nodes[r].height,
                 layer: li,
             });
-            cross_cursor += cross(r) + opts.node_gap;
+            cross_cursor += cross(r) + next_gap;
         }
         main_cursor += layer_main + opts.layer_gap;
     }
@@ -451,11 +580,15 @@ fn place(
     } else {
         (total_main, diagram_cross)
     };
-    Layout {
-        nodes: placed,
-        width,
-        height,
-    }
+    (
+        Layout {
+            nodes: placed,
+            edges: Vec::new(),
+            width,
+            height,
+        },
+        lanes,
+    )
 }
 
 #[cfg(test)]
@@ -628,5 +761,38 @@ mod tests {
         assert_eq!(ca.end.1, a.y + a.height);
         // Deterministic.
         assert_eq!(routes, route_edges(&placed, &edges, opts.orientation));
+    }
+
+    #[test]
+    fn long_edges_get_lanes_between_the_boxes() {
+        // a → b → c → d, plus a → d skipping two layers.
+        let nodes: Vec<LayoutNode> = ["a", "b", "c", "d"].iter().map(|id| node(id)).collect();
+        let edges: Vec<(String, String)> = [("a", "b"), ("b", "c"), ("c", "d"), ("a", "d")]
+            .iter()
+            .map(|(f, t)| (f.to_string(), t.to_string()))
+            .collect();
+        let opts = LayoutOptions::default();
+        let placed = layout(&nodes, &edges, opts);
+        // Only real nodes are placed; only the long edge has a lane.
+        assert_eq!(placed.nodes.len(), 4);
+        assert_eq!(placed.edges.len(), 1);
+        let lane = placed.waypoints("a", "d");
+        assert_eq!(lane.len(), 4); // enter + leave, for layers 1 and 2
+        // The lane runs beside b and c, not through them.
+        for (box_id, (x, _)) in [("b", lane[0]), ("c", lane[2])] {
+            let p = placed.get(box_id).unwrap();
+            assert!(x < p.x || x > p.x + p.width, "lane crosses {box_id}");
+        }
+        // Waypoints go downward, through each band top to bottom.
+        assert!(lane.windows(2).all(|w| w[0].1 <= w[1].1));
+        assert_eq!(lane[0].1, placed.get("b").unwrap().y);
+        // Routes carry the lane.
+        let routes = route_edges(&placed, &edges, opts.orientation);
+        let ad = routes
+            .iter()
+            .find(|r| r.from == "a" && r.to == "d")
+            .unwrap();
+        assert_eq!(ad.waypoints, lane);
+        assert!(placed.waypoints("a", "b").is_empty());
     }
 }
