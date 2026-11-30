@@ -494,11 +494,12 @@ pub fn print_components(arch: &ComponentMap) {
     for component in &arch.components {
         println!();
         println!(
-            "{}  ({} type{}, {})",
+            "{}  ({} type{}, {}){}",
             component.name,
             component.type_count,
             if component.type_count == 1 { "" } else { "s" },
             component.project_file,
+            if component.is_test { "  [test]" } else { "" },
         );
         let deps: Vec<&_> = arch.depends_on(&component.id).collect();
         for edge in deps {
@@ -510,7 +511,12 @@ pub fn print_components(arch: &ComponentMap) {
             } else {
                 "   ·".to_owned()
             };
-            println!("    → {:<28} {count}{}", to, dep_tag(edge.status));
+            let implied = if edge.implied && edge.status != DepStatus::Transitive {
+                "  [implied]"
+            } else {
+                ""
+            };
+            println!("    → {:<28} {count}{}{implied}", to, dep_tag(edge.status));
         }
     }
 }

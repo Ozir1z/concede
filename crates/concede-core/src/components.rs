@@ -40,6 +40,10 @@ pub struct Component {
     pub declared_refs: Vec<String>,
     /// How many types the map assigns to this component.
     pub type_count: u32,
+    /// A test project: it references the test SDK (`Microsoft.NET.Test.Sdk`), sets
+    /// `<IsTestProject>true`, or lives under a `test`/`tests` directory (shared test
+    /// helpers). The architecture level groups these out of the way.
+    pub is_test: bool,
 }
 
 /// Whether a dependency is declared, used, or both.
@@ -65,6 +69,10 @@ pub struct ComponentEdge {
     /// Rolled-up count of type mentions across the components (0 when declared but unused).
     pub count: u32,
     pub status: DepStatus,
+    /// Already implied by a longer chain of declared references (`A → B → C` implies
+    /// `A → C`). Always true for [`Transitive`](DepStatus::Transitive); for declared edges
+    /// it marks the redundant ones an overview can leave out.
+    pub implied: bool,
 }
 
 /// The architecture of a repository: its components and the dependencies between them.
@@ -85,6 +93,8 @@ struct RawProject {
     file: RepoPath,
     /// Raw `Include` values of `<ProjectReference>` elements, as written.
     ref_includes: Vec<String>,
+    /// References the test SDK or declares itself a test project.
+    test_marker: bool,
 }
 
 impl ComponentMap {
@@ -104,10 +114,7 @@ impl ComponentMap {
             .filter(|p| is_project_file(p))
             .filter_map(|p| {
                 let source = std::fs::read_to_string(root.join(p.as_str())).ok()?;
-                Some(RawProject {
-                    file: p.clone(),
-                    ref_includes: parse_project_refs(&source),
-                })
+                Some(RawProject::parse(p.clone(), &source))
             })
             .collect();
         Self::assemble(projects, map)
@@ -120,10 +127,7 @@ impl ComponentMap {
     ) -> Self {
         let projects = projects
             .into_iter()
-            .map(|(file, source)| RawProject {
-                file,
-                ref_includes: parse_project_refs(source),
-            })
+            .map(|(file, source)| RawProject::parse(file, source))
             .collect();
         Self::assemble(projects, map)
     }
@@ -175,6 +179,7 @@ impl ComponentMap {
                 project_file: p.file.clone(),
                 declared_refs: Vec::new(),
                 type_count: 0,
+                is_test: p.test_marker || in_test_dir(&p.file),
             })
             .collect();
         components.sort_by(|a, b| a.id.cmp(&b.id));
@@ -251,10 +256,15 @@ impl ComponentMap {
                 .is_some_and(|c| c.declared_refs.contains(&to));
             let status = if declared {
                 DepStatus::Declared
-            } else if reaches(&components, &from, &to) {
+            } else if reaches(&components, &from, &to, None) {
                 DepStatus::Transitive
             } else {
                 DepStatus::Undeclared
+            };
+            let implied = match status {
+                DepStatus::Declared => reaches(&components, &from, &to, Some(&to)),
+                DepStatus::Transitive => true,
+                _ => false,
             };
             edges.insert(
                 (from.clone(), to.clone()),
@@ -263,6 +273,7 @@ impl ComponentMap {
                     to,
                     count,
                     status,
+                    implied,
                 },
             );
         }
@@ -275,6 +286,7 @@ impl ComponentMap {
                         to: to.clone(),
                         count: 0,
                         status: DepStatus::DeclaredUnused,
+                        implied: reaches(&components, &c.id, to, Some(to)),
                     });
             }
         }
@@ -289,8 +301,9 @@ impl ComponentMap {
 }
 
 /// Whether `to` is reachable from `from` through declared references (a depth-first walk;
-/// `seen` guards against reference cycles).
-fn reaches(components: &[Component], from: &str, to: &str) -> bool {
+/// `seen` guards against reference cycles). `skip_direct` ignores `from`'s own direct
+/// reference to that id, to ask whether a direct reference is also implied by a chain.
+fn reaches(components: &[Component], from: &str, to: &str, skip_direct: Option<&str>) -> bool {
     let mut seen = std::collections::HashSet::new();
     let mut stack = vec![from];
     while let Some(id) = stack.pop() {
@@ -301,6 +314,9 @@ fn reaches(components: &[Component], from: &str, to: &str) -> bool {
             continue;
         };
         for r in &c.declared_refs {
+            if id == from && skip_direct == Some(r.as_str()) {
+                continue;
+            }
             if r == to {
                 return true;
             }
@@ -308,6 +324,24 @@ fn reaches(components: &[Component], from: &str, to: &str) -> bool {
         }
     }
     false
+}
+
+impl RawProject {
+    fn parse(file: RepoPath, source: &str) -> Self {
+        let parsed = parse_project(source);
+        Self {
+            file,
+            ref_includes: parsed.refs,
+            test_marker: parsed.test_marker,
+        }
+    }
+}
+
+/// Whether a project file sits under a directory named `test` or `tests` (any case).
+fn in_test_dir(file: &RepoPath) -> bool {
+    let dir = project_dir(file);
+    dir.split('/')
+        .any(|seg| seg.eq_ignore_ascii_case("test") || seg.eq_ignore_ascii_case("tests"))
 }
 
 /// Whether `path` is a .NET project file.
@@ -367,34 +401,67 @@ fn resolve_ref(project_dir: &str, include: &str) -> Option<String> {
 }
 
 /// Extract the `Include` values of every `<ProjectReference>` element in a `.csproj`.
-/// Uses quick-xml so commented-out references and attribute order don't trip it up.
 pub fn parse_project_refs(source: &str) -> Vec<String> {
+    parse_project(source).refs
+}
+
+/// What we read from a `.csproj`.
+struct ParsedProject {
+    refs: Vec<String>,
+    /// A `Microsoft.NET.Test.Sdk` package reference or `<IsTestProject>true`.
+    test_marker: bool,
+}
+
+/// Read a `.csproj` with quick-xml, so commented-out elements and attribute order don't
+/// trip it up.
+fn parse_project(source: &str) -> ParsedProject {
     use quick_xml::events::Event;
     use quick_xml::reader::Reader;
 
     let mut reader = Reader::from_str(source);
     reader.config_mut().trim_text(true);
-    let mut includes = Vec::new();
+    let mut refs = Vec::new();
+    let mut test_marker = false;
+    let mut in_is_test = false;
     let mut buf = Vec::new();
     loop {
         match reader.read_event_into(&mut buf) {
-            Ok(Event::Empty(e)) | Ok(Event::Start(e))
-                if local_eq(e.local_name().into_inner(), b"ProjectReference") =>
-            {
+            Ok(Event::Empty(e)) | Ok(Event::Start(e)) => {
+                let name = e.local_name();
+                let name = name.into_inner();
+                in_is_test = local_eq(name, b"IsTestProject");
+                let is_ref = local_eq(name, b"ProjectReference");
+                let is_pkg = local_eq(name, b"PackageReference");
+                if !is_ref && !is_pkg {
+                    buf.clear();
+                    continue;
+                }
                 for attr in e.attributes().flatten() {
-                    if local_eq(attr.key.local_name().into_inner(), b"Include")
-                        && let Ok(value) = quick_xml::escape::unescape(&attr.value)
-                    {
-                        includes.push(value.into_owned());
+                    if !local_eq(attr.key.local_name().into_inner(), b"Include") {
+                        continue;
+                    }
+                    let Ok(value) = quick_xml::escape::unescape(&attr.value) else {
+                        continue;
+                    };
+                    if is_ref {
+                        refs.push(value.into_owned());
+                    } else if value.eq_ignore_ascii_case("Microsoft.NET.Test.Sdk") {
+                        test_marker = true;
                     }
                 }
             }
+            Ok(Event::Text(t)) if in_is_test => {
+                if t.as_ref().trim_ascii().eq_ignore_ascii_case("true") {
+                    test_marker = true;
+                }
+            }
+            Ok(Event::End(_)) => in_is_test = false,
             Ok(Event::Eof) | Err(_) => break,
             _ => {}
         }
         buf.clear();
     }
-    includes
+    ParsedProject { refs, test_marker }
 }
 
 /// Local-name equality against a byte-string literal, regardless of whether quick-xml
@@ -555,6 +622,57 @@ namespace Shop.Web {
         let util = edge("Web", "Util").unwrap();
         assert_eq!(util.status, DepStatus::DeclaredUnused);
         assert_eq!(util.count, 0);
+    }
+
+    #[test]
+    fn a_declared_edge_covered_by_a_chain_is_implied() {
+        // Web → Core is declared, but Web → Infra → Core already implies it.
+        let arch = eshop_like();
+        let implied = |from: &str, to: &str| {
+            arch.edges
+                .iter()
+                .find(|e| e.from.contains(from) && e.to.contains(to))
+                .map(|e| e.implied)
+        };
+        assert_eq!(implied("Web", "Core"), Some(true));
+        assert_eq!(implied("Web", "Infra"), Some(false));
+        assert_eq!(implied("Infra", "Core"), Some(false));
+    }
+
+    #[test]
+    fn test_projects_are_recognised_by_sdk_flag_or_directory() {
+        let map = CodeMap::default();
+        let arch = ComponentMap::from_sources(
+            [
+                (p("src/App/App.csproj"), "<Project></Project>"),
+                (
+                    p("src/App.Specs/App.Specs.csproj"),
+                    r#"<Project><ItemGroup><PackageReference Include="Microsoft.NET.Test.Sdk" Version="17" /></ItemGroup></Project>"#,
+                ),
+                (
+                    p("src/Checks/Checks.csproj"),
+                    "<Project><PropertyGroup><IsTestProject> true </IsTestProject></PropertyGroup></Project>",
+                ),
+                (
+                    p("src/Off/Off.csproj"),
+                    "<Project><PropertyGroup><IsTestProject>false</IsTestProject></PropertyGroup></Project>",
+                ),
+                (p("Tests/Helpers/Helpers.csproj"), "<Project></Project>"),
+            ],
+            &map,
+        );
+        let is_test = |name: &str| {
+            arch.components
+                .iter()
+                .find(|c| c.name == name)
+                .unwrap()
+                .is_test
+        };
+        assert!(!is_test("App"));
+        assert!(is_test("App.Specs"));
+        assert!(is_test("Checks"));
+        assert!(!is_test("Off"));
+        assert!(is_test("Helpers"));
     }
 
     #[test]

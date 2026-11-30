@@ -116,7 +116,8 @@ pub struct Route {
     /// The lane through intermediate layers, from [`Layout::waypoints`].
     pub waypoints: Vec<(f32, f32)>,
     /// `true` when `to` sits in a later layer (the usual direction); `false` for an edge
-    /// pointing back or sideways, e.g. one that closed a cycle.
+    /// pointing back or sideways, e.g. one that closed a cycle. A sideways edge (both ends
+    /// in one layer) attaches to the far side of both boxes.
     pub forward: bool,
 }
 
@@ -169,8 +170,12 @@ pub fn route_edges(
     // Group the ends by (box, side).
     let mut ports: BTreeMap<(&str, Side), Vec<PortEnd>> = BTreeMap::new();
     for (i, &(from, to, forward, lane)) in ends.iter().enumerate() {
+        // Same-layer edges (possible with `layout_with`) leave and enter on the far side,
+        // so they can be drawn as a U below the layer instead of through the boxes.
         let (out_side, in_side) = if forward {
             (Side::Far, Side::Near)
+        } else if from.layer == to.layer {
+            (Side::Far, Side::Far)
         } else {
             (Side::Near, Side::Far)
         };
@@ -236,6 +241,20 @@ const SWEEPS: usize = 4;
 /// ids are ignored). Deterministic: nodes are processed in id order and every tie is
 /// broken by id.
 pub fn layout(nodes: &[LayoutNode], edges: &[(String, String)], opts: LayoutOptions) -> Layout {
+    layout_with(nodes, edges, edges, opts)
+}
+
+/// Like [`layout`], but only `layering` decides which layer each node sits in; every edge
+/// in `edges` still gets a lane. Use it when some edges carry the structure (declared
+/// references) and others only need drawing (implied or undeclared uses): those then
+/// can't pull boxes out of their structural layer. An edge between two nodes of the same
+/// layer gets no lane and doesn't affect ordering.
+pub fn layout_with(
+    nodes: &[LayoutNode],
+    edges: &[(String, String)],
+    layering: &[(String, String)],
+    opts: LayoutOptions,
+) -> Layout {
     if nodes.is_empty() {
         return Layout::default();
     }
@@ -252,16 +271,20 @@ pub fn layout(nodes: &[LayoutNode], edges: &[(String, String)], opts: LayoutOpti
     let n: Vec<&LayoutNode> = order.iter().map(|&orig| &nodes[orig]).collect();
 
     // Edges as rank pairs, deduped, self-loops dropped.
-    let mut e: Vec<(usize, usize)> = edges
-        .iter()
-        .filter_map(|(f, t)| Some((*index.get(f.as_str())?, *index.get(t.as_str())?)))
-        .filter(|(f, t)| f != t)
-        .collect();
-    e.sort_unstable();
-    e.dedup();
+    let ranks = |list: &[(String, String)]| {
+        let mut e: Vec<(usize, usize)> = list
+            .iter()
+            .filter_map(|(f, t)| Some((*index.get(f.as_str())?, *index.get(t.as_str())?)))
+            .filter(|(f, t)| f != t)
+            .collect();
+        e.sort_unstable();
+        e.dedup();
+        e
+    };
+    let e = ranks(edges);
 
     let real = n.len();
-    let mut layers_of = assign_layers(real, &e);
+    let mut layers_of = assign_layers(real, &ranks(layering));
     let num_layers = layers_of.iter().copied().max().map_or(0, |m| m + 1);
 
     // Split edges that span several layers into chains through virtual "lane" nodes, one
@@ -277,6 +300,9 @@ pub fn layout(nodes: &[LayoutNode], edges: &[(String, String)], opts: LayoutOpti
     // Per edge with lanes: (from rank, to rank, lane ranks top-down, reversed).
     let mut chains: Vec<(usize, usize, Vec<usize>, bool)> = Vec::new();
     for &(f, t) in &e {
+        if layers_of[f] == layers_of[t] {
+            continue;
+        }
         let reversed = layers_of[f] > layers_of[t];
         let (a, b) = if reversed { (t, f) } else { (f, t) };
         if layers_of[b] <= layers_of[a] + 1 {
@@ -794,5 +820,39 @@ mod tests {
             .unwrap();
         assert_eq!(ad.waypoints, lane);
         assert!(placed.waypoints("a", "b").is_empty());
+    }
+
+    #[test]
+    fn only_layering_edges_decide_layers() {
+        // Structure: a → b → c. Extra edges: c → a (would close a cycle) and b ↔ d where
+        // d sits beside b. Neither may move a box out of its structural layer.
+        let nodes: Vec<LayoutNode> = ["a", "b", "c", "d"].iter().map(|id| node(id)).collect();
+        let pairs = |list: &[(&str, &str)]| -> Vec<(String, String)> {
+            list.iter()
+                .map(|(f, t)| (f.to_string(), t.to_string()))
+                .collect()
+        };
+        let structure = pairs(&[("a", "b"), ("b", "c"), ("a", "d")]);
+        let all = pairs(&[("a", "b"), ("b", "c"), ("a", "d"), ("c", "a"), ("b", "d")]);
+        let opts = LayoutOptions::default();
+        let placed = layout_with(&nodes, &all, &structure, opts);
+        let layer = |id| placed.get(id).unwrap().layer;
+        assert_eq!(
+            (layer("a"), layer("b"), layer("c"), layer("d")),
+            (0, 1, 2, 1)
+        );
+        // The back edge c → a still gets a lane through layer 1; b → d stays laneless.
+        assert_eq!(placed.waypoints("c", "a").len(), 2);
+        assert!(placed.waypoints("b", "d").is_empty());
+        // The sideways edge attaches to the far (bottom) side of both boxes.
+        let routes = route_edges(&placed, &all, opts.orientation);
+        let bd = routes
+            .iter()
+            .find(|r| r.from == "b" && r.to == "d")
+            .unwrap();
+        let (b, d) = (placed.get("b").unwrap(), placed.get("d").unwrap());
+        assert!(!bd.forward);
+        assert_eq!(bd.start.1, b.y + b.height);
+        assert_eq!(bd.end.1, d.y + d.height);
     }
 }
