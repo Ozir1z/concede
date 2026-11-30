@@ -13,26 +13,49 @@ use std::rc::Rc;
 use concede_core::{CodeMap, Concede, MapNode, MapStep, NodeKind};
 use gpui::{AnyElement, Context, ScrollHandle, canvas, div, point, prelude::*, px, rgb};
 
+use crate::arch_view::ArchModel;
 use crate::{
     ACCENT, ConcedeRoot, DIVIDER, FAINT, MUTED, PANEL, ROW_HOVER, ROW_SELECTED, TEXT,
     centered_message, vertical_scrollbar,
 };
 
 /// Where the map is in its lifecycle: read in the background, then shown.
-#[derive(Debug)]
 pub(crate) enum MapState {
     Loading,
-    Ready(CodeMap),
+    /// Boxed: the loaded model is large, and this keeps the enum small.
+    Ready(Box<Loaded>),
     Failed(String),
 }
 
-/// Build the map for the repository containing `root`. Blocking (file I/O and
-/// parsing): run it on the background executor, never on the UI thread.
+/// Everything the map shows, read once in the background.
+pub(crate) struct Loaded {
+    /// The whole repository's structure (Level 3).
+    pub(crate) code: CodeMap,
+    /// Components, their layout and per-component structure (Level 1). `None` when the
+    /// repository has no project files.
+    pub(crate) arch: Option<ArchModel>,
+}
+
+/// Build the map for the repository containing `root`: the sources are parsed once,
+/// then rolled up into components and laid out. Blocking (file I/O, parsing, layout):
+/// run it on the background executor, never on the UI thread.
 pub(crate) fn load_map(root: &Path) -> MapState {
-    match Concede::discover(root).and_then(|concede| concede.code_map()) {
-        Ok(map) => MapState::Ready(map),
-        Err(error) => MapState::Failed(format!("Couldn't read the code structure: {error}")),
-    }
+    let concede = match Concede::discover(root) {
+        Ok(concede) => concede,
+        Err(error) => return MapState::Failed(format!("Couldn't open the repository: {error}")),
+    };
+    let code = match concede.code_map() {
+        Ok(code) => code,
+        Err(error) => {
+            return MapState::Failed(format!("Couldn't read the code structure: {error}"));
+        }
+    };
+    // A failure to read project files only costs Level 1; the structure still shows.
+    let arch = concede
+        .component_map_of(&code)
+        .ok()
+        .and_then(|components| ArchModel::build(&code, components));
+    MapState::Ready(Box::new(Loaded { code, arch }))
 }
 
 /// Cards with more members than this collapse, unless the selection is inside them.
@@ -145,10 +168,13 @@ impl Painter<'_> {
         let reveal = self.reveal.clone();
         canvas(
             move |bounds, window, _cx| {
-                if !reveal.replace(false) {
+                // The viewport is measured by a previous layout; until it has been (e.g.
+                // the first frame after zooming in), keep the request for the next frame.
+                let viewport = handle.bounds();
+                if !reveal.get() || f32::from(viewport.size.height) <= 0.0 {
                     return;
                 }
-                let viewport = handle.bounds();
+                reveal.set(false);
                 let view_top = f32::from(viewport.origin.y);
                 let view_bottom = view_top + f32::from(viewport.size.height);
                 let top = f32::from(bounds.origin.y);
@@ -180,14 +206,19 @@ impl Painter<'_> {
 }
 
 impl ConcedeRoot {
-    /// Move the map selection one step through the tree.
-    pub(crate) fn map_step(&mut self, step: MapStep) {
-        if let MapState::Ready(map) = &self.ws.map
-            && let Some(path) = map.step(&self.ws.map_selected, step)
-        {
-            self.ws.map_selected = path;
-            self.ws.map_reveal.set(true);
-        }
+    /// Move the map selection one step through the tree. Returns whether it moved
+    /// (stepping out of a top-level node doesn't, which zooms out to Level 1).
+    pub(crate) fn map_step(&mut self, step: MapStep) -> bool {
+        let Some(path) = self
+            .ws
+            .structure()
+            .and_then(|map| map.step(&self.ws.map_selected, step))
+        else {
+            return false;
+        };
+        self.ws.map_selected = path;
+        self.ws.map_reveal.set(true);
+        true
     }
 
     /// Select the node at `path` (a mouse click).
@@ -197,17 +228,20 @@ impl ConcedeRoot {
 
     /// The map view's body: loading/empty states, or the map plus a breadcrumb bar.
     pub(crate) fn map_pane(&self, cx: &mut Context<Self>) -> AnyElement {
-        let map = match &self.ws.map {
-            MapState::Loading => {
+        let map = match (&self.ws.map, self.ws.structure()) {
+            (MapState::Loading, _) => {
                 return centered_message("Reading the code structure…".to_owned());
             }
-            MapState::Failed(message) => return centered_message(message.clone()),
-            MapState::Ready(map) if map.roots.is_empty() => {
+            (MapState::Failed(message), _) => return centered_message(message.clone()),
+            (_, Some(map)) if !map.roots.is_empty() => map,
+            (_, Some(_)) if self.ws.component.is_some() => {
+                return centered_message("This project has no C# types.".to_owned());
+            }
+            _ => {
                 return centered_message(
                     "No C# files found here. The Code Map reads C# for now.".to_owned(),
                 );
             }
-            MapState::Ready(map) => map,
         };
 
         let mut painter = Painter {

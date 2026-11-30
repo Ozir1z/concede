@@ -12,9 +12,22 @@ use std::cell::Cell;
 use std::path::PathBuf;
 use std::rc::Rc;
 
+use concede_core::CodeMap;
 use gpui::ScrollHandle;
 
+use crate::arch_view::ArchModel;
 use crate::{AppData, CodeMode, FocusArea, View, code_scroll_pool, map_view};
+
+/// Which level of thinking the map shows (ADR 0015). Levels 0 (portfolio), 2 (story)
+/// and 4 (code) come in later steps.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ZoomLevel {
+    /// Level 1: components and their dependencies. Home, when the repo has projects.
+    Architecture,
+    /// Level 3: namespaces, types and members — of one component when zoomed in from
+    /// Level 1, or of the whole repo when it has no projects.
+    Structure,
+}
 
 pub(crate) struct Workspace {
     /// The repository root, kept so reviews can reopen the log and reload.
@@ -43,6 +56,16 @@ pub(crate) struct Workspace {
     /// Set when the map selection moves by keyboard; the selected node scrolls
     /// itself into view after the next layout and clears it.
     pub(crate) map_reveal: Rc<Cell<bool>>,
+    /// The level the map is at.
+    pub(crate) zoom: ZoomLevel,
+    /// Level 1 selection: a position in `ArchModel::order` (reading order), or none
+    /// for the plain overview. Kept while zoomed in, so zooming out lands on the same
+    /// component.
+    pub(crate) arch_selected: Option<usize>,
+    /// The component Level 3 is showing (an index into the component list), if zoomed
+    /// in from Level 1.
+    pub(crate) component: Option<usize>,
+    pub(crate) arch_scroll: ScrollHandle,
 }
 
 impl Workspace {
@@ -62,6 +85,31 @@ impl Workspace {
             map_selected: Vec::new(),
             map_scroll: ScrollHandle::new(),
             map_reveal: Rc::new(Cell::new(false)),
+            zoom: ZoomLevel::Architecture,
+            arch_selected: None,
+            component: None,
+            arch_scroll: ScrollHandle::new(),
+        }
+    }
+
+    /// The architecture model, once read (`None` while loading, or for a repo without
+    /// project files).
+    pub(crate) fn arch(&self) -> Option<&ArchModel> {
+        match &self.map {
+            map_view::MapState::Ready(loaded) => loaded.arch.as_ref(),
+            _ => None,
+        }
+    }
+
+    /// The structure Level 3 shows: one component's slice when zoomed in, else the
+    /// whole repository.
+    pub(crate) fn structure(&self) -> Option<&CodeMap> {
+        let map_view::MapState::Ready(loaded) = &self.map else {
+            return None;
+        };
+        match (self.component, &loaded.arch) {
+            (Some(i), Some(arch)) => arch.structures.get(i),
+            _ => Some(&loaded.code),
         }
     }
 }

@@ -22,6 +22,7 @@
 //!   regions, read on a background task, with tree-following keyboard navigation;
 //!   `v` toggles to the story inbox and back. See ADR 0014 and `map_view`.
 
+mod arch_view;
 mod map_view;
 mod workspace;
 
@@ -39,7 +40,7 @@ use gpui::{
     MouseMoveEvent, MouseUpEvent, ScrollHandle, SharedString, TitlebarOptions, Window,
     WindowBounds, WindowOptions, actions, div, point, prelude::*, px, rgb, size,
 };
-use workspace::Workspace;
+use workspace::{Workspace, ZoomLevel};
 
 // Keyboard actions, dispatched to the root view. Names become e.g.
 // `concede::SelectNext`; the keymap binds keystrokes to them.
@@ -885,11 +886,18 @@ impl ConcedeRoot {
                 );
             }
             let _ = this.update(cx, |this, cx| {
-                this.ws.map_selected = match &map {
-                    map_view::MapState::Ready(m) if !m.roots.is_empty() => vec![0],
+                this.ws.map = map;
+                // Home is Level 1 when the repo has projects, else the structure.
+                this.ws.component = None;
+                this.ws.zoom = if this.ws.arch().is_some() {
+                    ZoomLevel::Architecture
+                } else {
+                    ZoomLevel::Structure
+                };
+                this.ws.map_selected = match this.ws.structure() {
+                    Some(m) if !m.roots.is_empty() => vec![0],
                     _ => Vec::new(),
                 };
-                this.ws.map = map;
                 this.primed = false;
                 cx.notify();
             });
@@ -1175,11 +1183,22 @@ impl Render for ConcedeRoot {
 
         let hint = if self.ws.code.is_some() {
             "editing · type to change · ⌘S save · esc discard & back"
-        } else if self.ws.view == View::Map {
+        } else if self.ws.view == View::Map && self.ws.zoom == ZoomLevel::Architecture {
             if self.vim {
-                "j/k sibling · l into · h out · v stories"
+                "j/k project · l zoom in · h overview · v stories"
             } else {
-                "j/k or ↑/↓ sibling · →/enter into · ←/esc out · v stories"
+                "j/k or ↑/↓ project · enter zoom in · esc overview · v stories"
+            }
+        } else if self.ws.view == View::Map {
+            match (self.vim, self.ws.component.is_some()) {
+                (true, true) => {
+                    "j/k sibling · l into · h out (to architecture at the top) · v stories"
+                }
+                (true, false) => "j/k sibling · l into · h out · v stories",
+                (false, true) => {
+                    "j/k sibling · enter into · esc out (to architecture at the top) · v stories"
+                }
+                (false, false) => "j/k or ↑/↓ sibling · →/enter into · ←/esc out · v stories",
             }
         } else if self.vim {
             "j/k move · l detail · h list · a/r review · ⇧A/⇧R story · c edit"
@@ -1212,6 +1231,8 @@ impl Render for ConcedeRoot {
 
         let body = if self.ws.code.is_some() {
             self.code_pane(cx)
+        } else if self.ws.view == View::Map && self.ws.zoom == ZoomLevel::Architecture {
+            self.arch_pane(cx)
         } else if self.ws.view == View::Map {
             self.map_pane(cx)
         } else if let Some(message) = &self.ws.data.message {
@@ -1241,31 +1262,47 @@ impl Render for ConcedeRoot {
             .key_context(key_context)
             // In the map, the same move/focus actions walk the structure tree:
             // next/prev sibling, into the first child, out to the parent.
+            // At Level 1 they move between projects and zoom in; at Level 3, stepping
+            // out of a top-level node zooms back out to Level 1.
             .on_action(cx.listener(|this, _: &SelectNext, _window, cx| {
-                match this.ws.view {
-                    View::Map => this.map_step(MapStep::Next),
-                    View::Stories => this.select_next(),
+                match (this.ws.view, this.ws.zoom) {
+                    (View::Map, ZoomLevel::Architecture) => this.arch_step(1),
+                    (View::Map, ZoomLevel::Structure) => {
+                        this.map_step(MapStep::Next);
+                    }
+                    (View::Stories, _) => this.select_next(),
                 }
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &SelectPrev, _window, cx| {
-                match this.ws.view {
-                    View::Map => this.map_step(MapStep::Prev),
-                    View::Stories => this.select_prev(),
+                match (this.ws.view, this.ws.zoom) {
+                    (View::Map, ZoomLevel::Architecture) => this.arch_step(-1),
+                    (View::Map, ZoomLevel::Structure) => {
+                        this.map_step(MapStep::Prev);
+                    }
+                    (View::Stories, _) => this.select_prev(),
                 }
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &FocusDetail, _window, cx| {
-                match this.ws.view {
-                    View::Map => this.map_step(MapStep::Into),
-                    View::Stories => this.ws.focus_area = FocusArea::Detail,
+                match (this.ws.view, this.ws.zoom) {
+                    (View::Map, ZoomLevel::Architecture) => this.zoom_in(),
+                    (View::Map, ZoomLevel::Structure) => {
+                        this.map_step(MapStep::Into);
+                    }
+                    (View::Stories, _) => this.ws.focus_area = FocusArea::Detail,
                 }
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &FocusList, _window, cx| {
-                match this.ws.view {
-                    View::Map => this.map_step(MapStep::Out),
-                    View::Stories => this.ws.focus_area = FocusArea::List,
+                match (this.ws.view, this.ws.zoom) {
+                    (View::Map, ZoomLevel::Architecture) => this.arch_clear(),
+                    (View::Map, ZoomLevel::Structure) => {
+                        if !this.map_step(MapStep::Out) && this.ws.component.is_some() {
+                            this.zoom_out();
+                        }
+                    }
+                    (View::Stories, _) => this.ws.focus_area = FocusArea::List,
                 }
                 cx.notify();
             }))
@@ -1401,13 +1438,26 @@ impl ConcedeRoot {
 
     /// The header's summary for the current view.
     fn header_counts(&self) -> String {
-        match (self.ws.view, &self.ws.map) {
-            (View::Map, map_view::MapState::Ready(map)) => {
+        match (
+            self.ws.view,
+            self.ws.zoom,
+            self.ws.arch(),
+            self.ws.structure(),
+        ) {
+            (View::Map, ZoomLevel::Architecture, Some(_), _) => "Architecture".to_owned(),
+            (View::Map, ZoomLevel::Structure, arch, Some(map)) => {
                 let types = map.nodes().filter(|n| n.kind.is_type()).count();
-                format!("{} files · {types} types", map.files.len())
+                let counts = format!("{} files · {types} types", map.files.len());
+                match (arch, self.ws.component) {
+                    (Some(arch), Some(i)) => format!(
+                        "Architecture › {} · {counts}",
+                        arch.components.components[i].name
+                    ),
+                    _ => counts,
+                }
             }
-            (View::Map, _) => String::new(),
-            (View::Stories, _) => format!(
+            (View::Map, ..) => String::new(),
+            (View::Stories, ..) => format!(
                 "{} unreviewed · {} unexplained",
                 self.ws.data.total(),
                 self.ws.data.unexplained
