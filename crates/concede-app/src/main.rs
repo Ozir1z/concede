@@ -52,6 +52,7 @@ actions!(
         SelectNext,
         SelectPrev,
         FocusDetail,
+        Open,
         FocusList,
         Approve,
         Reject,
@@ -147,7 +148,7 @@ fn key_bindings(config: &KeyConfig) -> Vec<KeyBinding> {
             KeyBinding::new("down", SelectNext, CONTEXT),
             KeyBinding::new("up", SelectPrev, CONTEXT),
             KeyBinding::new("l", FocusDetail, CONTEXT),
-            KeyBinding::new("enter", FocusDetail, CONTEXT),
+            KeyBinding::new("enter", Open, CONTEXT),
             KeyBinding::new("h", FocusList, CONTEXT),
             KeyBinding::new("escape", FocusList, CONTEXT),
             KeyBinding::new("a", Approve, CONTEXT),
@@ -167,7 +168,7 @@ fn key_bindings(config: &KeyConfig) -> Vec<KeyBinding> {
             // j/k are unbound otherwise in this preset, so they work here too.
             KeyBinding::new("j", SelectNext, CONTEXT),
             KeyBinding::new("k", SelectPrev, CONTEXT),
-            KeyBinding::new("enter", FocusDetail, CONTEXT),
+            KeyBinding::new("enter", Open, CONTEXT),
             KeyBinding::new("escape", FocusList, CONTEXT),
             KeyBinding::new("shift-a", Approve, CONTEXT),
             KeyBinding::new("shift-r", Reject, CONTEXT),
@@ -199,6 +200,7 @@ fn key_bindings(config: &KeyConfig) -> Vec<KeyBinding> {
             "select_next" => KeyBinding::new(key, SelectNext, CONTEXT),
             "select_prev" => KeyBinding::new(key, SelectPrev, CONTEXT),
             "focus_detail" => KeyBinding::new(key, FocusDetail, CONTEXT),
+            "open" => KeyBinding::new(key, Open, CONTEXT),
             "focus_list" => KeyBinding::new(key, FocusList, CONTEXT),
             "approve" => KeyBinding::new(key, Approve, CONTEXT),
             "reject" => KeyBinding::new(key, Reject, CONTEXT),
@@ -932,6 +934,25 @@ impl ConcedeRoot {
         .detach();
     }
 
+    /// Enter (`open`) or `l`/→ (not `open`): one level deeper. They differ only on
+    /// Level 3, where Enter opens a type or member's code and `l`/→ step into its
+    /// members first, opening code only at a leaf.
+    fn zoom_in_by_key(&mut self, open: bool) {
+        match (self.ws.view, self.ws.zoom) {
+            (View::Map, ZoomLevel::Portfolio) => self.enter_repository(),
+            (View::Map, ZoomLevel::Architecture) => self.zoom_in(),
+            (View::Map, ZoomLevel::Story) => self.story_zoom_in(),
+            (View::Map, ZoomLevel::Structure) if open => self.map_open(),
+            (View::Map, ZoomLevel::Structure) => {
+                if !self.map_step(MapStep::Into) {
+                    self.open_code();
+                }
+            }
+            (View::Map, ZoomLevel::Code) => {}
+            (View::Stories, _) => self.ws.focus_area = FocusArea::Detail,
+        }
+    }
+
     /// Open into the state `CONCEDE_SNAPSHOT` asks for (once, after the map is read).
     fn apply_snapshot(&mut self) {
         let Some(snap) = self.snapshot.take() else {
@@ -1267,9 +1288,9 @@ impl Render for ConcedeRoot {
             }
         } else if self.ws.view == View::Map {
             if self.vim {
-                "j/k sibling · l into, code at a leaf · double-click: code · h up"
+                "j/k sibling · enter or double-click: code · l into · h up"
             } else {
-                "j/k sibling · enter into, code at a leaf · double-click: code · esc up"
+                "j/k sibling · enter or double-click: code · → into · esc up"
             }
         } else if self.vim {
             "j/k move · l detail · h list · a/r review · ⇧A/⇧R story · c edit"
@@ -1368,19 +1389,11 @@ impl Render for ConcedeRoot {
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &FocusDetail, _window, cx| {
-                match (this.ws.view, this.ws.zoom) {
-                    (View::Map, ZoomLevel::Portfolio) => this.enter_repository(),
-                    (View::Map, ZoomLevel::Architecture) => this.zoom_in(),
-                    (View::Map, ZoomLevel::Story) => this.story_zoom_in(),
-                    // At a leaf (a member, or a type without members), zoom into the code.
-                    (View::Map, ZoomLevel::Structure) => {
-                        if !this.map_step(MapStep::Into) {
-                            this.open_code();
-                        }
-                    }
-                    (View::Map, ZoomLevel::Code) => {}
-                    (View::Stories, _) => this.ws.focus_area = FocusArea::Detail,
-                }
+                this.zoom_in_by_key(false);
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &Open, _window, cx| {
+                this.zoom_in_by_key(true);
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &FocusList, _window, cx| {

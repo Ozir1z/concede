@@ -221,22 +221,19 @@ impl ConcedeRoot {
         true
     }
 
-    /// A click on the node at `path`: select it; a double-click zooms in like Enter,
-    /// except that a type or member opens its code directly (a namespace opens up).
+    /// A click on the node at `path`: select it; a double-click does what Enter does.
     fn map_click(&mut self, path: Vec<usize>, clicks: usize) {
         self.ws.map_selected = path;
-        if clicks < 2 {
-            return;
+        if clicks >= 2 {
+            self.map_open();
         }
-        let namespace = self
-            .ws
-            .structure()
-            .and_then(|m| m.node(&self.ws.map_selected))
-            .is_some_and(|n| n.kind.is_namespace());
-        if namespace {
+    }
+
+    /// Enter or double-click on Level 3: a type or member opens its code (Level 4); a
+    /// namespace, or anything without a single place in a file, opens up instead.
+    pub(crate) fn map_open(&mut self) {
+        if !self.open_code() {
             self.map_step(MapStep::Into);
-        } else {
-            self.open_code();
         }
     }
 
