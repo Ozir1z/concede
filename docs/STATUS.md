@@ -141,17 +141,21 @@ Level 3; the home becomes Level 1, Architecture. Reference codebase: eShopOnWeb 
   - ✅ `scratch/eshop` set up for capture (hooks + MCP pointing at `target/debug/concede`).
   - ⏳ real agent stories on eShopOnWeb (user runs the Claude Code sessions).
 - Step 4 — architecture level (components from `.csproj`, dependency arrows) as home;
-  per-repo `Workspace` refactor ⏳ (ADR 0019)
+  per-repo `Workspace` refactor ✅ (ADR 0019)
   - ✅ 4a components model (core): `ComponentMap` from `.csproj` (quick-xml), types assigned
     by longest dir-prefix, type edges rolled up into component deps marked
-    Declared / Undeclared / DeclaredUnused; `concede components [--json]`.
+    Declared / Transitive / Undeclared / DeclaredUnused; `concede components [--json]`.
+    On eShopOnWeb every former "undeclared" use is transitive (allowed by MSBuild).
   - ✅ 4b layered layout engine (core): pure, deterministic, reusable (ADR 0018) — longest
-    -path layering, cycle breaking, barycenter ordering.
+    -path layering, cycle breaking, barycenter ordering, lanes for long edges (they pass
+    between boxes), `route_edges` (ports spread per box side).
   - ✅ 4c fact-provider seam (core, ADR 0017): `FactProvider`/`Facts`, `StructureFacts` as
     the first provider.
-  - ⏳ 4d `Workspace` refactor (app): move per-repo state out of `ConcedeRoot`.
-  - ⏳ 4e architecture view (app): component boxes + dependency arrows (canvas) + zoom
-    (Enter → Level 3 filtered, Esc back). Needs running the app to verify.
+  - ✅ 4d `Workspace` refactor (app): per-repo state out of `ConcedeRoot`.
+  - ✅ 4e architecture view (app, `arch_view.rs`): Level 1 is home; boxes + arrows in one
+    canvas; j/k select, Enter/double-click zoom into the project's Level 3, Esc at its top
+    zooms back out to the same project. Verified on eShopOnWeb (~95 ms read, ~0.1 ms
+    frames); repos without projects open on Level 3. ⏳ user's first-impression check.
 - Step 5 — change heat + story lens at every level, ripple along edges
 - Step 6 — zoom to code (Level 4)
 

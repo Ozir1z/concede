@@ -58,6 +58,21 @@ and the fact-provider seam (ADR 0017) that overlays are meant to flow through.
    `Workspace`; `ConcedeRoot` holds one for now. No switcher (that is Phase 7), but the
    split happens now while it is cheap.
 
+## As built (UI half, 2026-11-30)
+
+- **Transitive** is a fourth status (see 2): on eShopOnWeb all seven "undeclared" uses were
+  reachable through declared references, so flagging them would have made Level 1 cry wolf.
+- **Lanes for long edges.** Edges spanning several layers get a virtual node per layer
+  crossed, ordered with the boxes, so arrows pass between boxes instead of through them;
+  `Layout::edges` returns the waypoints and `route_edges` spreads the ports per box side.
+- **The overview starts unselected.** Arrows show at full strength; `j`/`k` select a
+  project (outgoing arrows accent, incoming teal, the rest fade), and only then are its
+  transitive uses drawn. Used-but-undeclared stays red regardless (it's the signal).
+- **Zoom.** Enter (or double-click) opens the project's Level 3, precomputed per project
+  in the background (`ComponentMap::structure_of` → `CodeMap::retain_types`); `Esc` steps
+  out through the tree and, at its top, back to Level 1 on the same project. Sources are
+  parsed once for both levels (`Concede::component_map_of`).
+
 ## Alternatives rejected
 
 - **Infer components from namespaces or folders, with no project files.** Namespaces are

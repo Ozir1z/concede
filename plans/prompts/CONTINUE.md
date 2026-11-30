@@ -4,9 +4,8 @@ This file is the **current** handoff prompt. It is updated at the end of every s
 committed, so after `git pull` on any machine you can paste everything below the line into
 Claude Code at the repo root and carry on. Older prompts in this folder are history.
 
-*Last updated: 2026-11-29, after Phase 4 step 4 core half (ADR 0019): components,
-layout engine, fact-provider seam. UI half (4d Workspace refactor, 4e architecture view)
-still to do.*
+*Last updated: 2026-11-30, after Phase 4 step 4 (ADR 0019): the architecture level is
+the home view. Next: the user's first-impression check and agent sessions, then step 5.*
 
 ---
 
@@ -17,11 +16,11 @@ with GPUI. Read these first, in this order; they are the source of truth:
 2. `docs/VISION.md`: goals, principles, interaction model (zoom levels), the nine pillars,
    docs and whiteboard, mission control, extensions.
 3. `docs/STATUS.md`: what's done per phase and the re-planned roadmap.
-4. `docs/decisions/`: ADRs 0001–0018. Most relevant now: **0013** (structure index),
-   **0014** (map view), **0015** (thinking above the code: zoom levels, contract, findings,
-   workspaces, the re-plan), **0016** (type-level edges), **0017** (extensions: facts on
-   nodes, MCP-first) and **0018** (conventions, docs as nodes, whiteboard on the map's
-   canvas).
+4. `docs/decisions/`: ADRs 0001–0019. Most relevant now: **0015** (thinking above the
+   code: zoom levels, contract, findings, workspaces, the re-plan), **0016** (type-level
+   edges), **0017** (extensions: facts on nodes, MCP-first), **0018** (conventions, docs as
+   nodes, whiteboard on the map's canvas) and **0019** (architecture level, layout engine,
+   as built).
 
 ## The point
 
@@ -44,41 +43,41 @@ write time) is the differentiator.
   - Step 3: type-level edges resolved by scope and `using`s (`CodeMap::edges`, stable node
     ids), `concede uses <Type>`. On eShopOnWeb the project roll-up matches the declared
     clean architecture with no false cross-project edges. `j`/`k` work in both keymaps.
+  - Step 4: **Level 1 is home** (`arch_view.rs`). Components from `.csproj`
+    (`concede components`) with Declared / Transitive / Undeclared / DeclaredUnused deps;
+    the layered layout engine in core (lanes for long edges, `route_edges`); the fact seam;
+    per-repo state in `Workspace` (`workspace.rs`, with `ZoomLevel`). j/k select a project,
+    Enter/double-click zooms into its Level 3 cards, Esc at the top zooms back out.
 - Tests green (`cargo test --workspace`), clippy and fmt clean.
 
 ## Open items from the user
 
-- **Real agent stories on eShopOnWeb** (user runs these): set up with
-  `examples/setup-eshop.sh`, then run 2–3 Claude Code sessions in `scratch/eshop` (e.g.
-  order cancellation; stock per catalog item; a discount code) and check
-  `concede stories` / `concede inbox`. Ask the user how it went; fix capture problems first.
+- **First impression of Level 1** (user): `cargo run -p concede-app -- scratch/eshop`.
+  Ask what they think before polishing further.
+- **Real agent stories on eShopOnWeb** (user runs these; not done yet as of 2026-11-30,
+  `scratch/eshop` on the Linux box was freshly recreated for it): run 2–3 Claude Code
+  sessions in `scratch/eshop` (e.g. order cancellation; stock per catalog item; a discount
+  code) with `target/debug` on PATH, then check `concede stories` / `concede inbox`. Ask
+  the user how it went; fix capture problems first. Step 5 needs these stories.
 
-## Next: Phase 4 step 4 UI half — the architecture view (ADR 0019)
+## Next: Phase 4 step 5 — change heat + story lens at every level
 
-The **core half is done** (all on `main`, tests/clippy/fmt green): `components` (4a),
-`layout` engine (4b) and the `facts` seam (4c). Inspect with `concede components [--json]`.
-ADR 0019 records the decisions. Two steps remain, both in `concede-app`:
+**Show a plan and wait for the user's OK before writing code.** Starting points:
 
-- **4d — `Workspace` refactor** (ADR 0015): move the per-repo state out of `ConcedeRoot`
-  into a `Workspace` struct (root, `AppData`, map state + selection + scroll + reveal,
-  `view`, the new zoom level, and the component model/layout). `ConcedeRoot` holds one for
-  now; no switcher (Phase 7). Mechanical, no behaviour change — verify with build + tests +
-  clippy. Keep it its own commit so the diff is reviewable.
-- **4e — architecture view** (`crates/concede-app/src/arch_view.rs`): the new home (Level
-  1). Components as boxes positioned from `concede_core::layout` coords; all dependency
-  arrows painted in one full-size `canvas` overlay computed from the same coords (no
-  element-bounds round-trip), with distinct styles for Declared / Undeclared (used-but
-  -undeclared) / DeclaredUnused (declared-but-unused). `j/k`/arrows move between components;
-  Enter → Level 3 filtered to that component (reuse `map_view`, restrict roots to the
-  component's types); Esc → back to Level 1 at the same component. `v` → Stories stays.
-  **Needs running the app to verify first impression — do this when you can launch it.**
+- A second fact provider (ADR 0017 seam, `concede_core::facts`): change heat per node id
+  from the decision log + git (which types/components changed, how recently, by which
+  story). Roll type-level heat up to components with `ComponentMap::owner_of`.
+- Level 1: boxes glow by heat; a story lens (pick a story → only its components/arrows
+  lit, ripple = components that depend on changed ones, along edges). Level 3: changed
+  types/members marked the same way.
+- Keep the UI cheap: compute in the background with the map; the canvas already paints
+  arrows from precomputed routes.
 
-Building blocks already in core: `ComponentMap` (`component_map()` on `Concede`),
-`layout::layout(nodes, edges, opts)`, and `Facts`/`StructureFacts`. Add a `ZoomLevel` enum
-in the app.
+Possible polish from step 4 (only if the user asks): dimming test projects, fit-to-window
+zoom on Level 1, mouse wheel horizontal scroll, keyboard spatial navigation (arrows
+between layers).
 
-After step 4: step 5 change heat + story lens at every level (ripple along edges), step 6
-zoom to code. Then Phase 5 Architecture Contract (with conventions), Phase 6 Findings,
+After step 5: step 6 zoom to code (Level 4). Then Phase 5 Architecture Contract (with conventions), Phase 6 Findings,
 Phase 7 Workspaces and mission control, then Extensions, docs and whiteboard (ADRs
 0015–0018).
 
