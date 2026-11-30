@@ -24,6 +24,7 @@
 
 mod arch_view;
 mod map_view;
+mod snapshot;
 mod workspace;
 
 use std::collections::BTreeSet;
@@ -847,6 +848,8 @@ struct ConcedeRoot {
     primed: bool,
     /// Frame-time instrumentation: warns when a render build exceeds the budget.
     frame_stats: FrameStats,
+    /// A state to open into once the map is read (`CONCEDE_SNAPSHOT`), consumed then.
+    snapshot: Option<snapshot::Snapshot>,
 }
 
 impl ConcedeRoot {
@@ -861,6 +864,7 @@ impl ConcedeRoot {
             drag: None,
             primed: false,
             frame_stats: FrameStats::from_env(),
+            snapshot: snapshot::Snapshot::from_env(),
         }
     }
 
@@ -898,11 +902,36 @@ impl ConcedeRoot {
                     Some(m) if !m.roots.is_empty() => vec![0],
                     _ => Vec::new(),
                 };
+                this.apply_snapshot();
                 this.primed = false;
                 cx.notify();
             });
         })
         .detach();
+    }
+
+    /// Open into the state `CONCEDE_SNAPSHOT` asks for (once, after the map is read).
+    fn apply_snapshot(&mut self) {
+        let Some(snap) = self.snapshot.take() else {
+            return;
+        };
+        if let Some(name) = &snap.select {
+            let pos = self.ws.arch().and_then(|arch| {
+                arch.order
+                    .iter()
+                    .position(|&i| arch.components.components[i].name == *name)
+            });
+            match pos {
+                Some(pos) => self.ws.arch_selected = Some(pos),
+                None => eprintln!("concede: snapshot: no component named {name:?}"),
+            }
+        }
+        if snap.zoom {
+            self.zoom_in();
+        }
+        if snap.stories {
+            self.ws.view = View::Stories;
+        }
     }
 
     /// Reset the per-file scroll handles and the detail scroll when the selection
@@ -2036,7 +2065,8 @@ fn main() {
     gpui_platform::application().run(move |cx: &mut App| {
         cx.bind_keys(key_bindings(&key_config));
 
-        let bounds = Bounds::centered(None, size(px(1100.), px(720.)), cx);
+        let (w, h) = snapshot::window_size().unwrap_or((1100.0, 720.0));
+        let bounds = Bounds::centered(None, size(px(w), px(h)), cx);
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             titlebar: Some(TitlebarOptions {
