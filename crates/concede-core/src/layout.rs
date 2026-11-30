@@ -1,0 +1,472 @@
+//! A deterministic layered graph layout (ADR 0018, 0019).
+//!
+//! A small Sugiyama-style engine: it places boxes of caller-supplied sizes into layers so
+//! that directed edges mostly point one way, orders the boxes within each layer to reduce
+//! crossings, and assigns coordinates. It is **pure geometry** — no GPUI, no colours — so
+//! the architecture level uses it now and the whiteboard and Mermaid rendering reuse it
+//! later. Being deterministic matters: the same graph always lays out the same way, so a
+//! board stored in the repo has a stable picture.
+//!
+//! Edge direction: `from → to` reads as "`from` depends on `to`", and the default
+//! top-down orientation puts `from` in a shallower layer than `to`, so dependency arrows
+//! point downward. Cycles can't be layered, so back-edges are broken deterministically for
+//! layering (they're still returned to the caller to draw).
+
+use std::collections::BTreeMap;
+
+/// How layers stack.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Orientation {
+    /// Layers stack top to bottom; `from → to` points downward.
+    TopDown,
+    /// Layers stack left to right; `from → to` points rightward.
+    LeftRight,
+}
+
+/// A box to place: a stable id and its size.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LayoutNode {
+    pub id: String,
+    pub width: f32,
+    pub height: f32,
+}
+
+/// Spacing and orientation for a layout.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LayoutOptions {
+    pub orientation: Orientation,
+    /// Gap between adjacent layers (along the stacking axis).
+    pub layer_gap: f32,
+    /// Gap between adjacent nodes within a layer (across the stacking axis).
+    pub node_gap: f32,
+}
+
+impl Default for LayoutOptions {
+    fn default() -> Self {
+        Self {
+            orientation: Orientation::TopDown,
+            layer_gap: 64.0,
+            node_gap: 28.0,
+        }
+    }
+}
+
+/// A placed box: its top-left corner and size, in a coordinate space starting at `(0, 0)`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Placed {
+    pub id: String,
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+    /// Which layer the node landed in (0 = first).
+    pub layer: usize,
+}
+
+/// The result of a layout: every node placed, plus the overall size.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Layout {
+    pub nodes: Vec<Placed>,
+    pub width: f32,
+    pub height: f32,
+}
+
+impl Layout {
+    /// The placement of a node by id.
+    pub fn get(&self, id: &str) -> Option<&Placed> {
+        self.nodes.iter().find(|p| p.id == id)
+    }
+}
+
+/// How many ordering sweeps to run; the graphs here are small, so a few passes suffice to
+/// settle the within-layer order.
+const SWEEPS: usize = 4;
+
+/// Lay `nodes` out given directed `edges` (ids referring to the nodes; edges to unknown
+/// ids are ignored). Deterministic: nodes are processed in id order and every tie is
+/// broken by id.
+pub fn layout(nodes: &[LayoutNode], edges: &[(String, String)], opts: LayoutOptions) -> Layout {
+    if nodes.is_empty() {
+        return Layout::default();
+    }
+
+    // Index nodes by id, in a stable (sorted) order.
+    let mut order: Vec<usize> = (0..nodes.len()).collect();
+    order.sort_by(|&a, &b| nodes[a].id.cmp(&nodes[b].id));
+    let index: BTreeMap<&str, usize> = order
+        .iter()
+        .enumerate()
+        .map(|(rank, &orig)| (nodes[orig].id.as_str(), rank))
+        .collect();
+    // `n[rank]` is the node for a given rank (rank = stable index used throughout).
+    let n: Vec<&LayoutNode> = order.iter().map(|&orig| &nodes[orig]).collect();
+
+    // Edges as rank pairs, deduped, self-loops dropped.
+    let mut e: Vec<(usize, usize)> = edges
+        .iter()
+        .filter_map(|(f, t)| Some((*index.get(f.as_str())?, *index.get(t.as_str())?)))
+        .filter(|(f, t)| f != t)
+        .collect();
+    e.sort_unstable();
+    e.dedup();
+
+    let layers_of = assign_layers(n.len(), &e);
+    let num_layers = layers_of.iter().copied().max().map_or(0, |m| m + 1);
+
+    // Group node ranks by layer, each layer's initial order by rank (= id order).
+    let mut layers: Vec<Vec<usize>> = vec![Vec::new(); num_layers];
+    for rank in 0..n.len() {
+        layers[layers_of[rank]].push(rank);
+    }
+
+    order_layers(&mut layers, &layers_of, &e);
+    place(&n, &layers, &layers_of, opts)
+}
+
+/// Assign each node to a layer by longest path, after breaking cycles. Layer 0 holds the
+/// nodes nothing points to; a node sits one below the deepest node that points to it.
+fn assign_layers(count: usize, edges: &[(usize, usize)]) -> Vec<usize> {
+    let acyclic = break_cycles(count, edges);
+
+    // Kahn's algorithm in rank order gives a deterministic topological order; longest-path
+    // layering relaxes along it.
+    let mut indegree = vec![0usize; count];
+    let mut out: Vec<Vec<usize>> = vec![Vec::new(); count];
+    for &(f, t) in &acyclic {
+        indegree[t] += 1;
+        out[f].push(t);
+    }
+    let mut layer = vec![0usize; count];
+    let mut queue: Vec<usize> = (0..count).filter(|&v| indegree[v] == 0).collect();
+    let mut head = 0;
+    while head < queue.len() {
+        let u = queue[head];
+        head += 1;
+        for &v in &out[u] {
+            layer[v] = layer[v].max(layer[u] + 1);
+            indegree[v] -= 1;
+            if indegree[v] == 0 {
+                queue.push(v);
+            }
+        }
+    }
+    layer
+}
+
+/// Return the edges with cycle-causing back-edges removed. A DFS in rank order classifies
+/// an edge to a node currently on the stack as a back-edge; dropping those makes the graph
+/// acyclic for layering, deterministically.
+fn break_cycles(count: usize, edges: &[(usize, usize)]) -> Vec<(usize, usize)> {
+    let mut out: Vec<Vec<usize>> = vec![Vec::new(); count];
+    for &(f, t) in edges {
+        out[f].push(t);
+    }
+    #[derive(Clone, Copy, PartialEq)]
+    enum Mark {
+        White,
+        Gray,
+        Black,
+    }
+    let mut mark = vec![Mark::White; count];
+    let mut back: std::collections::HashSet<(usize, usize)> = std::collections::HashSet::new();
+    // Iterative DFS so deep graphs don't overflow the stack. `stack` holds (node, next
+    // child index); a node is pushed Gray and popped Black.
+    for start in 0..count {
+        if mark[start] != Mark::White {
+            continue;
+        }
+        let mut stack: Vec<(usize, usize)> = vec![(start, 0)];
+        mark[start] = Mark::Gray;
+        while let Some(&mut (u, ref mut i)) = stack.last_mut() {
+            if *i < out[u].len() {
+                let v = out[u][*i];
+                *i += 1;
+                match mark[v] {
+                    Mark::White => {
+                        mark[v] = Mark::Gray;
+                        stack.push((v, 0));
+                    }
+                    Mark::Gray => {
+                        back.insert((u, v));
+                    }
+                    Mark::Black => {}
+                }
+            } else {
+                mark[u] = Mark::Black;
+                stack.pop();
+            }
+        }
+    }
+    edges
+        .iter()
+        .copied()
+        .filter(|p| !back.contains(p))
+        .collect()
+}
+
+/// Reorder nodes within each layer to reduce edge crossings, using a barycenter heuristic
+/// (a node moves toward the average position of its neighbours in the adjacent layer),
+/// alternating down and up sweeps. Ties keep the current order, which started by id.
+fn order_layers(layers: &mut [Vec<usize>], layer_of: &[usize], edges: &[(usize, usize)]) {
+    if layers.len() < 2 {
+        return;
+    }
+    // Neighbours in the layer above (preds) and below (succs) for each node.
+    let count = layer_of.len();
+    let mut preds: Vec<Vec<usize>> = vec![Vec::new(); count];
+    let mut succs: Vec<Vec<usize>> = vec![Vec::new(); count];
+    for &(f, t) in edges {
+        if layer_of[f] + 1 == layer_of[t] {
+            succs[f].push(t);
+            preds[t].push(f);
+        } else if layer_of[t] + 1 == layer_of[f] {
+            // A back-edge drawn across one layer; treat it symmetrically so ordering
+            // still accounts for it.
+            succs[t].push(f);
+            preds[f].push(t);
+        }
+    }
+
+    for sweep in 0..SWEEPS {
+        let down = sweep % 2 == 0;
+        let range: Vec<usize> = if down {
+            (1..layers.len()).collect()
+        } else {
+            (0..layers.len() - 1).rev().collect()
+        };
+        for li in range {
+            // Position of each node in the adjacent (already-ordered) layer.
+            let adj = if down { li - 1 } else { li + 1 };
+            let mut pos = vec![0f32; layer_of.len()];
+            for (p, &node) in layers[adj].iter().enumerate() {
+                pos[node] = p as f32;
+            }
+            let neighbours = if down { &preds } else { &succs };
+            // Barycenter per node; nodes with no neighbours keep their current slot.
+            let mut keyed: Vec<(f32, usize, usize)> = layers[li]
+                .iter()
+                .enumerate()
+                .map(|(slot, &node)| {
+                    let ns = &neighbours[node];
+                    let bary = if ns.is_empty() {
+                        slot as f32
+                    } else {
+                        ns.iter().map(|&m| pos[m]).sum::<f32>() / ns.len() as f32
+                    };
+                    (bary, slot, node)
+                })
+                .collect();
+            // Sort by barycenter; ties fall back to the previous slot (stable intent),
+            // then id-order rank (`node`) for full determinism.
+            keyed.sort_by(|a, b| {
+                a.0.partial_cmp(&b.0)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then(a.1.cmp(&b.1))
+                    .then(a.2.cmp(&b.2))
+            });
+            layers[li] = keyed.into_iter().map(|(_, _, node)| node).collect();
+        }
+    }
+}
+
+/// Assign coordinates. Each layer is a row (top-down) or column (left-to-right); within a
+/// layer, nodes are packed along the cross axis and the whole layer is centred, so the
+/// picture is tidy and symmetric.
+fn place(
+    nodes: &[&LayoutNode],
+    layers: &[Vec<usize>],
+    _layer_of: &[usize],
+    opts: LayoutOptions,
+) -> Layout {
+    let top_down = opts.orientation == Orientation::TopDown;
+    // Along-axis size of a node: height when stacking top-down, width when left-right.
+    let main = |r: usize| {
+        if top_down {
+            nodes[r].height
+        } else {
+            nodes[r].width
+        }
+    };
+    let cross = |r: usize| {
+        if top_down {
+            nodes[r].width
+        } else {
+            nodes[r].height
+        }
+    };
+
+    // Cross-axis length of each layer, and the maximum (the diagram's cross size).
+    let cross_len = |layer: &[usize]| -> f32 {
+        if layer.is_empty() {
+            return 0.0;
+        }
+        let sum: f32 = layer.iter().map(|&r| cross(r)).sum();
+        sum + opts.node_gap * (layer.len() as f32 - 1.0)
+    };
+    let diagram_cross = layers.iter().map(|l| cross_len(l)).fold(0.0f32, f32::max);
+
+    let mut placed = Vec::new();
+    let mut main_cursor = 0.0f32;
+    for (li, layer) in layers.iter().enumerate() {
+        let layer_main = layer.iter().map(|&r| main(r)).fold(0.0f32, f32::max);
+        // Centre this layer along the cross axis.
+        let mut cross_cursor = (diagram_cross - cross_len(layer)) / 2.0;
+        for &r in layer {
+            // Centre each node on its layer's main-axis band.
+            let main_pos = main_cursor + (layer_main - main(r)) / 2.0;
+            let (x, y) = if top_down {
+                (cross_cursor, main_pos)
+            } else {
+                (main_pos, cross_cursor)
+            };
+            placed.push(Placed {
+                id: nodes[r].id.clone(),
+                x,
+                y,
+                width: nodes[r].width,
+                height: nodes[r].height,
+                layer: li,
+            });
+            cross_cursor += cross(r) + opts.node_gap;
+        }
+        main_cursor += layer_main + opts.layer_gap;
+    }
+    // Sort placements by id so the output order is stable regardless of layering.
+    placed.sort_by(|a, b| a.id.cmp(&b.id));
+
+    let total_main = (main_cursor - opts.layer_gap).max(0.0);
+    let (width, height) = if top_down {
+        (diagram_cross, total_main)
+    } else {
+        (total_main, diagram_cross)
+    };
+    Layout {
+        nodes: placed,
+        width,
+        height,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn node(id: &str) -> LayoutNode {
+        LayoutNode {
+            id: id.to_owned(),
+            width: 100.0,
+            height: 40.0,
+        }
+    }
+
+    fn edge(a: &str, b: &str) -> (String, String) {
+        (a.to_owned(), b.to_owned())
+    }
+
+    fn layer_of(layout: &Layout, id: &str) -> usize {
+        layout.get(id).unwrap().layer
+    }
+
+    #[test]
+    fn chain_stacks_in_order() {
+        let nodes = [node("a"), node("b"), node("c")];
+        let edges = [edge("a", "b"), edge("b", "c")];
+        let out = layout(&nodes, &edges, LayoutOptions::default());
+        assert_eq!(layer_of(&out, "a"), 0);
+        assert_eq!(layer_of(&out, "b"), 1);
+        assert_eq!(layer_of(&out, "c"), 2);
+        // Top-down: deeper layers have larger y.
+        assert!(out.get("a").unwrap().y < out.get("b").unwrap().y);
+        assert!(out.get("b").unwrap().y < out.get("c").unwrap().y);
+    }
+
+    #[test]
+    fn diamond_shares_a_middle_layer() {
+        let nodes = [node("a"), node("b"), node("c"), node("d")];
+        let edges = [
+            edge("a", "b"),
+            edge("a", "c"),
+            edge("b", "d"),
+            edge("c", "d"),
+        ];
+        let out = layout(&nodes, &edges, LayoutOptions::default());
+        assert_eq!(layer_of(&out, "a"), 0);
+        assert_eq!(layer_of(&out, "b"), 1);
+        assert_eq!(layer_of(&out, "c"), 1);
+        assert_eq!(layer_of(&out, "d"), 2);
+        // b and c don't overlap on the x axis.
+        let (b, c) = (out.get("b").unwrap(), out.get("c").unwrap());
+        assert!(b.x + b.width <= c.x || c.x + c.width <= b.x);
+    }
+
+    #[test]
+    fn longest_path_pushes_shared_dependency_down() {
+        // web → infra → core, web → core: core must sit below infra (longest path), not
+        // beside it.
+        let nodes = [node("web"), node("infra"), node("core")];
+        let edges = [
+            edge("web", "infra"),
+            edge("web", "core"),
+            edge("infra", "core"),
+        ];
+        let out = layout(&nodes, &edges, LayoutOptions::default());
+        assert_eq!(layer_of(&out, "web"), 0);
+        assert_eq!(layer_of(&out, "infra"), 1);
+        assert_eq!(layer_of(&out, "core"), 2);
+    }
+
+    #[test]
+    fn cycles_do_not_hang_and_still_layer() {
+        let nodes = [node("a"), node("b"), node("c")];
+        let edges = [edge("a", "b"), edge("b", "c"), edge("c", "a")];
+        let out = layout(&nodes, &edges, LayoutOptions::default());
+        // Three distinct layers after one back-edge is broken.
+        let layers: std::collections::BTreeSet<usize> = ["a", "b", "c"]
+            .iter()
+            .map(|id| layer_of(&out, id))
+            .collect();
+        assert_eq!(layers.len(), 3);
+    }
+
+    #[test]
+    fn left_right_swaps_the_axes() {
+        let nodes = [node("a"), node("b")];
+        let edges = [edge("a", "b")];
+        let out = layout(
+            &nodes,
+            &edges,
+            LayoutOptions {
+                orientation: Orientation::LeftRight,
+                ..LayoutOptions::default()
+            },
+        );
+        // a → b now runs left to right.
+        assert!(out.get("a").unwrap().x < out.get("b").unwrap().x);
+        assert_eq!(out.get("a").unwrap().y, out.get("b").unwrap().y);
+    }
+
+    #[test]
+    fn unknown_edge_endpoints_are_ignored() {
+        let nodes = [node("a"), node("b")];
+        let edges = [edge("a", "ghost"), edge("a", "b")];
+        let out = layout(&nodes, &edges, LayoutOptions::default());
+        assert_eq!(layer_of(&out, "a"), 0);
+        assert_eq!(layer_of(&out, "b"), 1);
+        assert_eq!(out.nodes.len(), 2);
+    }
+
+    #[test]
+    fn is_deterministic() {
+        let nodes = [node("a"), node("b"), node("c"), node("d")];
+        let edges = [edge("a", "c"), edge("b", "c"), edge("c", "d")];
+        let first = layout(&nodes, &edges, LayoutOptions::default());
+        let second = layout(&nodes, &edges, LayoutOptions::default());
+        assert_eq!(first, second);
+    }
+
+    #[test]
+    fn empty_input_is_empty() {
+        let out = layout(&[], &[], LayoutOptions::default());
+        assert_eq!(out, Layout::default());
+    }
+}

@@ -20,6 +20,7 @@ pub mod error;
 pub mod git;
 pub mod hooks;
 pub mod id;
+pub mod layout;
 pub mod linemap;
 pub mod log;
 pub mod model;
@@ -37,6 +38,7 @@ pub use concede::{
 pub use error::{Error, Result, ValidationError};
 pub use git::GitCli;
 pub use id::{CaptureId, DecisionId, EventId};
+pub use layout::{Layout, LayoutNode, LayoutOptions, Orientation, Placed, layout};
 pub use linemap::{MappedRange, Mapping};
 pub use log::{
     CaptureHit, DecisionHit, DecisionState, Inbox, Log, SessionGroup, Story, StoryKey, StoryReview,
