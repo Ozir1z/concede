@@ -468,6 +468,7 @@ pub fn uses_json(map: &CodeMap, node: &MapNode) -> Value {
 fn dep_tag(status: DepStatus) -> &'static str {
     match status {
         DepStatus::Declared => "",
+        DepStatus::Transitive => "  [transitive]",
         DepStatus::Undeclared => "  [undeclared]",
         DepStatus::DeclaredUnused => "  [declared, unused]",
     }

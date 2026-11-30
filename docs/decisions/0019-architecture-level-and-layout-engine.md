@@ -31,7 +31,10 @@ and the fact-provider seam (ADR 0017) that overlays are meant to flow through.
    component id. Component edges are the **roll-up of `CodeMap` type edges** between
    components. Each ordered pair carries a status:
    - **Declared** — referenced *and* used,
-   - **Undeclared** — used across components with no `ProjectReference` (used-but-undeclared),
+   - **Transitive** — used, not declared directly, but reachable through declared
+     references. MSBuild flows `ProjectReference`s transitively, so the compiler allows it;
+     drawn as allowed, not as a violation (on eShopOnWeb every "undeclared" use was this),
+   - **Undeclared** — used across components with no declared path (used-but-undeclared),
    - **DeclaredUnused** — a `ProjectReference` with no actual type usage.
 
    Declared-but-unused and used-but-undeclared are both architecture signals, surfaced as

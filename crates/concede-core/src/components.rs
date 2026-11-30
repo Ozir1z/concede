@@ -6,9 +6,9 @@
 //! - each type assigned to the component whose directory is the longest path-prefix of the
 //!   type's file (so a nested project wins over its parent);
 //! - [`ComponentEdge`]s: the roll-up of type-to-type edges between components, each marked
-//!   [`Declared`](DepStatus::Declared), [`Undeclared`](DepStatus::Undeclared) or
-//!   [`DeclaredUnused`](DepStatus::DeclaredUnused) — declared-but-unused and
-//!   used-but-undeclared are both architecture signals.
+//!   [`Declared`](DepStatus::Declared), [`Transitive`](DepStatus::Transitive),
+//!   [`Undeclared`](DepStatus::Undeclared) or [`DeclaredUnused`](DepStatus::DeclaredUnused)
+//!   — declared-but-unused and used-but-undeclared are both architecture signals.
 //!
 //! The component id is the project file's repo path: unique and stable, so overlays and
 //! extensions can key facts to it (ADR 0017). Parsing `.csproj` does file I/O; building is
@@ -48,6 +48,9 @@ pub struct Component {
 pub enum DepStatus {
     /// Declared as a `<ProjectReference>` and actually used.
     Declared,
+    /// Used, not declared directly, but reachable through declared references (MSBuild
+    /// flows `ProjectReference`s transitively, so the compiler allows it).
+    Transitive,
     /// Types reference across the components but no `<ProjectReference>` declares it.
     Undeclared,
     /// A `<ProjectReference>` with no actual type usage.
@@ -228,6 +231,8 @@ impl ComponentMap {
                 .is_some_and(|c| c.declared_refs.contains(&to));
             let status = if declared {
                 DepStatus::Declared
+            } else if reaches(&components, &from, &to) {
+                DepStatus::Transitive
             } else {
                 DepStatus::Undeclared
             };
@@ -261,6 +266,28 @@ impl ComponentMap {
             ungrouped_types,
         }
     }
+}
+
+/// Whether `to` is reachable from `from` through declared references (a depth-first walk;
+/// `seen` guards against reference cycles).
+fn reaches(components: &[Component], from: &str, to: &str) -> bool {
+    let mut seen = std::collections::HashSet::new();
+    let mut stack = vec![from];
+    while let Some(id) = stack.pop() {
+        if !seen.insert(id) {
+            continue;
+        }
+        let Some(c) = components.iter().find(|c| c.id == id) else {
+            continue;
+        };
+        for r in &c.declared_refs {
+            if r == to {
+                return true;
+            }
+            stack.push(r.as_str());
+        }
+    }
+    false
 }
 
 /// Whether `path` is a .NET project file.
@@ -508,6 +535,42 @@ namespace Shop.Web {
         let util = edge("Web", "Util").unwrap();
         assert_eq!(util.status, DepStatus::DeclaredUnused);
         assert_eq!(util.count, 0);
+    }
+
+    #[test]
+    fn usage_through_a_declared_chain_is_transitive_not_undeclared() {
+        // Web uses Core but declares only Infra, which declares Core: MSBuild allows it.
+        let map = CodeMap::from_sources([
+            (p("src/Core/Order.cs"), CORE),
+            (p("src/Infra/SqlRepo.cs"), INFRA),
+            (p("src/Web/OrdersController.cs"), WEB),
+        ]);
+        let arch = ComponentMap::from_sources(
+            [
+                (
+                    p("src/Core/Core.csproj"),
+                    // A cycle back to Web must not hang the reachability walk.
+                    r#"<Project><ItemGroup><ProjectReference Include="..\Web\Web.csproj"/></ItemGroup></Project>"#,
+                ),
+                (
+                    p("src/Infra/Infra.csproj"),
+                    r#"<Project><ItemGroup><ProjectReference Include="..\Core\Core.csproj"/></ItemGroup></Project>"#,
+                ),
+                (
+                    p("src/Web/Web.csproj"),
+                    r#"<Project><ItemGroup><ProjectReference Include="..\Infra\Infra.csproj"/></ItemGroup></Project>"#,
+                ),
+            ],
+            &map,
+        );
+        let status = |from: &str, to: &str| {
+            arch.edges
+                .iter()
+                .find(|e| e.from.contains(from) && e.to.contains(to))
+                .map(|e| e.status)
+        };
+        assert_eq!(status("Web", "Infra"), Some(DepStatus::Declared));
+        assert_eq!(status("Web", "Core"), Some(DepStatus::Transitive));
     }
 
     #[test]
