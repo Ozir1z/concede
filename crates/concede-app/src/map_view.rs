@@ -182,22 +182,22 @@ impl Painter<'_> {
 impl ConcedeRoot {
     /// Move the map selection one step through the tree.
     pub(crate) fn map_step(&mut self, step: MapStep) {
-        if let MapState::Ready(map) = &self.map
-            && let Some(path) = map.step(&self.map_selected, step)
+        if let MapState::Ready(map) = &self.ws.map
+            && let Some(path) = map.step(&self.ws.map_selected, step)
         {
-            self.map_selected = path;
-            self.map_reveal.set(true);
+            self.ws.map_selected = path;
+            self.ws.map_reveal.set(true);
         }
     }
 
     /// Select the node at `path` (a mouse click).
     fn map_select(&mut self, path: Vec<usize>) {
-        self.map_selected = path;
+        self.ws.map_selected = path;
     }
 
     /// The map view's body: loading/empty states, or the map plus a breadcrumb bar.
     pub(crate) fn map_pane(&self, cx: &mut Context<Self>) -> AnyElement {
-        let map = match &self.map {
+        let map = match &self.ws.map {
             MapState::Loading => {
                 return centered_message("Reading the code structure…".to_owned());
             }
@@ -211,11 +211,11 @@ impl ConcedeRoot {
         };
 
         let mut painter = Painter {
-            selected: &self.map_selected,
+            selected: &self.ws.map_selected,
             compact: map.nodes().nth(DETAIL_BUDGET).is_some(),
             next_id: 0,
-            scroll: &self.map_scroll,
-            reveal: &self.map_reveal,
+            scroll: &self.ws.map_scroll,
+            reveal: &self.ws.map_reveal,
         };
 
         // Namespaces each get a region; types declared outside any namespace share
@@ -249,7 +249,7 @@ impl ConcedeRoot {
             .gap_4()
             .p_4()
             .overflow_y_scroll()
-            .track_scroll(&self.map_scroll)
+            .track_scroll(&self.ws.map_scroll)
             .on_scroll(cx.listener(|_this, _ev, _window, cx| cx.notify()))
             .children(sections);
 
@@ -264,7 +264,7 @@ impl ConcedeRoot {
                     .flex_1()
                     .min_h_0()
                     .child(scroll)
-                    .children(vertical_scrollbar(&self.map_scroll, cx)),
+                    .children(vertical_scrollbar(&self.ws.map_scroll, cx)),
             )
             .child(self.map_breadcrumb(map))
             .into_any_element()
@@ -273,7 +273,7 @@ impl ConcedeRoot {
     /// The bottom bar: where the selection is (namespace › type › member) and its
     /// declaration site.
     fn map_breadcrumb(&self, map: &CodeMap) -> AnyElement {
-        let trail = map.ancestry(&self.map_selected);
+        let trail = map.ancestry(&self.ws.map_selected);
         let mut bar = div()
             .flex()
             .items_center()

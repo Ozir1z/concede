@@ -23,11 +23,10 @@
 //!   `v` toggles to the story inbox and back. See ADR 0014 and `map_view`.
 
 mod map_view;
+mod workspace;
 
-use std::cell::Cell;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
-use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Local, Utc};
@@ -40,6 +39,7 @@ use gpui::{
     MouseMoveEvent, MouseUpEvent, ScrollHandle, SharedString, TitlebarOptions, Window,
     WindowBounds, WindowOptions, actions, div, point, prelude::*, px, rgb, size,
 };
+use workspace::Workspace;
 
 // Keyboard actions, dispatched to the root view. Names become e.g.
 // `concede::SelectNext`; the keymap binds keystrokes to them.
@@ -826,31 +826,19 @@ fn files_label(decision: &Decision) -> String {
     }
 }
 
-/// Root view: the story inbox (left) and the selected decision's detail (right).
+/// Root view: one window showing one [`Workspace`] (ADR 0015). Holds only
+/// window-level state: focus, keymap, scrollbar drag and frame bookkeeping.
 struct ConcedeRoot {
     title: SharedString,
-    /// The repository root, kept so reviews can reopen the log and reload.
-    root: PathBuf,
-    data: AppData,
-    /// Flat index of the selected decision across all sessions.
-    selected: usize,
-    /// Which area the keyboard drives.
-    focus_area: FocusArea,
-    /// Present while editing a file in code mode (ADR 0009).
-    code: Option<CodeMode>,
+    /// The repository open in this window. One for now; the switcher across
+    /// several is Phase 7 (mission control).
+    ws: Workspace,
     /// Whether the vim keymap is active (for the header hint).
     vim: bool,
     focus: FocusHandle,
     /// Focused while in code mode, so the editor receives key events.
     code_focus: FocusHandle,
     focused_once: bool,
-    list_scroll: ScrollHandle,
-    detail_scroll: ScrollHandle,
-    /// The code-mode editor's vertical scroll (reused across entries, per the
-    /// no-recreate-under-same-id gotcha).
-    edit_scroll: ScrollHandle,
-    /// One per file of the selected decision (for horizontal code scrolling).
-    code_scrolls: Vec<ScrollHandle>,
     /// The scrollbar drag in progress, if any.
     drag: Option<Drag>,
     /// Scroll geometry is only known after the first layout, so we request one
@@ -858,43 +846,20 @@ struct ConcedeRoot {
     primed: bool,
     /// Frame-time instrumentation: warns when a render build exceeds the budget.
     frame_stats: FrameStats,
-    /// Which top-level view is showing (the map is home).
-    view: View,
-    /// The Code Map, read on a background task (ADR 0014).
-    map: map_view::MapState,
-    /// The selected map node, as child indices from the roots.
-    map_selected: Vec<usize>,
-    map_scroll: ScrollHandle,
-    /// Set when the map selection moves by keyboard; the selected node scrolls
-    /// itself into view after the next layout and clears it.
-    map_reveal: Rc<Cell<bool>>,
 }
 
 impl ConcedeRoot {
     fn new(root: PathBuf, data: AppData, vim: bool, cx: &mut Context<Self>) -> Self {
         Self {
             title: PRODUCT_NAME.into(),
-            root,
-            code_scrolls: code_scroll_pool(&data),
-            data,
-            selected: 0,
-            focus_area: FocusArea::List,
-            code: None,
+            ws: Workspace::new(root, data),
             vim,
             focus: cx.focus_handle(),
             code_focus: cx.focus_handle(),
             focused_once: false,
-            list_scroll: ScrollHandle::new(),
-            detail_scroll: ScrollHandle::new(),
-            edit_scroll: ScrollHandle::new(),
             drag: None,
             primed: false,
             frame_stats: FrameStats::from_env(),
-            view: View::Map,
-            map: map_view::MapState::Loading,
-            map_selected: Vec::new(),
-            map_scroll: ScrollHandle::new(),
-            map_reveal: Rc::new(Cell::new(false)),
         }
     }
 
@@ -905,8 +870,8 @@ impl ConcedeRoot {
     /// background work; it holds only a *weak* handle to the view (`this`), so a
     /// closed window doesn't keep the view alive, and `update` fails harmlessly.
     fn start_map_load(&mut self, cx: &mut Context<Self>) {
-        self.map = map_view::MapState::Loading;
-        let root = self.root.clone();
+        self.ws.map = map_view::MapState::Loading;
+        let root = self.ws.root.clone();
         cx.spawn(async move |this, cx| {
             let started = Instant::now();
             let map = cx
@@ -920,11 +885,11 @@ impl ConcedeRoot {
                 );
             }
             let _ = this.update(cx, |this, cx| {
-                this.map_selected = match &map {
+                this.ws.map_selected = match &map {
                     map_view::MapState::Ready(m) if !m.roots.is_empty() => vec![0],
                     _ => Vec::new(),
                 };
-                this.map = map;
+                this.ws.map = map;
                 this.primed = false;
                 cx.notify();
             });
@@ -935,16 +900,17 @@ impl ConcedeRoot {
     /// Reset the per-file scroll handles and the detail scroll when the selection
     /// changes, so the new decision starts scrolled to the top.
     fn select(&mut self, index: usize) {
-        if index >= self.data.total() {
+        if index >= self.ws.data.total() {
             return;
         }
-        self.selected = index;
+        self.ws.selected = index;
         // Keep the selected row visible in the list.
-        self.list_scroll
+        self.ws
+            .list_scroll
             .scroll_to_item(self.list_child_index(index));
         // Reset scroll positions to the top/left, reusing the stable handles.
-        self.detail_scroll.set_offset(point(px(0.0), px(0.0)));
-        for handle in &self.code_scrolls {
+        self.ws.detail_scroll.set_offset(point(px(0.0), px(0.0)));
+        for handle in &self.ws.code_scrolls {
             handle.set_offset(point(px(0.0), px(0.0)));
         }
         // The newly shown files have no measured geometry until the next layout,
@@ -954,8 +920,8 @@ impl ConcedeRoot {
     }
 
     fn select_next(&mut self) {
-        match self.focus_area {
-            FocusArea::List => self.select(self.selected.saturating_add(1)),
+        match self.ws.focus_area {
+            FocusArea::List => self.select(self.ws.selected.saturating_add(1)),
             FocusArea::Detail => self.scroll_detail(60.0),
             // Code mode runs under its own key context, so these never reach it.
             FocusArea::Code => {}
@@ -963,8 +929,8 @@ impl ConcedeRoot {
     }
 
     fn select_prev(&mut self) {
-        match self.focus_area {
-            FocusArea::List => self.select(self.selected.saturating_sub(1)),
+        match self.ws.focus_area {
+            FocusArea::List => self.select(self.ws.selected.saturating_sub(1)),
             FocusArea::Detail => self.scroll_detail(-60.0),
             FocusArea::Code => {}
         }
@@ -975,7 +941,7 @@ impl ConcedeRoot {
     fn list_child_index(&self, flat: usize) -> usize {
         let mut remaining = flat;
         let mut child = 0;
-        for story in &self.data.stories {
+        for story in &self.ws.data.stories {
             child += 1; // the story heading
             if remaining < story.decisions.len() {
                 return child + remaining;
@@ -989,7 +955,7 @@ impl ConcedeRoot {
     /// The story the flat decision index `flat` belongs to.
     fn story_of(&self, flat: usize) -> Option<&StoryRow> {
         let mut remaining = flat;
-        for story in &self.data.stories {
+        for story in &self.ws.data.stories {
             if remaining < story.decisions.len() {
                 return Some(story);
             }
@@ -1000,20 +966,20 @@ impl ConcedeRoot {
 
     /// Scroll the detail pane by `delta` pixels (positive is down).
     fn scroll_detail(&self, delta: f32) {
-        let max = f32::from(self.detail_scroll.max_offset().y);
-        let current = -f32::from(self.detail_scroll.offset().y);
+        let max = f32::from(self.ws.detail_scroll.max_offset().y);
+        let current = -f32::from(self.ws.detail_scroll.offset().y);
         let next = (current + delta).clamp(0.0, max);
-        self.detail_scroll.set_offset(point(px(0.0), px(-next)));
+        self.ws.detail_scroll.set_offset(point(px(0.0), px(-next)));
     }
 
     /// Record a review of the selected decision, then reload (it drops from the
     /// inbox). `actor = None` lets the core use the repo's git user.
     fn review(&mut self, status: ReviewStatus) {
-        let Some(detail) = self.data.details.get(self.selected) else {
+        let Some(detail) = self.ws.data.details.get(self.ws.selected) else {
             return;
         };
         // Clone the id out first: `review_ids` takes `&mut self`, so it can't hold a
-        // borrow into `self.data`.
+        // borrow into `self.ws.data`.
         let id = detail.id.clone();
         self.review_ids(std::slice::from_ref(&id), status);
     }
@@ -1021,7 +987,7 @@ impl ConcedeRoot {
     /// Review every unreviewed decision in the selected decision's story at once
     /// ("accept or reject per group", ADR 0011), then reload.
     fn review_story(&mut self, status: ReviewStatus) {
-        let Some(ids) = self.story_of(self.selected).map(|s| s.ids.clone()) else {
+        let Some(ids) = self.story_of(self.ws.selected).map(|s| s.ids.clone()) else {
             return;
         };
         self.review_ids(&ids, status);
@@ -1029,15 +995,15 @@ impl ConcedeRoot {
 
     /// Apply `status` to each id, then reload the inbox and clamp the selection.
     fn review_ids(&mut self, ids: &[String], status: ReviewStatus) {
-        if let Ok(concede) = Concede::discover(&self.root) {
+        if let Ok(concede) = Concede::discover(&self.ws.root) {
             for id in ids {
                 let _ = concede.review(id, status, None, None);
             }
         }
-        self.data = load_app(&self.root);
-        self.code_scrolls = code_scroll_pool(&self.data);
-        self.selected = self.selected.min(self.data.total().saturating_sub(1));
-        self.focus_area = FocusArea::List;
+        self.ws.data = load_app(&self.ws.root);
+        self.ws.code_scrolls = code_scroll_pool(&self.ws.data);
+        self.ws.selected = self.ws.selected.min(self.ws.data.total().saturating_sub(1));
+        self.ws.focus_area = FocusArea::List;
         self.primed = false;
     }
 
@@ -1045,13 +1011,13 @@ impl ConcedeRoot {
     /// caret on its first changed line. Returns whether a file was opened (nothing
     /// to edit — no readable file — is a no-op).
     fn enter_code(&mut self) -> bool {
-        let Some(detail) = self.data.details.get(self.selected) else {
+        let Some(detail) = self.ws.data.details.get(self.ws.selected) else {
             return false;
         };
         let Some(file) = detail.files.iter().find(|f| f.note.is_none()) else {
             return false;
         };
-        let path = self.root.join(&file.path);
+        let path = self.ws.root.join(&file.path);
         // Read fresh from disk rather than reconstructing from the display rows
         // (which pad blank lines); this is the exact text we'll edit and save.
         let Ok(text) = std::fs::read_to_string(&path) else {
@@ -1069,17 +1035,17 @@ impl ConcedeRoot {
             buffer.place_at((first as usize).saturating_sub(1), 0);
         }
 
-        self.edit_scroll.set_offset(point(px(0.0), px(0.0)));
-        self.code = Some(CodeMode {
+        self.ws.edit_scroll.set_offset(point(px(0.0), px(0.0)));
+        self.ws.code = Some(CodeMode {
             path,
             rel: file.path.clone(),
             buffer,
             highlights,
             dirty: false,
             status: None,
-            return_area: self.focus_area,
+            return_area: self.ws.focus_area,
         });
-        self.focus_area = FocusArea::Code;
+        self.ws.focus_area = FocusArea::Code;
         self.primed = false;
         true
     }
@@ -1087,8 +1053,8 @@ impl ConcedeRoot {
     /// Leave code mode, discarding any unsaved edits, back to the exact spot we
     /// entered from (selection and scroll are untouched by code mode).
     fn exit_code(&mut self) {
-        if let Some(code) = self.code.take() {
-            self.focus_area = code.return_area;
+        if let Some(code) = self.ws.code.take() {
+            self.ws.focus_area = code.return_area;
         }
         self.primed = false;
     }
@@ -1096,7 +1062,7 @@ impl ConcedeRoot {
     /// Write the buffer to disk. A human edit isn't logged as a decision yet
     /// (future work, ADR 0009); this just updates the working tree.
     fn save_code(&mut self) {
-        if let Some(code) = &mut self.code {
+        if let Some(code) = &mut self.ws.code {
             match std::fs::write(&code.path, code.buffer.text()) {
                 Ok(()) => {
                     code.dirty = false;
@@ -1112,7 +1078,7 @@ impl ConcedeRoot {
         let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) else {
             return;
         };
-        if let Some(code) = &mut self.code {
+        if let Some(code) = &mut self.ws.code {
             code.buffer.insert_str(&text);
             code.dirty = true;
         }
@@ -1122,7 +1088,7 @@ impl ConcedeRoot {
     /// changed (so the caller only requests a frame when needed). Keys bound as
     /// actions in the `ConcedeCode` context (Esc, save, paste) never arrive here.
     fn edit_key(&mut self, ev: &KeyDownEvent) -> bool {
-        let Some(code) = self.code.as_mut() else {
+        let Some(code) = self.ws.code.as_mut() else {
             return false;
         };
         let modifiers = ev.keystroke.modifiers;
@@ -1207,9 +1173,9 @@ impl Render for ConcedeRoot {
             window.focus(&self.focus, cx);
         }
 
-        let hint = if self.code.is_some() {
+        let hint = if self.ws.code.is_some() {
             "editing · type to change · ⌘S save · esc discard & back"
-        } else if self.view == View::Map {
+        } else if self.ws.view == View::Map {
             if self.vim {
                 "j/k sibling · l into · h out · v stories"
             } else {
@@ -1244,13 +1210,13 @@ impl Render for ConcedeRoot {
             .child(div().flex_1())
             .child(div().text_sm().text_color(rgb(FAINT)).child(hint));
 
-        let body = if self.code.is_some() {
+        let body = if self.ws.code.is_some() {
             self.code_pane(cx)
-        } else if self.view == View::Map {
+        } else if self.ws.view == View::Map {
             self.map_pane(cx)
-        } else if let Some(message) = &self.data.message {
+        } else if let Some(message) = &self.ws.data.message {
             centered_message(message.clone())
-        } else if self.data.total() == 0 {
+        } else if self.ws.data.total() == 0 {
             centered_message("Inbox zero: nothing to review.".to_owned())
         } else {
             div()
@@ -1265,7 +1231,7 @@ impl Render for ConcedeRoot {
 
         // In code mode the root advertises a different key context so the
         // single-letter visual-mode binds don't fire while typing (ADR 0009).
-        let key_context = if self.code.is_some() {
+        let key_context = if self.ws.code.is_some() {
             "ConcedeCode"
         } else {
             "ConcedeRoot"
@@ -1276,35 +1242,35 @@ impl Render for ConcedeRoot {
             // In the map, the same move/focus actions walk the structure tree:
             // next/prev sibling, into the first child, out to the parent.
             .on_action(cx.listener(|this, _: &SelectNext, _window, cx| {
-                match this.view {
+                match this.ws.view {
                     View::Map => this.map_step(MapStep::Next),
                     View::Stories => this.select_next(),
                 }
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &SelectPrev, _window, cx| {
-                match this.view {
+                match this.ws.view {
                     View::Map => this.map_step(MapStep::Prev),
                     View::Stories => this.select_prev(),
                 }
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &FocusDetail, _window, cx| {
-                match this.view {
+                match this.ws.view {
                     View::Map => this.map_step(MapStep::Into),
-                    View::Stories => this.focus_area = FocusArea::Detail,
+                    View::Stories => this.ws.focus_area = FocusArea::Detail,
                 }
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &FocusList, _window, cx| {
-                match this.view {
+                match this.ws.view {
                     View::Map => this.map_step(MapStep::Out),
-                    View::Stories => this.focus_area = FocusArea::List,
+                    View::Stories => this.ws.focus_area = FocusArea::List,
                 }
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &ToggleView, _window, cx| {
-                this.view = match this.view {
+                this.ws.view = match this.ws.view {
                     View::Map => View::Stories,
                     View::Stories => View::Map,
                 };
@@ -1314,31 +1280,31 @@ impl Render for ConcedeRoot {
             // Review and code mode belong to the story inbox for now; zooming from a
             // map node into its code is Phase 4 step 4.
             .on_action(cx.listener(|this, _: &Approve, _window, cx| {
-                if this.view == View::Stories {
+                if this.ws.view == View::Stories {
                     this.review(ReviewStatus::Approved);
                     cx.notify();
                 }
             }))
             .on_action(cx.listener(|this, _: &Reject, _window, cx| {
-                if this.view == View::Stories {
+                if this.ws.view == View::Stories {
                     this.review(ReviewStatus::Rejected);
                     cx.notify();
                 }
             }))
             .on_action(cx.listener(|this, _: &ApproveStory, _window, cx| {
-                if this.view == View::Stories {
+                if this.ws.view == View::Stories {
                     this.review_story(ReviewStatus::Approved);
                     cx.notify();
                 }
             }))
             .on_action(cx.listener(|this, _: &RejectStory, _window, cx| {
-                if this.view == View::Stories {
+                if this.ws.view == View::Stories {
                     this.review_story(ReviewStatus::Rejected);
                     cx.notify();
                 }
             }))
             .on_action(cx.listener(|this, _: &EnterCode, window, cx| {
-                if this.view == View::Stories && this.enter_code() {
+                if this.ws.view == View::Stories && this.enter_code() {
                     window.focus(&this.code_focus, cx);
                     cx.notify();
                 }
@@ -1407,7 +1373,7 @@ impl ConcedeRoot {
     /// The view switcher in the header: `Map  Stories`, the active one accented.
     fn view_tabs(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
         let tab = |label: &'static str, view: View, cx: &mut Context<Self>| {
-            let active = self.view == view;
+            let active = self.ws.view == view;
             div()
                 .id(label)
                 .px_2()
@@ -1419,7 +1385,7 @@ impl ConcedeRoot {
                 .when(active, |d| d.bg(rgb(ROW_SELECTED)))
                 .when(!active, |d| d.hover(|s| s.bg(rgb(ROW_HOVER))))
                 .on_click(cx.listener(move |this, _ev, _window, cx| {
-                    this.view = view;
+                    this.ws.view = view;
                     this.primed = false;
                     cx.notify();
                 }))
@@ -1435,7 +1401,7 @@ impl ConcedeRoot {
 
     /// The header's summary for the current view.
     fn header_counts(&self) -> String {
-        match (self.view, &self.map) {
+        match (self.ws.view, &self.ws.map) {
             (View::Map, map_view::MapState::Ready(map)) => {
                 let types = map.nodes().filter(|n| n.kind.is_type()).count();
                 format!("{} files · {types} types", map.files.len())
@@ -1443,22 +1409,22 @@ impl ConcedeRoot {
             (View::Map, _) => String::new(),
             (View::Stories, _) => format!(
                 "{} unreviewed · {} unexplained",
-                self.data.total(),
-                self.data.unexplained
+                self.ws.data.total(),
+                self.ws.data.unexplained
             ),
         }
     }
 
     /// The scrollable, grouped list of unreviewed decisions (left pane).
     fn inbox_list(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
-        let selected = self.selected;
+        let selected = self.ws.selected;
         let mut flat = 0usize;
         // Flat, interleaved children (a heading, then its rows) so each decision row
         // is a direct child of the scroll container and `scroll_to_item` can bring
         // the selected row into view (see `list_child_index`).
         let mut children: Vec<gpui::AnyElement> = Vec::new();
 
-        for (s, story) in self.data.stories.iter().enumerate() {
+        for (s, story) in self.ws.data.stories.iter().enumerate() {
             children.push(
                 div()
                     .flex()
@@ -1525,11 +1491,11 @@ impl ConcedeRoot {
             .gap_2()
             .p_4()
             .overflow_y_scroll()
-            .track_scroll(&self.list_scroll)
+            .track_scroll(&self.ws.list_scroll)
             .on_scroll(cx.listener(|_this, _ev, _window, cx| cx.notify()))
             .children(children);
 
-        let focused = self.focus_area == FocusArea::List;
+        let focused = self.ws.focus_area == FocusArea::List;
         div()
             .relative()
             .w(px(380.0))
@@ -1537,14 +1503,14 @@ impl ConcedeRoot {
             .border_r_1()
             .border_color(rgb(DIVIDER))
             .child(list)
-            .children(vertical_scrollbar(&self.list_scroll, cx))
+            .children(vertical_scrollbar(&self.ws.list_scroll, cx))
             .children(focus_strip(focused))
             .into_any_element()
     }
 
     /// The detail of the selected decision (right pane).
     fn detail_pane(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
-        let Some(detail) = self.data.details.get(self.selected) else {
+        let Some(detail) = self.ws.data.details.get(self.ws.selected) else {
             return div().flex_1().into_any_element();
         };
 
@@ -1591,7 +1557,7 @@ impl ConcedeRoot {
         }
 
         for (i, file) in detail.files.iter().enumerate() {
-            sections.push(file_section(i, file, self.code_scrolls.get(i), cx));
+            sections.push(file_section(i, file, self.ws.code_scrolls.get(i), cx));
         }
 
         let content = div()
@@ -1603,18 +1569,18 @@ impl ConcedeRoot {
             .gap_5()
             .p_5()
             .overflow_y_scroll()
-            .track_scroll(&self.detail_scroll)
+            .track_scroll(&self.ws.detail_scroll)
             .on_scroll(cx.listener(|_this, _ev, _window, cx| cx.notify()))
             .children(sections);
 
-        let focused = self.focus_area == FocusArea::Detail;
+        let focused = self.ws.focus_area == FocusArea::Detail;
         div()
             .relative()
             .flex_1()
             .h_full()
             .min_w_0()
             .child(content)
-            .children(vertical_scrollbar(&self.detail_scroll, cx))
+            .children(vertical_scrollbar(&self.ws.detail_scroll, cx))
             .children(focus_strip(focused))
             .into_any_element()
     }
@@ -1623,7 +1589,11 @@ impl ConcedeRoot {
     /// as editable, vertically scrollable lines with a caret. Replaces the split
     /// while editing; Esc returns to it.
     fn code_pane(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
-        let code = self.code.as_ref().expect("code_pane with code mode active");
+        let code = self
+            .ws
+            .code
+            .as_ref()
+            .expect("code_pane with code mode active");
 
         let (state_text, state_color) = if code.dirty {
             ("edited".to_owned(), ACCENT)
@@ -1703,13 +1673,13 @@ impl ConcedeRoot {
             .p_3()
             .text_sm()
             .overflow_y_scroll()
-            .track_scroll(&self.edit_scroll)
+            .track_scroll(&self.ws.edit_scroll)
             .on_scroll(cx.listener(|_this, _ev, _window, cx| cx.notify()))
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _window, cx| {
                 if this.edit_key(ev) {
                     // Keep the caret's line on screen (its row is a direct child).
-                    if let Some(code) = &this.code {
-                        this.edit_scroll.scroll_to_item(code.buffer.row);
+                    if let Some(code) = &this.ws.code {
+                        this.ws.edit_scroll.scroll_to_item(code.buffer.row);
                     }
                     cx.notify();
                 }
@@ -1722,7 +1692,7 @@ impl ConcedeRoot {
             .h_full()
             .min_w_0()
             .child(editor)
-            .children(vertical_scrollbar(&self.edit_scroll, cx));
+            .children(vertical_scrollbar(&self.ws.edit_scroll, cx));
 
         div()
             .flex()
