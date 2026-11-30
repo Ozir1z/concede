@@ -4,8 +4,8 @@ This file is the **current** handoff prompt. It is updated at the end of every s
 committed, so after `git pull` on any machine you can paste everything below the line into
 Claude Code at the repo root and carry on. Older prompts in this folder are history.
 
-*Last updated: 2026-11-30, after Phase 4 step 4 (ADR 0019): the architecture level is
-the home view. Next: the user's first-impression check and agent sessions, then step 5.*
+*Last updated: 2026-11-30, after the Level 1 design round and level templates (ADR 0020).
+Next: the user's hands-on check of the zoom path and agent sessions, then step 5.*
 
 ---
 
@@ -16,11 +16,11 @@ with GPUI. Read these first, in this order; they are the source of truth:
 2. `docs/VISION.md`: goals, principles, interaction model (zoom levels), the nine pillars,
    docs and whiteboard, mission control, extensions.
 3. `docs/STATUS.md`: what's done per phase and the re-planned roadmap.
-4. `docs/decisions/`: ADRs 0001–0019. Most relevant now: **0015** (thinking above the
+4. `docs/decisions/`: ADRs 0001–0020. Most relevant now: **0015** (thinking above the
    code: zoom levels, contract, findings, workspaces, the re-plan), **0016** (type-level
    edges), **0017** (extensions: facts on nodes, MCP-first), **0018** (conventions, docs as
-   nodes, whiteboard on the map's canvas) and **0019** (architecture level, layout engine,
-   as built).
+   nodes, whiteboard on the map's canvas), **0019** (architecture level, layout engine,
+   as built) and **0020** (readable Level 1, templates for levels 0/2/4, the snapshot loop).
 
 ## The point
 
@@ -48,12 +48,17 @@ write time) is the differentiator.
     the layered layout engine in core (lanes for long edges, `route_edges`); the fact seam;
     per-repo state in `Workspace` (`workspace.rs`, with `ZoomLevel`). j/k select a project,
     Enter/double-click zooms into its Level 3 cards, Esc at the top zooms back out.
+  - Design round (ADR 0020): Level 1 draws the declared skeleton + undeclared uses, tests
+    in one *Tests* box, layers from structure only, merged ports, two-line labels.
+    Templates: Level 0 portfolio (`levels.rs`; Esc at the top of Level 1), Level 2 story
+    lens (`s`), Level 4 read-only code (Enter on a Level 3 leaf).
 - Tests green (`cargo test --workspace`), clippy and fmt clean.
 
 ## Open items from the user
 
-- **First impression of Level 1** (user): `cargo run -p concede-app -- scratch/eshop`.
-  Ask what they think before polishing further.
+- **Hands-on check of the zoom path** (user): `CONCEDE_FIXTURES=1 cargo run -p
+  concede-app -- scratch/eshop`. Esc → portfolio, Enter → architecture, `s` → story lens,
+  Enter → structure, Enter on a member → code. Ask what they think before polishing.
 - **Real agent stories on eShopOnWeb** (user runs these; not done yet as of 2026-11-30,
   `scratch/eshop` on the Linux box was freshly recreated for it): run 2–3 Claude Code
   sessions in `scratch/eshop` (e.g. order cancellation; stock per catalog item; a discount
@@ -67,15 +72,15 @@ write time) is the differentiator.
 - A second fact provider (ADR 0017 seam, `concede_core::facts`): change heat per node id
   from the decision log + git (which types/components changed, how recently, by which
   story). Roll type-level heat up to components with `ComponentMap::owner_of`.
-- Level 1: boxes glow by heat; a story lens (pick a story → only its components/arrows
-  lit, ripple = components that depend on changed ones, along edges). Level 3: changed
-  types/members marked the same way.
+- Level 1: boxes glow by heat. The Level 2 story lens exists as a template
+  (`ArchModel::lens`, `levels.rs`): move its data onto the fact seam, and carry it into
+  Level 3 (changed types/members marked, with the story's line ranges).
 - Keep the UI cheap: compute in the background with the map; the canvas already paints
   arrows from precomputed routes.
 
-Possible polish from step 4 (only if the user asks): dimming test projects, fit-to-window
-zoom on Level 1, mouse wheel horizontal scroll, keyboard spatial navigation (arrows
-between layers).
+Possible polish (only if the user asks): fit-to-window or semantic zoom for 50+ projects,
+expanding the Tests box, Level 3 restyle to match Level 1, keyboard spatial navigation
+(arrows between layers), real workspaces on Level 0 (Phase 7).
 
 After step 5: step 6 zoom to code (Level 4). Then Phase 5 Architecture Contract (with conventions), Phase 6 Findings,
 Phase 7 Workspaces and mission control, then Extensions, docs and whiteboard (ADRs
@@ -93,7 +98,11 @@ Phase 7 Workspaces and mission control, then Extensions, docs and whiteboard (AD
     MCP config. The reference codebase.
   - `examples/try-it.sh`: the small C# sample in `scratch/sample`.
 - **Run:** `cargo run -p concede-app -- <repo>`; `CONCEDE_FRAME_TRACE=1` logs frame build
-  times and the map read time. The user watches the window and reports what they see; they
+  times and the map read time.
+- **Design iteration (Linux/KDE):** `examples/setup-shapes.py` makes `scratch/shapes/{tiny,
+  tangled,enterprise}`; `examples/snapshot.sh <repo> <out.png> "<tokens>" [WxH]` screenshots
+  the app in a state (`select=Web zoom`, `lens=1`, `portfolio`, `code`) inside a private
+  invisible KWin session. Never screenshot the user's real desktop. The user watches the window and reports what they see; they
   care about the first impression, so show progress early.
 
 ## GPUI gotchas (pinned Zed rev c016f436) — don't rediscover these

@@ -156,8 +156,21 @@ Level 3; the home becomes Level 1, Architecture. Reference codebase: eShopOnWeb 
     canvas; j/k select, Enter/double-click zoom into the project's Level 3, Esc at its top
     zooms back out to the same project. Verified on eShopOnWeb (~95 ms read, ~0.1 ms
     frames); repos without projects open on Level 3. ⏳ user's first-impression check.
-- Step 5 — change heat + story lens at every level, ripple along edges
-- Step 6 — zoom to code (Level 4)
+- **Design round + level templates ✅** (ADR 0020), after the user found Level 1 "a bit
+  chaotic": a screenshot loop (`CONCEDE_SNAPSHOT`, `examples/snapshot.sh` in an invisible
+  nested KWin) and synthetic shapes (`examples/setup-shapes.py`) drove the iterations.
+  - Level 1 draws the declared skeleton plus undeclared uses (eShopOnWeb: 6 arrows, not
+    23); implied/transitive edges on select; test projects collapse into a *Tests* box in
+    its own row; layers from structure only (`layout_with`, `sink_sources`); one entry and
+    one exit per box; two-line .NET labels.
+  - Templates: Level 0 portfolio card (with an architecture thumbnail; Esc at the top of
+    Level 1), Level 2 story lens (`s`: touched projects glow, dependents marked "may be
+    affected"; `CONCEDE_FIXTURES=1` for labelled examples), Level 4 read-only code (Enter
+    on a leaf in Level 3).
+  - ⏳ the user's hands-on check of the whole zoom path.
+- Step 5 — change heat + story lens at every level, ripple along edges (Level 2 lens
+  template exists; heat via the fact seam and the Level 3 lens remain)
+- Step 6 — zoom to code (Level 4; read-only template exists)
 
 Then: Phase 5 Architecture Contract (declared, AI-proposed), Phase 6 Findings, Phase 7
 Workspaces and mission control (Level 0), then Extensions (MCP-client extensions,
