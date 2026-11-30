@@ -4,8 +4,9 @@ This file is the **current** handoff prompt. It is updated at the end of every s
 committed, so after `git pull` on any machine you can paste everything below the line into
 Claude Code at the repo root and carry on. Older prompts in this folder are history.
 
-*Last updated: 2026-11-30, after the Level 1 design round and level templates (ADR 0020).
-Next: the user's hands-on check of the zoom path and agent sessions, then step 5.*
+*Last updated: 2026-11-30, after the level bar, mouse parity and Enter-opens-code (ADR
+0020). Pushed to `origin/main` so the user can continue on another device. Next: the
+user's hands-on check of the zoom path and agent sessions, then step 5.*
 
 ---
 
@@ -51,16 +52,19 @@ write time) is the differentiator.
   - Design round (ADR 0020): Level 1 draws the declared skeleton + undeclared uses, tests
     in one *Tests* box, layers from structure only, merged ports, two-line labels.
     Templates: Level 0 portfolio (`levels.rs`; Esc at the top of Level 1), Level 2 story
-    lens (`s`), Level 4 read-only code (Enter on a Level 3 leaf). A level bar under the
-    header shows where you are and jumps on click; double-click = Enter everywhere (a class
-    or member opens its code); mouse back = Esc.
+    lens (`s`), Level 4 read-only code. A level bar under the header shows where you
+    are and jumps on click; double-click = Enter everywhere; on Level 3 Enter or
+    double-click on a class or member opens its code (`l`/→ still step into members);
+    mouse back = Esc.
 - Tests green (`cargo test --workspace`), clippy and fmt clean.
 
 ## Open items from the user
 
 - **Hands-on check of the zoom path** (user): `CONCEDE_FIXTURES=1 cargo run -p
   concede-app -- scratch/eshop`. Esc → portfolio, Enter → architecture, `s` → story lens,
-  Enter → structure, Enter on a member → code. Ask what they think before polishing.
+  Enter → structure, Enter on a class or member → code; click the level bar to jump, and
+  try the mouse (double-click, canvas click, back button), which the snapshot session
+  can't drive. Ask what they think before polishing.
 - **Real agent stories on eShopOnWeb** (user runs these; not done yet as of 2026-11-30,
   `scratch/eshop` on the Linux box was freshly recreated for it): run 2–3 Claude Code
   sessions in `scratch/eshop` (e.g. order cancellation; stock per catalog item; a discount

@@ -58,7 +58,7 @@ placeholder depth:
   included) is marked *may be affected*. Enter zooms into the project the story touched
   most, and Esc comes back to the lens. When no stories are recorded,
   `CONCEDE_FIXTURES=1` adds labelled example stories.
-- **Level 4, Code:** Enter on a leaf in Level 3 shows its file read-only with the node's
+- **Level 4, Code:** Enter on a type or member in Level 3 shows its file read-only with the node's
   lines highlighted. Esc returns to the same spot.
 
 **Where am I, and the mouse everywhere** (follow-up the same day):
@@ -71,6 +71,9 @@ placeholder depth:
   its main project, the portfolio card opens the repo, and a namespace opens up. A
   **class or member opens its code** directly. Clicking empty canvas clears the Level 1
   selection, and the mouse's **back button** steps up a level like Esc.
+- **Enter matches double-click** on Level 3 (the user's call): a type or member opens its
+  code. Enter gets its own `Open` action (keymap name `open`), so `l`/→ (`FocusDetail`)
+  keep stepping into a type's members and open code only at a leaf.
 
 ## Alternatives rejected
 

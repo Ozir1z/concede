@@ -166,10 +166,11 @@ Level 3; the home becomes Level 1, Architecture. Reference codebase: eShopOnWeb 
   - Templates: Level 0 portfolio card (with an architecture thumbnail; Esc at the top of
     Level 1), Level 2 story lens (`s`: touched projects glow, dependents marked "may be
     affected"; `CONCEDE_FIXTURES=1` for labelled examples), Level 4 read-only code (Enter
-    on a leaf in Level 3).
+    on a type or member in Level 3).
   - Level bar (all five levels, current lit, click to jump; place on the right) and mouse
     parity: double-click = Enter everywhere, a class or member opens its code, canvas
-    click clears, mouse back = Esc.
+    click clears, mouse back = Esc. Enter on a type or member opens its code too (a new
+    `Open` action, keymap name `open`); `l`/→ still step into a type's members.
   - ⏳ the user's hands-on check of the whole zoom path (mouse included: clicks can't be
     driven in the snapshot session).
 - Step 5 — change heat + story lens at every level, ripple along edges (Level 2 lens
