@@ -17,6 +17,7 @@ pub mod code_map;
 pub mod components;
 mod concede;
 pub mod error;
+pub mod facts;
 pub mod git;
 pub mod hooks;
 pub mod id;
@@ -36,6 +37,9 @@ pub use concede::{
     UNCONFIGURED_RULE, Why, WhyEntry, WhyRecord,
 };
 pub use error::{Error, Result, ValidationError};
+pub use facts::{
+    FACT_DEPENDENTS, FACT_DEPENDS_ON, FACT_TYPES, Fact, FactProvider, Facts, StructureFacts,
+};
 pub use git::GitCli;
 pub use id::{CaptureId, DecisionId, EventId};
 pub use layout::{Layout, LayoutNode, LayoutOptions, Orientation, Placed, layout};
