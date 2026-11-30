@@ -916,11 +916,10 @@ impl ConcedeRoot {
             return;
         };
         if let Some(name) = &snap.select {
-            let pos = self.ws.arch().and_then(|arch| {
-                arch.order
-                    .iter()
-                    .position(|&i| arch.components.components[i].name == *name)
-            });
+            let pos = self
+                .ws
+                .arch()
+                .and_then(|arch| arch.order.iter().position(|&i| arch.nodes[i].name == *name));
             match pos {
                 Some(pos) => self.ws.arch_selected = Some(pos),
                 None => eprintln!("concede: snapshot: no component named {name:?}"),
@@ -1478,10 +1477,9 @@ impl ConcedeRoot {
                 let types = map.nodes().filter(|n| n.kind.is_type()).count();
                 let counts = format!("{} files · {types} types", map.files.len());
                 match (arch, self.ws.component) {
-                    (Some(arch), Some(i)) => format!(
-                        "Architecture › {} · {counts}",
-                        arch.components.components[i].name
-                    ),
+                    (Some(arch), Some(i)) => {
+                        format!("Architecture › {} · {counts}", arch.nodes[i].name)
+                    }
                     _ => counts,
                 }
             }

@@ -39,6 +39,11 @@ pub struct LayoutOptions {
     pub layer_gap: f32,
     /// Gap between adjacent nodes within a layer (across the stacking axis).
     pub node_gap: f32,
+    /// Move each source (a node nothing points to) down to just above its nearest
+    /// target, instead of leaving every source in the first layer. Shortens the edges of
+    /// small entry points that only use something deep (a client SDK using the
+    /// contracts).
+    pub sink_sources: bool,
 }
 
 impl Default for LayoutOptions {
@@ -47,6 +52,7 @@ impl Default for LayoutOptions {
             orientation: Orientation::TopDown,
             layer_gap: 64.0,
             node_gap: 28.0,
+            sink_sources: false,
         }
     }
 }
@@ -233,6 +239,40 @@ pub fn route_edges(
         .collect()
 }
 
+/// For each edge, whether it is redundant: its target is also reachable from its source
+/// through other edges (`a → b → c` makes `a → c` redundant). Dropping the redundant ones
+/// leaves the transitive reduction, the skeleton an overview draws. Edges in a cycle are
+/// handled conservatively: an edge counts as redundant only if a path that avoids it
+/// exists. Deterministic; fine for the small graphs drawn here (O(E·(V+E))).
+pub fn redundant_edges(edges: &[(String, String)]) -> Vec<bool> {
+    edges
+        .iter()
+        .enumerate()
+        .map(|(skip, (from, to))| {
+            if from == to {
+                return false;
+            }
+            let mut seen = std::collections::BTreeSet::new();
+            let mut stack = vec![from.as_str()];
+            while let Some(at) = stack.pop() {
+                if !seen.insert(at) {
+                    continue;
+                }
+                for (i, (f, t)) in edges.iter().enumerate() {
+                    if i == skip || f != at {
+                        continue;
+                    }
+                    if t == to {
+                        return true;
+                    }
+                    stack.push(t.as_str());
+                }
+            }
+            false
+        })
+        .collect()
+}
+
 /// How many ordering sweeps to run; the graphs here are small, so a few passes suffice to
 /// settle the within-layer order.
 const SWEEPS: usize = 4;
@@ -284,7 +324,7 @@ pub fn layout_with(
     let e = ranks(edges);
 
     let real = n.len();
-    let mut layers_of = assign_layers(real, &ranks(layering));
+    let mut layers_of = assign_layers(real, &ranks(layering), opts.sink_sources);
     let num_layers = layers_of.iter().copied().max().map_or(0, |m| m + 1);
 
     // Split edges that span several layers into chains through virtual "lane" nodes, one
@@ -366,7 +406,7 @@ pub fn layout_with(
 
 /// Assign each node to a layer by longest path, after breaking cycles. Layer 0 holds the
 /// nodes nothing points to; a node sits one below the deepest node that points to it.
-fn assign_layers(count: usize, edges: &[(usize, usize)]) -> Vec<usize> {
+fn assign_layers(count: usize, edges: &[(usize, usize)], sink_sources: bool) -> Vec<usize> {
     let acyclic = break_cycles(count, edges);
 
     // Kahn's algorithm in rank order gives a deterministic topological order; longest-path
@@ -390,6 +430,22 @@ fn assign_layers(count: usize, edges: &[(usize, usize)]) -> Vec<usize> {
                 queue.push(v);
             }
         }
+    }
+    if sink_sources {
+        // Sources are exactly the nodes nothing points to; each moves to one above its
+        // shallowest target. Their targets keep their layers, so no edge flips.
+        let mut has_pred = vec![false; count];
+        for &(_, t) in &acyclic {
+            has_pred[t] = true;
+        }
+        for v in (0..count).filter(|&v| !has_pred[v]) {
+            if let Some(nearest) = out[v].iter().map(|&t| layer[t]).min() {
+                layer[v] = nearest.saturating_sub(1);
+            }
+        }
+        // If every source in the first layer moved, close the gap at the top.
+        let top = layer.iter().copied().min().unwrap_or(0);
+        layer.iter_mut().for_each(|l| *l -= top);
     }
     layer
 }
@@ -854,5 +910,40 @@ mod tests {
         assert!(!bd.forward);
         assert_eq!(bd.start.1, b.y + b.height);
         assert_eq!(bd.end.1, d.y + d.height);
+    }
+
+    #[test]
+    fn redundant_edges_are_the_ones_a_longer_path_covers() {
+        let edges: Vec<(String, String)> = [("a", "b"), ("b", "c"), ("a", "c"), ("c", "a")]
+            .iter()
+            .map(|(f, t)| (f.to_string(), t.to_string()))
+            .collect();
+        // a → c is covered by a → b → c; the cycle edge c → a is covered by nothing else.
+        assert_eq!(redundant_edges(&edges), vec![false, false, true, false]);
+    }
+
+    #[test]
+    fn sinking_sources_moves_them_next_to_their_targets() {
+        // a → b → c → d, and a lone source s → d.
+        let nodes: Vec<LayoutNode> = ["a", "b", "c", "d", "s"]
+            .iter()
+            .map(|id| node(id))
+            .collect();
+        let edges = [
+            edge("a", "b"),
+            edge("b", "c"),
+            edge("c", "d"),
+            edge("s", "d"),
+        ];
+        let layer = |opts| {
+            let out = layout(&nodes, &edges, opts);
+            out.get("s").unwrap().layer
+        };
+        assert_eq!(layer(LayoutOptions::default()), 0);
+        let sunk = LayoutOptions {
+            sink_sources: true,
+            ..LayoutOptions::default()
+        };
+        assert_eq!(layer(sunk), 2);
     }
 }

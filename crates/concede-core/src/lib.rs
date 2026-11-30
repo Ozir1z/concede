@@ -44,7 +44,7 @@ pub use git::GitCli;
 pub use id::{CaptureId, DecisionId, EventId};
 pub use layout::{
     EdgePath, Layout, LayoutNode, LayoutOptions, Orientation, Placed, Route, layout, layout_with,
-    route_edges,
+    redundant_edges, route_edges,
 };
 pub use linemap::{MappedRange, Mapping};
 pub use log::{

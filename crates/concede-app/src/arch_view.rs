@@ -7,8 +7,8 @@
 //! underneath them from the same coordinates (no element-bounds round-trip).
 
 use concede_core::{
-    CodeMap, ComponentMap, DepStatus, FACT_DEPENDENTS, FACT_DEPENDS_ON, FACT_TYPES, Facts, Layout,
-    LayoutNode, LayoutOptions, Route, StructureFacts, layout, route_edges,
+    CodeMap, ComponentMap, DepStatus, Layout, LayoutNode, LayoutOptions, Route, layout_with,
+    redundant_edges, route_edges,
 };
 use gpui::{
     AnyElement, Bounds, Context, Hsla, PathBuilder, Pixels, Point, canvas, div, point, prelude::*,
@@ -26,6 +26,13 @@ const BOX_HEIGHT: f32 = 52.0;
 const PAD: f32 = 28.0;
 const ARROW_LENGTH: f32 = 9.0;
 const ARROW_HALF_WIDTH: f32 = 4.5;
+/// How far below a layer a sideways (same-layer) arrow dips.
+const U_DEPTH: f32 = 36.0;
+/// How far apart the two arrows of a two-way dependency attach.
+const TWO_WAY_GAP: f32 = 8.0;
+/// The id of the node that holds every test project. The layout breaks ties by id, and
+/// `~` sorts after letters, so the group ends up last in its layer.
+const TESTS_ID: &str = "~tests";
 
 // Arrow colours by dependency status, and for the selection's own edges.
 const EDGE_DECLARED: u32 = 0x737885;
@@ -35,72 +42,148 @@ const EDGE_UNDECLARED: u32 = 0xe06c75;
 const EDGE_DIMMED: u32 = 0x34343b;
 const EDGE_INCOMING: u32 = 0x6fd3b8;
 const BOX_ACTIVE: u32 = 0x2c2f3a;
+const GROUP_BG: u32 = 0x222226;
+
+/// One box on Level 1: a project, or a group of projects (all the tests).
+pub(crate) struct ArchNode {
+    /// Stable id: the component id, or [`TESTS_ID`] for the group.
+    pub(crate) id: String,
+    /// Full display name (`Infrastructure.Persistence`, or `Tests`).
+    pub(crate) name: String,
+    /// The component indices this box stands for.
+    pub(crate) members: Vec<usize>,
+    pub(crate) group: bool,
+    types: u32,
+}
+
+impl ArchNode {
+    /// The name split for a two-line label: the dotted prefix (`Infrastructure.`), shown
+    /// small, and the last segment (`Persistence`), shown large.
+    fn label(&self) -> (Option<&str>, &str) {
+        match self.name.rfind('.') {
+            Some(dot) if !self.group && dot > 0 && dot + 1 < self.name.len() => {
+                (Some(&self.name[..=dot]), &self.name[dot + 1..])
+            }
+            _ => (None, &self.name),
+        }
+    }
+}
+
+/// A dependency between two boxes, rolled up from the component edges.
+#[derive(Debug, Clone)]
+struct ArchEdge {
+    from: usize,
+    to: usize,
+    status: DepStatus,
+    count: u32,
+    /// Covered by a longer chain of declared references: left out of the overview.
+    implied: bool,
+    /// Leaves a group (the tests): their uses are everywhere and say nothing about the
+    /// architecture, so they show only when the group is selected.
+    from_group: bool,
+}
+
+impl ArchEdge {
+    /// Declared references are the structure: they decide the layers.
+    fn structural(&self) -> bool {
+        matches!(self.status, DepStatus::Declared | DepStatus::DeclaredUnused)
+    }
+
+    /// Drawn in the plain overview: the declared skeleton, and every undeclared use.
+    fn in_overview(&self) -> bool {
+        !self.from_group
+            && (self.status == DepStatus::Undeclared || (self.structural() && !self.implied))
+    }
+}
 
 /// Level 1, ready to draw: computed once on the background task with the map.
 pub(crate) struct ArchModel {
     pub(crate) components: ComponentMap,
-    /// The structure overlay (sizes, degrees), through the fact-provider seam (ADR 0017).
-    facts: Facts,
+    pub(crate) nodes: Vec<ArchNode>,
+    edges: Vec<ArchEdge>,
     layout: Layout,
+    /// Routes of the overview's edges (the selection's are routed on demand).
     routes: Vec<Route>,
-    /// Component indices in reading order (layer by layer, left to right): the order
-    /// `j`/`k` walk.
+    /// Node indices in reading order (layer by layer, left to right): the order `j`/`k`
+    /// walk.
     pub(crate) order: Vec<usize>,
-    /// Each component's Level 3 slice, by component index (zooming in costs nothing).
+    /// Each node's Level 3 slice, by node index (zooming in costs nothing).
     pub(crate) structures: Vec<CodeMap>,
 }
 
 impl ArchModel {
-    /// Lay out the components and precompute each one's structure. `None` when there
-    /// are no components (Level 3 is home then).
+    /// Group the components into boxes, lay them out and precompute each box's structure.
+    /// `None` when there are no components (Level 3 is home then).
     pub(crate) fn build(code: &CodeMap, components: ComponentMap) -> Option<Self> {
         if components.components.is_empty() {
             return None;
         }
-        let nodes: Vec<LayoutNode> = components
-            .components
+        let (nodes, node_of) = group_nodes(&components);
+        let mut edges = roll_up_edges(&components, &node_of);
+        mark_group_edges(&mut edges, &nodes);
+
+        let ids = |e: &ArchEdge| (nodes[e.from].id.clone(), nodes[e.to].id.clone());
+        let layout_nodes: Vec<LayoutNode> = nodes
             .iter()
-            .map(|c| LayoutNode {
-                id: c.id.clone(),
+            .map(|n| LayoutNode {
+                id: n.id.clone(),
                 width: BOX_WIDTH,
                 height: BOX_HEIGHT,
             })
             .collect();
-        let edges: Vec<(String, String)> = components
-            .edges
+        let all: Vec<(String, String)> = edges.iter().map(ids).collect();
+        let skeleton: Vec<(String, String)> = edges
             .iter()
-            .map(|e| (e.from.clone(), e.to.clone()))
+            .filter(|e| e.structural() && !e.implied && !e.from_group)
+            .map(ids)
             .collect();
-        let opts = LayoutOptions {
-            layer_gap: 60.0,
-            node_gap: 28.0,
-            ..LayoutOptions::default()
-        };
-        let layout = layout(&nodes, &edges, opts);
-        let routes = route_edges(&layout, &edges, opts.orientation);
-
-        let mut order: Vec<usize> = (0..components.components.len()).collect();
-        order.sort_by(|&a, &b| {
-            let (pa, pb) = (
-                layout.get(&components.components[a].id),
-                layout.get(&components.components[b].id),
+        let overview: Vec<(String, String)> =
+            edges.iter().filter(|e| e.in_overview()).map(ids).collect();
+        let opts = layout_options();
+        let mut layout = layout_with(&layout_nodes, &all, &skeleton, opts);
+        // A group sits in a row of its own above everything: lay out once without it,
+        // then again with it pointing at the top row (which keeps the rest unchanged).
+        if let Some(group) = nodes.iter().find(|n| n.group) {
+            let mut lifted = skeleton.clone();
+            lifted.extend(
+                layout
+                    .nodes
+                    .iter()
+                    .filter(|p| p.layer == 0 && p.id != group.id)
+                    .map(|p| (group.id.clone(), p.id.clone())),
             );
-            let key =
-                |p: Option<&concede_core::Placed>| p.map_or((usize::MAX, 0.0), |p| (p.layer, p.x));
-            let (ka, kb) = (key(pa), key(pb));
+            layout = layout_with(&layout_nodes, &all, &lifted, opts);
+        }
+        let routes = route_edges(&layout, &overview, opts.orientation);
+
+        let mut order: Vec<usize> = (0..nodes.len()).collect();
+        let key = |i: usize| {
+            layout
+                .get(&nodes[i].id)
+                .map_or((usize::MAX, 0.0), |p| (p.layer, p.x))
+        };
+        order.sort_by(|&a, &b| {
+            let (ka, kb) = (key(a), key(b));
             ka.0.cmp(&kb.0).then(ka.1.total_cmp(&kb.1))
         });
 
-        let structures = components
-            .components
+        let structures = nodes
             .iter()
-            .map(|c| components.structure_of(&c.id, code))
+            .map(|n| {
+                code.retain_types(|t| {
+                    t.locations
+                        .first()
+                        .and_then(|l| components.owner_of(l.path.as_str()))
+                        .and_then(|c| components.components.iter().position(|x| x.id == c.id))
+                        .is_some_and(|i| n.members.contains(&i))
+                })
+            })
             .collect();
-        let facts = Facts::from_providers(&[&StructureFacts::from_components(&components)]);
 
         Some(Self {
             components,
-            facts,
+            nodes,
+            edges,
             layout,
             routes,
             order,
@@ -108,17 +191,146 @@ impl ArchModel {
         })
     }
 
-    /// The component index at reading-order position `pos`.
+    /// The node index at reading-order position `pos`.
     pub(crate) fn at(&self, pos: usize) -> Option<usize> {
         self.order.get(pos).copied()
     }
 
-    /// The total drawing size, padding included.
+    /// The total drawing size, padding included (with room below the last layer for
+    /// sideways arrows).
     fn canvas_size(&self) -> (f32, f32) {
         (
             self.layout.width + 2.0 * PAD,
-            self.layout.height + 2.0 * PAD,
+            self.layout.height + 2.0 * PAD + U_DEPTH,
         )
+    }
+
+    /// Edges out of node `i`.
+    fn out_of(&self, i: usize) -> impl Iterator<Item = &ArchEdge> {
+        self.edges.iter().filter(move |e| e.from == i)
+    }
+
+    /// Edges into node `i`.
+    fn into(&self, i: usize) -> impl Iterator<Item = &ArchEdge> {
+        self.edges.iter().filter(move |e| e.to == i)
+    }
+}
+
+fn layout_options() -> LayoutOptions {
+    LayoutOptions {
+        layer_gap: 60.0,
+        node_gap: 28.0,
+        sink_sources: true,
+        ..LayoutOptions::default()
+    }
+}
+
+/// One box per non-test component, plus one box for all test projects (if any). Returns
+/// the boxes and, per component index, its box index.
+fn group_nodes(components: &ComponentMap) -> (Vec<ArchNode>, Vec<usize>) {
+    let mut nodes = Vec::new();
+    let mut node_of = vec![0; components.components.len()];
+    let mut tests = Vec::new();
+    for (i, c) in components.components.iter().enumerate() {
+        if c.is_test {
+            tests.push(i);
+            continue;
+        }
+        node_of[i] = nodes.len();
+        nodes.push(ArchNode {
+            id: c.id.clone(),
+            name: c.name.clone(),
+            members: vec![i],
+            group: false,
+            types: c.type_count,
+        });
+    }
+    if !tests.is_empty() {
+        for &i in &tests {
+            node_of[i] = nodes.len();
+        }
+        nodes.push(ArchNode {
+            id: TESTS_ID.to_owned(),
+            name: "Tests".to_owned(),
+            types: tests
+                .iter()
+                .map(|&i| components.components[i].type_count)
+                .sum(),
+            members: tests,
+            group: true,
+        });
+    }
+    (nodes, node_of)
+}
+
+/// Roll the component edges up onto the boxes. Edges inside one box disappear; parallel
+/// edges merge (counts add up, and the status is the most telling one: undeclared, then
+/// declared, then declared-unused, then transitive). Implied is recomputed on the boxes:
+/// a declared edge another declared path covers is implied, transitive always is.
+fn roll_up_edges(components: &ComponentMap, node_of: &[usize]) -> Vec<ArchEdge> {
+    use std::collections::BTreeMap;
+    let index: BTreeMap<&str, usize> = components
+        .components
+        .iter()
+        .enumerate()
+        .map(|(i, c)| (c.id.as_str(), i))
+        .collect();
+    // (used?, declared?, undeclared?, count) per box pair.
+    let mut merged: BTreeMap<(usize, usize), (bool, bool, bool, u32)> = BTreeMap::new();
+    for e in &components.edges {
+        let (Some(&f), Some(&t)) = (index.get(e.from.as_str()), index.get(e.to.as_str())) else {
+            continue;
+        };
+        let (from, to) = (node_of[f], node_of[t]);
+        if from == to {
+            continue;
+        }
+        let entry = merged.entry((from, to)).or_default();
+        entry.0 |= e.count > 0;
+        entry.1 |= matches!(e.status, DepStatus::Declared | DepStatus::DeclaredUnused);
+        entry.2 |= e.status == DepStatus::Undeclared;
+        entry.3 += e.count;
+    }
+    let mut edges: Vec<ArchEdge> = merged
+        .into_iter()
+        .map(
+            |((from, to), (used, declared, undeclared, count))| ArchEdge {
+                from,
+                to,
+                status: match (undeclared, declared, used) {
+                    (true, ..) => DepStatus::Undeclared,
+                    (false, true, true) => DepStatus::Declared,
+                    (false, true, false) => DepStatus::DeclaredUnused,
+                    (false, false, _) => DepStatus::Transitive,
+                },
+                count,
+                implied: false,
+                from_group: false,
+            },
+        )
+        .collect();
+    let structural: Vec<usize> = (0..edges.len())
+        .filter(|&i| edges[i].structural())
+        .collect();
+    let pairs: Vec<(String, String)> = structural
+        .iter()
+        .map(|&i| (edges[i].from.to_string(), edges[i].to.to_string()))
+        .collect();
+    for (k, redundant) in redundant_edges(&pairs).into_iter().enumerate() {
+        edges[structural[k]].implied = redundant;
+    }
+    for e in &mut edges {
+        if e.status == DepStatus::Transitive {
+            e.implied = true;
+        }
+    }
+    edges
+}
+
+/// Mark the edges leaving a group box.
+fn mark_group_edges(edges: &mut [ArchEdge], nodes: &[ArchNode]) {
+    for e in edges {
+        e.from_group = nodes[e.from].group;
     }
 }
 
@@ -172,6 +384,13 @@ struct Arrow {
     style: ArrowStyle,
 }
 
+impl Arrow {
+    /// Both ends on one layer: drawn as a U below it.
+    fn sideways(&self) -> bool {
+        !self.forward && self.waypoints.is_empty() && (self.start.1 - self.end.1).abs() < 0.5
+    }
+}
+
 /// The points an arrow's line passes through: its start, its lane, and the base of its
 /// head (just short of the target, which the head's tip touches).
 fn arrow_points(arrow: &Arrow) -> Vec<(f32, f32)> {
@@ -197,14 +416,19 @@ fn paint_arrow(arrow: &Arrow, origin: Point<Pixels>, window: &mut gpui::Window) 
         line = line.dash_array(&[px(4.0), px(4.0)]);
     }
     line.move_to(at(points[0]));
-    for pair in points.windows(2) {
-        let ((px0, py0), (px1, py1)) = (pair[0], pair[1]);
-        if (px0 - px1).abs() < 0.5 {
-            line.line_to(at((px1, py1)));
-        } else {
-            // Vertical tangents at both ends, so lines leave and enter boxes squarely.
-            let half = (py1 - py0) / 2.0;
-            line.cubic_bezier_to(at((px1, py1)), at((px0, py0 + half)), at((px1, py1 - half)));
+    if arrow.sideways() {
+        let ((sx, sy), (bx, by)) = (points[0], points[1]);
+        line.cubic_bezier_to(at((bx, by)), at((sx, sy + U_DEPTH)), at((bx, by + U_DEPTH)));
+    } else {
+        for pair in points.windows(2) {
+            let ((px0, py0), (px1, py1)) = (pair[0], pair[1]);
+            if (px0 - px1).abs() < 0.5 {
+                line.line_to(at((px1, py1)));
+            } else {
+                // Vertical tangents at both ends, so lines leave and enter boxes squarely.
+                let half = (py1 - py0) / 2.0;
+                line.cubic_bezier_to(at((px1, py1)), at((px0, py0 + half)), at((px1, py1 - half)));
+            }
         }
     }
     let color = Hsla::from(rgb(arrow.style.color));
@@ -224,7 +448,7 @@ fn paint_arrow(arrow: &Arrow, origin: Point<Pixels>, window: &mut gpui::Window) 
 
 impl ConcedeRoot {
     /// Move the Level 1 selection by `delta` in reading order, and scroll it into view.
-    /// With nothing selected, the first move selects the first (or last) component.
+    /// With nothing selected, the first move selects the first (or last) box.
     pub(crate) fn arch_step(&mut self, delta: isize) {
         let Some(arch) = self.ws.arch() else { return };
         let last = arch.order.len().saturating_sub(1);
@@ -237,7 +461,7 @@ impl ConcedeRoot {
         self.arch_reveal();
     }
 
-    /// Select the component at reading-order position `pos` (a click).
+    /// Select the box at reading-order position `pos` (a click).
     fn arch_select(&mut self, pos: usize) {
         self.ws.arch_selected = Some(pos);
     }
@@ -247,7 +471,7 @@ impl ConcedeRoot {
         self.ws.arch_selected = None;
     }
 
-    /// The selected component's index, if any.
+    /// The selected box's node index, if any.
     fn arch_selected_index(&self) -> Option<usize> {
         let pos = self.ws.arch_selected?;
         self.ws.arch()?.at(pos)
@@ -257,13 +481,10 @@ impl ConcedeRoot {
     /// the viewport measured in the last frame.
     fn arch_reveal(&self) {
         let Some(arch) = self.ws.arch() else { return };
-        let Some(component) = self
-            .arch_selected_index()
-            .map(|i| &arch.components.components[i])
-        else {
+        let Some(node) = self.arch_selected_index().map(|i| &arch.nodes[i]) else {
             return;
         };
-        let Some(placed) = arch.layout.get(&component.id) else {
+        let Some(placed) = arch.layout.get(&node.id) else {
             return;
         };
         let handle = &self.ws.arch_scroll;
@@ -284,7 +505,7 @@ impl ConcedeRoot {
         handle.set_offset(point(handle.offset().x, px(-target.clamp(0.0, max))));
     }
 
-    /// Zoom from Level 1 into the selected component's structure (Level 3).
+    /// Zoom from Level 1 into the selected box's structure (Level 3).
     pub(crate) fn zoom_in(&mut self) {
         let Some(index) = self.arch_selected_index() else {
             return;
@@ -300,7 +521,7 @@ impl ConcedeRoot {
         self.primed = false;
     }
 
-    /// Zoom back out to Level 1, on the component we zoomed in from.
+    /// Zoom back out to Level 1, on the box we zoomed in from.
     pub(crate) fn zoom_out(&mut self) {
         if self.ws.arch().is_none() {
             return;
@@ -317,40 +538,64 @@ impl ConcedeRoot {
             return centered_message("No projects found here.".to_owned());
         };
         let selected = self.arch_selected_index();
-        let selected_id = selected.map(|i| arch.components.components[i].id.as_str());
 
-        // Arrows, from the precomputed routes, offset by the padding.
-        let arrows: Vec<Arrow> = arch
-            .routes
+        // The overview draws the skeleton; a selection adds all of its own edges, which
+        // are routed on demand (a handful of edges: microseconds).
+        let relation = |e: &ArchEdge| match selected {
+            Some(i) if i == e.from => Relation::Outgoing,
+            Some(i) if i == e.to => Relation::Incoming,
+            _ => Relation::Unrelated,
+        };
+        let shown: Vec<&ArchEdge> = arch
+            .edges
+            .iter()
+            .filter(|e| e.in_overview() || relation(e) != Relation::Unrelated)
+            .collect();
+        let routed;
+        let routes: &[Route] = if selected.is_some() {
+            let pairs: Vec<(String, String)> = shown
+                .iter()
+                .map(|e| (arch.nodes[e.from].id.clone(), arch.nodes[e.to].id.clone()))
+                .collect();
+            routed = route_edges(&arch.layout, &pairs, layout_options().orientation);
+            &routed
+        } else {
+            &arch.routes
+        };
+        let id_of = |i: usize| arch.nodes[i].id.as_str();
+        let mut arrows: Vec<Arrow> = routes
             .iter()
             .filter_map(|route| {
-                let edge = arch
-                    .components
-                    .edges
+                let edge = shown
                     .iter()
-                    .find(|e| e.from == route.from && e.to == route.to)?;
-                let relation = match selected_id {
-                    Some(id) if id == edge.from => Relation::Outgoing,
-                    Some(id) if id == edge.to => Relation::Incoming,
-                    _ => Relation::Unrelated,
-                };
-                // Transitive uses are implied by the chain they run through: drawn only
-                // for the selected component, to keep the overview readable.
-                if edge.status == DepStatus::Transitive && relation == Relation::Unrelated {
-                    return None;
-                }
+                    .find(|e| id_of(e.from) == route.from && id_of(e.to) == route.to)?;
                 let shift = |(x, y): (f32, f32)| (x + PAD, y + PAD);
+                // Lines meet at the middle of each box side, so a box has one entry and one
+                // exit point instead of a row of arrowheads.
+                // When both directions are drawn (a cycle), the pair splits apart a little.
+                let two_way = shown
+                    .iter()
+                    .any(|e| id_of(e.from) == route.to && id_of(e.to) == route.from);
+                let nudge = match (two_way, route.forward) {
+                    (false, _) => 0.0,
+                    (true, true) => -TWO_WAY_GAP,
+                    (true, false) => TWO_WAY_GAP,
+                };
+                let centre = |id: &str, (x, y): (f32, f32)| {
+                    arch.layout
+                        .get(id)
+                        .map_or((x, y), |p| (p.x + p.width / 2.0 + nudge, y))
+                };
                 Some(Arrow {
-                    start: shift(route.start),
+                    start: shift(centre(&route.from, route.start)),
                     waypoints: route.waypoints.iter().copied().map(shift).collect(),
-                    end: shift(route.end),
+                    end: shift(centre(&route.to, route.end)),
                     forward: route.forward,
-                    style: arrow_style(edge.status, edge.count, relation),
+                    style: arrow_style(edge.status, edge.count, relation(edge)),
                 })
             })
             .collect();
         // Selected edges paint last, on top of the faded ones.
-        let mut arrows = arrows;
         arrows.sort_by_key(|a| a.style.color != EDGE_DIMMED);
 
         let (width, height) = arch.canvas_size();
@@ -367,28 +612,46 @@ impl ConcedeRoot {
         .left_0()
         .size_full();
 
-        let neighbours: Vec<&str> = selected_id
-            .map(|id| {
-                arch.components
-                    .depends_on(id)
-                    .map(|e| e.to.as_str())
-                    .chain(arch.components.dependents(id).map(|e| e.from.as_str()))
+        let neighbours: Vec<usize> = selected
+            .map(|i| {
+                arch.out_of(i)
+                    .map(|e| e.to)
+                    .chain(arch.into(i).map(|e| e.from))
                     .collect()
             })
             .unwrap_or_default();
 
         let boxes = arch.order.iter().enumerate().filter_map(|(pos, &index)| {
-            let component = &arch.components.components[index];
-            let placed = arch.layout.get(&component.id)?;
+            let node = &arch.nodes[index];
+            let placed = arch.layout.get(&node.id)?;
             let is_selected = selected == Some(index);
-            let related = neighbours.contains(&component.id.as_str());
-            let value = |key| arch.facts.value(&component.id, key).unwrap_or(0.0) as u32;
-            let summary = format!(
-                "{} types   →{}  ←{}",
-                value(FACT_TYPES),
-                value(FACT_DEPENDS_ON),
-                value(FACT_DEPENDENTS)
-            );
+            let related = neighbours.contains(&index);
+            let lit = selected.is_none() || is_selected || related;
+            let (prefix, leaf) = node.label();
+            let detail = if node.group {
+                format!("{} projects · {} types", node.members.len(), node.types)
+            } else {
+                format!("{} types", node.types)
+            };
+            // Small line: the name's dotted prefix and the size; big line: the name.
+            let small = div()
+                .flex()
+                .justify_between()
+                .gap_2()
+                .text_xs()
+                .text_color(rgb(FAINT))
+                .child(div().truncate().child(prefix.unwrap_or("").to_owned()))
+                .child(div().flex_none().child(detail));
+            let title = div()
+                .truncate()
+                .text_color(rgb(if node.group && !is_selected {
+                    MUTED
+                } else if lit {
+                    TEXT
+                } else {
+                    MUTED
+                }))
+                .child(leaf.to_owned());
             Some(
                 div()
                     .id(("arch-box", index))
@@ -400,11 +663,12 @@ impl ConcedeRoot {
                     .flex()
                     .flex_col()
                     .justify_center()
-                    .gap_1()
                     .px_3()
                     .rounded_md()
                     .bg(rgb(if is_selected || related {
                         BOX_ACTIVE
+                    } else if node.group {
+                        GROUP_BG
                     } else {
                         PANEL
                     }))
@@ -421,24 +685,15 @@ impl ConcedeRoot {
                             cx.notify();
                         }),
                     )
-                    .child(
-                        div()
-                            .truncate()
-                            .text_color(rgb(if selected.is_none() || is_selected || related {
-                                TEXT
-                            } else {
-                                MUTED
-                            }))
-                            .child(component.name.clone()),
-                    )
-                    .child(div().text_xs().text_color(rgb(FAINT)).child(summary)),
+                    .child(small)
+                    .child(title),
             )
         });
 
         let graph = div()
             .relative()
             .flex_none()
-            .mx_auto()
+            .m_auto()
             .w(px(width))
             .h(px(height))
             .child(lines)
@@ -470,15 +725,10 @@ impl ConcedeRoot {
             .into_any_element()
     }
 
-    /// The bottom bar: the selected component, what it depends on and what uses it,
-    /// and the arrow legend.
+    /// The bottom bar: the selected box, what it depends on and what uses it, and the
+    /// arrow legend.
     fn arch_bar(&self, arch: &ArchModel, selected: Option<usize>) -> AnyElement {
-        let name = |id: &str| {
-            arch.components
-                .component(id)
-                .map_or_else(|| id.to_owned(), |c| c.name.clone())
-        };
-        let list = |names: Vec<String>| {
+        let list = |names: Vec<&str>| {
             if names.is_empty() {
                 "nothing".to_owned()
             } else {
@@ -494,22 +744,30 @@ impl ConcedeRoot {
             .min_w_0()
             .overflow_hidden()
             .whitespace_nowrap();
-        if let Some(component) = selected.map(|i| &arch.components.components[i]) {
+        if let Some(i) = selected {
+            let node = &arch.nodes[i];
             let uses = list(
-                arch.components
-                    .depends_on(&component.id)
-                    .map(|e| name(&e.to))
+                arch.out_of(i)
+                    .map(|e| arch.nodes[e.to].name.as_str())
                     .collect(),
             );
             let used_by = list(
-                arch.components
-                    .dependents(&component.id)
-                    .map(|e| name(&e.from))
+                arch.into(i)
+                    .map(|e| arch.nodes[e.from].name.as_str())
                     .collect(),
             );
+            let place = if node.group {
+                node.members
+                    .iter()
+                    .map(|&m| arch.components.components[m].name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            } else {
+                arch.components.components[node.members[0]].dir.clone()
+            };
             details = details
-                .child(div().text_color(rgb(TEXT)).child(component.name.clone()))
-                .child(div().text_color(rgb(FAINT)).child(component.dir.clone()))
+                .child(div().text_color(rgb(TEXT)).child(node.name.clone()))
+                .child(div().text_color(rgb(FAINT)).child(place))
                 .child(div().text_color(rgb(ACCENT)).child(format!("uses {uses}")))
                 .child(
                     div()
@@ -517,10 +775,15 @@ impl ConcedeRoot {
                         .child(format!("used by {used_by}")),
                 );
         } else {
+            let projects = arch.components.components.len();
+            let hidden = arch.edges.iter().filter(|e| !e.in_overview()).count();
             let summary = format!(
-                "{} projects · {} dependencies{}",
-                arch.components.components.len(),
-                arch.components.edges.len(),
+                "{projects} projects · {} dependencies{}{}",
+                arch.edges.len(),
+                match hidden {
+                    0 => String::new(),
+                    n => format!(" ({n} implied or from tests: select a box to see them)"),
+                },
                 match arch.components.ungrouped_types {
                     0 => String::new(),
                     n => format!(" · {n} types outside any project"),
@@ -534,11 +797,7 @@ impl ConcedeRoot {
             .items_center()
             .gap_3()
             .child(legend_item("declared", EDGE_DECLARED, false))
-            .child(legend_item(
-                "transitive (on select)",
-                EDGE_TRANSITIVE,
-                false,
-            ))
+            .child(legend_item("implied (on select)", EDGE_TRANSITIVE, false))
             .child(legend_item("declared, unused", EDGE_UNUSED, true))
             .child(legend_item("undeclared", EDGE_UNDECLARED, false));
         div()
@@ -551,7 +810,7 @@ impl ConcedeRoot {
             .border_color(rgb(DIVIDER))
             .text_sm()
             .child(details)
-            .child(legend)
+            .when(selected.is_none(), |bar| bar.child(legend))
             .into_any_element()
     }
 }
@@ -585,6 +844,74 @@ fn legend_item(label: &'static str, color: u32, dashed: bool) -> AnyElement {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn component(id: &str, refs: &[&str], is_test: bool) -> concede_core::Component {
+        concede_core::Component {
+            id: id.to_owned(),
+            name: id.to_owned(),
+            dir: id.to_owned(),
+            project_file: concede_core::RepoPath::new(format!("{id}/{id}.csproj")).unwrap(),
+            declared_refs: refs.iter().map(|r| r.to_string()).collect(),
+            type_count: 1,
+            is_test,
+        }
+    }
+
+    fn edge(from: &str, to: &str, status: DepStatus) -> concede_core::ComponentEdge {
+        concede_core::ComponentEdge {
+            from: from.to_owned(),
+            to: to.to_owned(),
+            count: 1,
+            status,
+            implied: false,
+        }
+    }
+
+    #[test]
+    fn tests_collapse_into_one_box_and_implied_edges_leave_the_overview() {
+        use DepStatus::*;
+        let map = ComponentMap {
+            components: vec![
+                component("Core", &[], false),
+                component("Infra", &["Core"], false),
+                component("Web", &["Core", "Infra"], false),
+                component("UnitTests", &["Core"], true),
+                component("WebTests", &["Web"], true),
+            ],
+            edges: vec![
+                edge("Infra", "Core", Declared),
+                edge("Web", "Core", Declared),
+                edge("Web", "Infra", Declared),
+                edge("UnitTests", "Core", Declared),
+                edge("WebTests", "Web", Declared),
+                edge("WebTests", "Core", Transitive),
+            ],
+            ungrouped_types: 0,
+        };
+        let (nodes, node_of) = group_nodes(&map);
+        let mut edges = roll_up_edges(&map, &node_of);
+        mark_group_edges(&mut edges, &nodes);
+        assert_eq!(nodes.len(), 4);
+        let tests = nodes.iter().position(|n| n.group).unwrap();
+        assert_eq!(nodes[tests].members.len(), 2);
+        let find = |from: &str, to: &str| {
+            let at = |name: &str| nodes.iter().position(|n| n.name == name).unwrap();
+            edges
+                .iter()
+                .find(|e| e.from == at(from) && e.to == at(to))
+                .cloned()
+                .unwrap()
+        };
+        // The two test → Core edges merge; declared wins over transitive.
+        assert_eq!(find("Tests", "Core").status, Declared);
+        assert_eq!(find("Tests", "Core").count, 2);
+        // Web → Core is covered by Web → Infra → Core.
+        assert!(find("Web", "Core").implied);
+        assert!(!find("Web", "Core").in_overview());
+        assert!(find("Web", "Infra").in_overview());
+        // Test edges never show in the overview.
+        assert!(!find("Tests", "Web").in_overview());
+    }
 
     #[test]
     fn arrows_thicken_slowly_with_use_and_cap() {
