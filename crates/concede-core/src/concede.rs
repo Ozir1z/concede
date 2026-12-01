@@ -189,13 +189,25 @@ impl<C: ChangeStore> Concede<C> {
     /// branch plus uncommitted edits, in one diff against the merge-base. On the default
     /// branch, or with no base found, it falls back to uncommitted-versus-HEAD. What a pull
     /// request would show, and the default heat. Runs git; keep it off the UI thread.
+    ///
+    /// Also returns the uncommitted layer on its own (a second diff, against HEAD), so the
+    /// work in progress can be told apart from the branch's commits.
     pub fn branch_change_set(&self) -> Result<BranchChanges> {
-        let base = match self.vcs.branch_base()? {
-            Some(branch) => ChangeBase::Branch(branch),
-            None => ChangeBase::Head(self.vcs.head()?),
+        let head = self.vcs.head()?;
+        let uncommitted = self.change_set_since(head.as_ref())?;
+        let (base, changes) = match self.vcs.branch_base()? {
+            Some(branch) => {
+                let changes = self.change_set_since(Some(&branch.commit))?;
+                (ChangeBase::Branch(branch), changes)
+            }
+            None => (ChangeBase::Head(head.clone()), uncommitted.clone()),
         };
-        let changes = self.change_set_since(base.commit())?;
-        Ok(BranchChanges { base, changes })
+        Ok(BranchChanges {
+            base,
+            changes,
+            uncommitted,
+            head,
+        })
     }
 
     /// One file's diff against a change set's base, with removed text, for drawing the
@@ -682,6 +694,7 @@ mod tests {
         let on_main = concede.branch_change_set().unwrap();
         assert!(matches!(on_main.base, ChangeBase::Head(Some(_))));
         assert!(on_main.changes.spans.is_empty());
+        assert_eq!(on_main.changes, on_main.uncommitted);
 
         repo.git(&["checkout", "-q", "-b", "feature"]);
         repo.write("src/Order.cs", &replace_line(&lines(30), 5, "committed()"));
@@ -701,6 +714,14 @@ mod tests {
         };
         assert!(touches(5), "the committed change counts");
         assert!(touches(20), "the uncommitted change counts");
+        // The uncommitted layer has only line 20.
+        let live = &branch.uncommitted.spans;
+        assert!(
+            live.iter()
+                .any(|s| s.lines.start <= 20 && s.lines.end >= 20)
+        );
+        assert!(!live.iter().any(|s| s.lines.start <= 5 && s.lines.end >= 5));
+        assert_eq!(branch.head, repo.store().head().unwrap());
 
         let diff = concede
             .file_diff(&branch.base, &RepoPath::new("src/Order.cs").unwrap())

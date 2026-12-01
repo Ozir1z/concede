@@ -14,6 +14,7 @@ use std::path::{Path, PathBuf};
 use concede_core::{ChangeBase, CodeMap, Concede, DiffHunk, RepoPath};
 use gpui::{AnyElement, Context, div, point, prelude::*, px, rgb};
 
+use crate::map_view::ChangeLayer;
 use crate::workspace::ZoomLevel;
 use crate::{
     CODE_BG, CODE_HIGHLIGHT, ConcedeRoot, DIVIDER, FAINT, MONO_FONT, MUTED, TEXT, centered_message,
@@ -25,9 +26,12 @@ pub(crate) const CODE_ROW: f32 = 20.0;
 /// Rows of context kept above a line we scroll to.
 const SCROLL_CONTEXT: usize = 4;
 
-/// Added/changed lines: the change heat's amber (see `heat.rs`).
+/// Added/changed lines: the change heat's amber (see `heat.rs`) for uncommitted work, a
+/// quieter amber for what the branch already committed (ADR 0022).
 const ADDED_MARK: u32 = 0xe5b567;
-const ADDED_BG: u32 = 0x2e2a22;
+const ADDED_BG: u32 = 0x332d22;
+const COMMITTED_MARK: u32 = 0x7a6a4c;
+const COMMITTED_BG: u32 = 0x27251f;
 /// Removed lines: a muted red, so ghosts read as "no longer here".
 const REMOVED_MARK: u32 = 0xc9625b;
 const REMOVED_BG: u32 = 0x2e2224;
@@ -37,8 +41,10 @@ const REMOVED_TEXT: u32 = 0xb58a86;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RowChange {
     None,
-    /// Added or changed in the change set.
-    Added,
+    /// Added or changed in the change set; `live` when uncommitted.
+    Added {
+        live: bool,
+    },
     /// A removed line, shown as a ghost row (it has no line number).
     Removed,
 }
@@ -66,6 +72,8 @@ pub(crate) struct CodeView {
     pub(crate) hunk_rows: Vec<usize>,
     /// What the diff is measured against, for the footer.
     pub(crate) base_label: String,
+    /// Uncommitted rows among the changes, for the footer.
+    pub(crate) live_changes: usize,
     /// Shown instead of the code when the file couldn't be read.
     pub(crate) problem: Option<String>,
 }
@@ -91,18 +99,30 @@ pub(crate) struct CodeRequest {
     pub(crate) title: String,
     pub(crate) focus: Option<(u32, u32)>,
     pub(crate) base: Option<ChangeBase>,
+    /// The uncommitted layer's base (HEAD), to tell live rows from committed ones. `None`
+    /// when the two layers are the same (on the default branch, or "uncommitted only").
+    pub(crate) live_base: Option<ChangeBase>,
     pub(crate) base_label: String,
 }
 
 /// Lay out a file's rows with its diff: each hunk's removed lines go as ghost rows just
 /// before where they were (before the hunk's first new line, or — for a pure deletion —
-/// after the line git anchors it to), and its new lines are marked added. Also returns
-/// each hunk's first row, for `n`/`p`. Pure, so it's unit-tested.
+/// after the line git anchors it to), and its new lines are marked added — live when
+/// `live_hunks` (the uncommitted diff, or `None` when everything is live) covers them.
+/// Also returns each hunk's first row, for `n`/`p`. Pure, so it's unit-tested.
 pub(crate) fn build_rows(
     content: &str,
     hunks: &[DiffHunk],
+    live_hunks: Option<&[DiffHunk]>,
     focus: Option<(u32, u32)>,
 ) -> (Vec<CodeRow>, Vec<usize>) {
+    let live: Option<BTreeSet<u32>> = live_hunks.map(|hunks| {
+        hunks
+            .iter()
+            .flat_map(|h| h.hunk.new_start..h.hunk.new_start + h.hunk.new_lines)
+            .collect()
+    });
+    let is_live = |n: u32| live.as_ref().is_none_or(|set| set.contains(&n));
     let mut added: BTreeSet<u32> = BTreeSet::new();
     let mut ghosts: BTreeMap<u32, Vec<&str>> = BTreeMap::new();
     let mut anchors: BTreeSet<u32> = BTreeSet::new();
@@ -147,7 +167,9 @@ pub(crate) fn build_rows(
             number: Some(number),
             text: non_empty(line),
             change: if added.contains(&number) {
-                RowChange::Added
+                RowChange::Added {
+                    live: is_live(number),
+                }
             } else {
                 RowChange::None
             },
@@ -182,6 +204,7 @@ fn load_code(root: &Path, request: CodeRequest) -> CodeView {
         rows: Vec::new(),
         hunk_rows: Vec::new(),
         base_label: request.base_label,
+        live_changes: 0,
         problem: None,
     };
     let content = match std::fs::read_to_string(root.join(request.path.as_str())) {
@@ -192,16 +215,23 @@ fn load_code(root: &Path, request: CodeRequest) -> CodeView {
         }
     };
     // No diff (no base, or git failing) just means no change marks.
-    let hunks = request
-        .base
+    let concede = Concede::discover(root).ok();
+    let diff = |base: &ChangeBase| {
+        concede
+            .as_ref()
+            .and_then(|c| c.file_diff(base, &request.path).ok())
+    };
+    let hunks = request.base.as_ref().and_then(diff).unwrap_or_default();
+    let live = request
+        .live_base
         .as_ref()
-        .and_then(|base| {
-            Concede::discover(root)
-                .and_then(|c| c.file_diff(base, &request.path))
-                .ok()
-        })
-        .unwrap_or_default();
-    (view.rows, view.hunk_rows) = build_rows(&content, &hunks, request.focus);
+        .map(|b| diff(b).unwrap_or_default());
+    (view.rows, view.hunk_rows) = build_rows(&content, &hunks, live.as_deref(), request.focus);
+    view.live_changes = view
+        .rows
+        .iter()
+        .filter(|r| r.change == RowChange::Added { live: true })
+        .count();
     view
 }
 
@@ -262,9 +292,22 @@ impl ConcedeRoot {
 
     /// Switch to Level 4 and queue the read; `start_code_load` runs it at the next render.
     fn request_code(&mut self, path: RepoPath, title: String, focus: Option<(u32, u32)>) {
-        let (base, base_label) = match self.ws.heat() {
-            Some(heat) => (heat.base.clone(), heat.base_label()),
-            None => (None, String::new()),
+        // Under "uncommitted only" (or on the default branch) the diff is against HEAD and
+        // every change is live; otherwise against the branch base, HEAD marking what's live.
+        let layer = self.ws.change_layer;
+        let (base, live_base, base_label) = match self.ws.heat() {
+            Some(heat) if heat.layered() && layer == ChangeLayer::All => (
+                heat.base.clone(),
+                Some(ChangeBase::Head(heat.head.clone())),
+                heat.base_label(),
+            ),
+            Some(heat) if heat.layered() => (
+                Some(ChangeBase::Head(heat.head.clone())),
+                None,
+                "uncommitted".to_owned(),
+            ),
+            Some(heat) => (heat.base.clone(), None, heat.base_label()),
+            None => (None, None, String::new()),
         };
         self.ws.code_generation += 1;
         self.ws.code_view = None;
@@ -274,6 +317,7 @@ impl ConcedeRoot {
             title,
             focus,
             base,
+            live_base,
             base_label,
         });
         self.ws.zoom = ZoomLevel::Code;
@@ -353,7 +397,8 @@ impl ConcedeRoot {
         }
         let rows = view.rows.iter().map(|row| {
             let (mark, bg) = match row.change {
-                RowChange::Added => (Some(ADDED_MARK), Some(ADDED_BG)),
+                RowChange::Added { live: true } => (Some(ADDED_MARK), Some(ADDED_BG)),
+                RowChange::Added { live: false } => (Some(COMMITTED_MARK), Some(COMMITTED_BG)),
                 RowChange::Removed => (Some(REMOVED_MARK), Some(REMOVED_BG)),
                 RowChange::None => (None, None),
             };
@@ -364,7 +409,7 @@ impl ConcedeRoot {
             };
             let text_color = match (row.change, row.focus) {
                 (RowChange::Removed, _) => REMOVED_TEXT,
-                (RowChange::Added, _) | (_, true) => TEXT,
+                (RowChange::Added { live: true }, _) | (_, true) => TEXT,
                 _ => MUTED,
             };
             div()
@@ -409,11 +454,15 @@ impl ConcedeRoot {
             .bg(rgb(CODE_BG))
             .children(rows);
         let changes = view.hunk_rows.len();
+        let live_note = match view.live_changes {
+            0 => String::new(),
+            n => format!(" · {n} line{} uncommitted", if n == 1 { "" } else { "s" }),
+        };
         let change_note = match changes {
             0 if view.base_label.is_empty() => String::new(),
             0 => format!("no changes ({})", view.base_label),
             n => format!(
-                "change {} of {n} ({}) · n/p: next/prev",
+                "change {} of {n} ({}){live_note} · n/p: next/prev",
                 (self.ws.code_hunk + 1).min(n),
                 view.base_label
             ),
@@ -486,7 +535,8 @@ mod tests {
         rows.iter()
             .map(|r| match (r.change, r.number) {
                 (RowChange::Removed, _) => format!("- {}", r.text),
-                (RowChange::Added, Some(n)) => format!("+{n} {}", r.text),
+                (RowChange::Added { live: true }, Some(n)) => format!("+{n} {}", r.text),
+                (RowChange::Added { live: false }, Some(n)) => format!("c{n} {}", r.text),
                 (_, Some(n)) => format!("{n} {}", r.text),
                 (_, None) => unreachable!(),
             })
@@ -496,7 +546,7 @@ mod tests {
     #[test]
     fn a_change_shows_old_lines_before_the_new_ones() {
         let content = "a\nB\nc\n";
-        let (rows, hunks) = build_rows(content, &[hunk(2, 1, 2, 1, &["b"])], None);
+        let (rows, hunks) = build_rows(content, &[hunk(2, 1, 2, 1, &["b"])], None, None);
         assert_eq!(shape(&rows), vec!["1 a", "- b", "+2 B", "3 c"]);
         assert_eq!(hunks, vec![1]);
     }
@@ -511,7 +561,7 @@ mod tests {
             hunk(3, 1, 1, 0, &["b"]),
             hunk(5, 1, 2, 0, &["z"]),
         ];
-        let (rows, starts) = build_rows(content, &hunks, None);
+        let (rows, starts) = build_rows(content, &hunks, None, None);
         assert_eq!(shape(&rows), vec!["- x", "1 a", "- b", "2 y", "- z"]);
         assert_eq!(starts, vec![0, 2, 4]);
     }
@@ -519,7 +569,7 @@ mod tests {
     #[test]
     fn additions_are_marked_and_focus_is_kept() {
         let content = "a\nnew1\nnew2\nb\n";
-        let (rows, starts) = build_rows(content, &[hunk(1, 0, 2, 2, &[])], Some((2, 4)));
+        let (rows, starts) = build_rows(content, &[hunk(1, 0, 2, 2, &[])], None, Some((2, 4)));
         assert_eq!(shape(&rows), vec!["1 a", "+2 new1", "+3 new2", "4 b"]);
         assert_eq!(starts, vec![1]);
         assert_eq!(
@@ -530,8 +580,18 @@ mod tests {
 
     #[test]
     fn no_diff_is_just_the_file() {
-        let (rows, starts) = build_rows("a\n\nc", &[], None);
+        let (rows, starts) = build_rows("a\n\nc", &[], None, None);
         assert_eq!(shape(&rows), vec!["1 a", "2  ", "3 c"]);
         assert!(starts.is_empty());
+    }
+
+    #[test]
+    fn uncommitted_lines_are_live_and_committed_ones_quiet() {
+        // The branch added lines 2 and 4; only line 4 is uncommitted.
+        let content = "a\nb\nc\nd\n";
+        let branch = [hunk(1, 0, 2, 1, &[]), hunk(2, 0, 4, 1, &[])];
+        let live = [hunk(3, 0, 4, 1, &[])];
+        let (rows, _) = build_rows(content, &branch, Some(&live), None);
+        assert_eq!(shape(&rows), vec!["1 a", "c2 b", "3 c", "+4 d"]);
     }
 }

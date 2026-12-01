@@ -11,7 +11,9 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::rc::Rc;
 
-use concede_core::{ChangeBase, CodeMap, Concede, Heat, MapNode, MapStep, NodeKind, RepoPath};
+use concede_core::{
+    ChangeBase, CodeMap, CommitId, Concede, Heat, MapNode, MapStep, NodeKind, RepoPath,
+};
 use gpui::{AnyElement, Context, ScrollHandle, canvas, div, point, prelude::*, px, rgb};
 
 use crate::arch_view::ArchModel;
@@ -39,22 +41,28 @@ pub(crate) struct Loaded {
     pub(crate) heat: ChangeHeat,
 }
 
-/// Change heat ready for the view: per node id and per component id (ADR 0021). Computed
-/// once on the background task from [`Concede::branch_change_set`] (ADR 0022: the branch's
-/// work plus uncommitted edits); the view only looks values up. It goes direct rather than
-/// through the [`concede_core::Facts`] seam because the tint needs the reviewed/unreviewed
-/// split that a plain fact value would flatten; the `ChangeFacts` provider remains the seam
-/// for extensions and live presence (ADR 0017).
+/// Change heat ready for the view: per component id, in two layers (ADR 0021, 0022).
+/// Computed once on the background task from [`Concede::branch_change_set`]; the view only
+/// looks values up. The **live** layer is the uncommitted work in progress and draws loud;
+/// the rest of the branch draws quiet behind it. It goes direct rather than through the
+/// [`concede_core::Facts`] seam because the tint needs the reviewed/unreviewed split that a
+/// plain fact value would flatten; the `ChangeFacts` provider remains the seam for
+/// extensions and live presence (ADR 0017).
 #[derive(Debug, Clone, Default)]
 pub(crate) struct ChangeHeat {
-    /// Heat by component id (the architecture level).
+    /// Heat by component id: everything versus the base (branch commits + uncommitted).
     components: BTreeMap<String, Heat>,
-    /// Changed lines across the whole change set, and how many components they touch,
-    /// for the overview summary.
+    /// Heat by component id: uncommitted only.
+    live: BTreeMap<String, Heat>,
+    /// Changed lines across everything / the uncommitted layer, and the components the
+    /// uncommitted layer touches, for the bar.
     pub(crate) total_lines: u32,
-    pub(crate) touched_components: usize,
+    pub(crate) live_lines: u32,
+    pub(crate) live_components: usize,
     /// What the change set is measured against (`None` if git couldn't say).
     pub(crate) base: Option<ChangeBase>,
+    /// HEAD: the uncommitted layer's base.
+    pub(crate) head: Option<CommitId>,
     /// Every changed file, for the Changes list: grouped by component (in name order,
     /// files outside any component last), then by path.
     pub(crate) files: Vec<ChangedFile>,
@@ -64,19 +72,45 @@ pub(crate) struct ChangeHeat {
 #[derive(Debug, Clone)]
 pub(crate) struct ChangedFile {
     pub(crate) path: RepoPath,
-    /// Changed lines (new side; a pure deletion counts the two lines around it).
+    /// Changed lines versus the base (new side; a pure deletion counts the two lines
+    /// around it).
     pub(crate) lines: u32,
+    /// Of those, uncommitted (0 when the file's change is all committed).
+    pub(crate) live_lines: u32,
     /// The owning component's name, if any.
     pub(crate) component: Option<String>,
 }
 
+/// Which layers of the change set the map shows (`u` toggles).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum ChangeLayer {
+    /// Uncommitted work loud, the branch's commits quiet behind it.
+    #[default]
+    All,
+    /// Only the uncommitted work.
+    Uncommitted,
+}
+
 impl ChangeHeat {
-    /// The heat of a component, if it changed.
-    pub(crate) fn component(&self, id: &str) -> Option<Heat> {
-        self.components.get(id).copied()
+    /// A component's heat as drawn under `layer`: `(heat, loud)`. Loud is uncommitted work;
+    /// quiet is change the branch already committed. `None` when it shows no change.
+    pub(crate) fn component(&self, id: &str, layer: ChangeLayer) -> Option<(Heat, bool)> {
+        if let Some(live) = self.live.get(id) {
+            return Some((*live, true));
+        }
+        match layer {
+            ChangeLayer::All => self.components.get(id).map(|h| (*h, false)),
+            ChangeLayer::Uncommitted => None,
+        }
     }
 
-    /// "since main" / "uncommitted": what the numbers are relative to, for labels.
+    /// Whether the change set has a committed layer at all (on a feature branch). On the
+    /// default branch everything is uncommitted and the toggle has nothing to hide.
+    pub(crate) fn layered(&self) -> bool {
+        matches!(self.base, Some(ChangeBase::Branch(_)))
+    }
+
+    /// "since main": what the branch numbers are relative to, for labels.
     pub(crate) fn base_label(&self) -> String {
         match &self.base {
             Some(ChangeBase::Branch(b)) => {
@@ -87,6 +121,14 @@ impl ChangeHeat {
                 }
             }
             _ => "uncommitted".to_owned(),
+        }
+    }
+
+    /// The branch name alone, if on a feature branch.
+    pub(crate) fn branch_name(&self) -> Option<&str> {
+        match &self.base {
+            Some(ChangeBase::Branch(b)) => b.branch.as_deref(),
+            _ => None,
         }
     }
 }
@@ -111,31 +153,42 @@ pub(crate) fn load_map(root: &Path) -> MapState {
     // per-file list. A git failure here just means no heat — the map is unaffected.
     let heat = concede
         .branch_change_set()
-        .map(|branch| change_heat(branch.base, &branch.changes, components.as_ref()))
+        .map(|branch| change_heat(branch, components.as_ref()))
         .unwrap_or_default();
     let arch = components.and_then(|components| ArchModel::build(&code, components));
     MapState::Ready(Box::new(Loaded { code, arch, heat }))
 }
 
-/// Roll a change set up for the view: component heat, totals and the Changes list.
-fn change_heat(
-    base: ChangeBase,
-    changes: &concede_core::ChangeSet,
-    components: Option<&concede_core::ComponentMap>,
-) -> ChangeHeat {
-    let components_heat = components
-        .map(|c| changes.component_heat(c))
-        .unwrap_or_default();
+/// Lines per file in a change set.
+fn lines_by_file(changes: &concede_core::ChangeSet) -> BTreeMap<RepoPath, u32> {
     let mut by_file: BTreeMap<RepoPath, u32> = BTreeMap::new();
     for span in &changes.spans {
         *by_file.entry(span.path.clone()).or_default() += span.lines.end - span.lines.start + 1;
     }
-    let mut files: Vec<ChangedFile> = by_file
+    by_file
+}
+
+/// Roll a branch's change set up for the view: both layers' component heat, totals and
+/// the Changes list.
+fn change_heat(
+    branch: concede_core::BranchChanges,
+    components: Option<&concede_core::ComponentMap>,
+) -> ChangeHeat {
+    let heat_of = |set: &concede_core::ChangeSet| {
+        components
+            .map(|c| set.component_heat(c))
+            .unwrap_or_default()
+    };
+    let components_heat = heat_of(&branch.changes);
+    let live = heat_of(&branch.uncommitted);
+    let live_by_file = lines_by_file(&branch.uncommitted);
+    let mut files: Vec<ChangedFile> = lines_by_file(&branch.changes)
         .into_iter()
         .map(|(path, lines)| ChangedFile {
             component: components
                 .and_then(|c| c.owner_of(path.as_str()))
                 .map(|c| c.name.clone()),
+            live_lines: live_by_file.get(&path).copied().unwrap_or(0),
             path,
             lines,
         })
@@ -149,10 +202,13 @@ fn change_heat(
         ))
     });
     ChangeHeat {
-        touched_components: components_heat.len(),
         components: components_heat,
+        live_components: live.len(),
+        live,
         total_lines: files.iter().map(|f| f.lines).sum(),
-        base: Some(base),
+        live_lines: live_by_file.values().sum(),
+        base: Some(branch.base),
+        head: branch.head,
         files,
     }
 }

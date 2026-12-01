@@ -59,11 +59,19 @@ impl ChangeBase {
     }
 }
 
-/// A change set and what it's measured against.
+/// A branch's change set in two layers (ADR 0022): everything versus `base`, and the
+/// uncommitted part on its own, so the work in progress can stand out from what the branch
+/// already committed. On the default branch both layers are the same uncommitted edits.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BranchChanges {
     pub base: ChangeBase,
+    /// Everything versus `base`: the branch's commits plus uncommitted edits.
     pub changes: ChangeSet,
+    /// Uncommitted edits only (versus HEAD). Line numbers are the current file's, like
+    /// `changes`, so the layers line up.
+    pub uncommitted: ChangeSet,
+    /// HEAD, the base of the uncommitted layer (`None` before the first commit).
+    pub head: Option<CommitId>,
 }
 
 /// How a change set touches one node (or component): changed lines, and whether any of the

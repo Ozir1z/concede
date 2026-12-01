@@ -8,7 +8,8 @@
 //! fixed, readable blend), while the **background** intensity says *how much* (sublinear
 //! in the line count, capped, so one large edit doesn't wash the whole map out). Amber
 //! reads as unreviewed — the working tree's edits, all unreviewed today; reviewed change
-//! will read cool once story-attributed heat lands (commit 3).
+//! will read cool once story-attributed heat lands (commit 3). Committed branch work is a
+//! second, *quiet* layer of the same hue behind the uncommitted work (ADR 0022).
 
 use concede_core::Heat;
 
@@ -28,6 +29,11 @@ const MAX_BG_BLEND: f32 = 0.33;
 const BORDER_BLEND: f32 = 0.5;
 /// Line count at which the background tint saturates (`sqrt` of this ≈ the divisor).
 const SATURATION_LINES: f32 = 144.0;
+/// The quiet layer (ADR 0022): change the branch already committed, drawn behind the
+/// uncommitted work in progress. Same hue, much less of it, so "what I'm doing now" stands
+/// out from "what this branch has done".
+const QUIET_BG_BLEND: f32 = 0.12;
+const QUIET_BORDER_BLEND: f32 = 0.22;
 
 /// The change colour for a heat: amber if any of it is unreviewed, else cool.
 pub(crate) fn heat_color(heat: Heat) -> u32 {
@@ -53,6 +59,26 @@ pub(crate) fn heat_bg(base: u32, heat: Heat) -> u32 {
 /// mere fact of a change is legible regardless of size.
 pub(crate) fn heat_border(heat: Heat) -> u32 {
     blend(DIVIDER, heat_color(heat), BORDER_BLEND)
+}
+
+/// The quiet layer's background: a faint, fixed-cap tint (committed branch work).
+pub(crate) fn quiet_bg(base: u32, heat: Heat) -> u32 {
+    blend(
+        base,
+        heat_color(heat),
+        intensity(heat.changed_lines) * QUIET_BG_BLEND,
+    )
+}
+
+/// The quiet layer's border.
+pub(crate) fn quiet_border(heat: Heat) -> u32 {
+    blend(DIVIDER, heat_color(heat), QUIET_BORDER_BLEND)
+}
+
+/// Secondary text on a tinted box: the plain faint grey disappears on amber, so lift it
+/// toward the text colour in proportion to the tint.
+pub(crate) fn faint_on(heat: Heat, faint: u32, text: u32) -> u32 {
+    blend(faint, text, 0.25 + 0.35 * intensity(heat.changed_lines))
 }
 
 /// Linearly blend two `0xRRGGBB` colours, `t` in `0.0..=1.0` (0 = `base`, 1 = `target`).
@@ -102,6 +128,18 @@ mod tests {
     fn unreviewed_is_warm_reviewed_is_cool() {
         assert_eq!(heat_color(heat(10, true)), WARM);
         assert_eq!(heat_color(heat(10, false)), COOL);
+    }
+
+    #[test]
+    fn the_quiet_layer_tints_less_than_the_loud_one() {
+        let base = 0x26262b;
+        let h = heat(120, true);
+        let dist = |c: u32| {
+            let d = |s: u32| (((c >> s) & 0xff) as i32 - ((base >> s) & 0xff) as i32).abs();
+            d(16) + d(8) + d(0)
+        };
+        assert!(dist(quiet_bg(base, h)) > 0);
+        assert!(dist(quiet_bg(base, h)) < dist(heat_bg(base, h)));
     }
 
     #[test]

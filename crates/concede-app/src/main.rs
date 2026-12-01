@@ -70,7 +70,8 @@ actions!(
         StoryLens,
         ToggleChanges,
         NextChange,
-        PrevChange
+        PrevChange,
+        ToggleLayer
     ]
 );
 
@@ -198,6 +199,7 @@ fn key_bindings(config: &KeyConfig) -> Vec<KeyBinding> {
         KeyBinding::new("g", ToggleChanges, CONTEXT),
         KeyBinding::new("n", NextChange, CONTEXT),
         KeyBinding::new("p", PrevChange, CONTEXT),
+        KeyBinding::new("u", ToggleLayer, CONTEXT),
     ]);
 
     const CODE: Option<&str> = Some("ConcedeCode");
@@ -228,6 +230,7 @@ fn key_bindings(config: &KeyConfig) -> Vec<KeyBinding> {
             "changes" => KeyBinding::new(key, ToggleChanges, CONTEXT),
             "next_change" => KeyBinding::new(key, NextChange, CONTEXT),
             "prev_change" => KeyBinding::new(key, PrevChange, CONTEXT),
+            "change_layer" => KeyBinding::new(key, ToggleLayer, CONTEXT),
             _ => continue,
         };
         binds.push(bind);
@@ -1481,6 +1484,12 @@ impl Render for ConcedeRoot {
             .on_action(cx.listener(|this, _: &ToggleChanges, _window, cx| {
                 this.toggle_changes();
                 cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &ToggleLayer, _window, cx| {
+                if this.ws.view == View::Map {
+                    this.toggle_change_layer();
+                    cx.notify();
+                }
             }))
             .on_action(cx.listener(|this, _: &NextChange, _window, cx| {
                 if this.ws.view == View::Map && this.ws.zoom == ZoomLevel::Code {

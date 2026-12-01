@@ -93,6 +93,8 @@ pub(crate) struct Workspace {
     /// Bumped per Level 4 read, so a slow read that finishes after another one started
     /// is dropped instead of replacing the newer view.
     pub(crate) code_generation: u64,
+    /// Which layers of the change set the map shows (`u`).
+    pub(crate) change_layer: map_view::ChangeLayer,
     /// Whether the Changes list overlay is open, and its selection.
     pub(crate) changes_open: bool,
     pub(crate) changes_selected: usize,
@@ -137,6 +139,7 @@ impl Workspace {
             code_from: ZoomLevel::Structure,
             code_hunk: 0,
             code_generation: 0,
+            change_layer: map_view::ChangeLayer::All,
             changes_open: false,
             changes_selected: 0,
             changes_scroll: ScrollHandle::new(),

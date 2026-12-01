@@ -1,43 +1,97 @@
-//! The Changes list (ADR 0022): every file the branch changed, grouped by component,
-//! as an overlay over the current level. `g` (or a click on the change line in the
-//! Level 1 bar) opens it; j/k or arrows move, Enter opens the file at Level 4 with its
-//! diff, Esc closes. An overlay for now; step B moves it into the context panel.
+//! The Changes list (ADR 0022): every changed file as an overlay over the current level.
+//! The **uncommitted** files come first, in their own section — the work in progress —
+//! then the rest of the branch grouped by component. Under "uncommitted only" (`u`) the
+//! branch section is hidden. `g` (or a click on the change line in the Level 1 bar) opens
+//! it; j/k or arrows move, Enter opens the file at Level 4 with its diff, Esc closes. An
+//! overlay for now; step B moves it into the context panel.
 
 use gpui::{AnyElement, Context, div, point, prelude::*, px, rgb};
 
-use crate::map_view::ChangedFile;
-use crate::workspace::ZoomLevel;
-use crate::{ACCENT, ConcedeRoot, DIVIDER, FAINT, MUTED, PANEL, ROW_HOVER, ROW_SELECTED, TEXT};
+use crate::map_view::{ChangeHeat, ChangeLayer};
+use crate::{ConcedeRoot, DIVIDER, FAINT, MUTED, PANEL, ROW_HOVER, ROW_SELECTED, TEXT};
 
 const ROW: f32 = 26.0;
 const AMBER: u32 = 0xe5b567;
+/// The quiet layer's text: committed branch work.
+const QUIET: u32 = 0x9a8a6a;
 
-/// One row of the list: a component heading or a file (an index into the file list).
+/// One row of the list.
 enum Row {
-    Heading(String),
-    File(usize),
+    /// A section ("Uncommitted", "On the branch") with its file count.
+    Section(String),
+    /// A component heading inside the branch section.
+    Component(String),
+    /// A file: its index into `ChangeHeat::files`, and whether it's in the uncommitted
+    /// section (which shows its uncommitted line count).
+    File { file: usize, live: bool },
 }
 
-/// The list's rows: a heading whenever the component changes, then its files.
-fn rows(files: &[ChangedFile]) -> Vec<Row> {
+/// The list's rows under `layer`: the uncommitted section, then (unless hidden) the
+/// branch's other files with a heading whenever the component changes. A file with both
+/// committed and uncommitted change shows once, under Uncommitted.
+fn rows(heat: &ChangeHeat, layer: ChangeLayer) -> Vec<Row> {
     let mut rows = Vec::new();
+    let live: Vec<usize> = heat
+        .files
+        .iter()
+        .enumerate()
+        .filter(|(_, f)| f.live_lines > 0)
+        .map(|(i, _)| i)
+        .collect();
+    let layered = heat.layered();
+    if layered || !live.is_empty() {
+        rows.push(Row::Section(format!("Uncommitted · {}", count(live.len()))));
+    }
+    rows.extend(live.iter().map(|&file| Row::File { file, live: true }));
+    if layered && layer == ChangeLayer::Uncommitted {
+        return rows;
+    }
+    let rest: Vec<usize> = heat
+        .files
+        .iter()
+        .enumerate()
+        .filter(|(_, f)| f.live_lines == 0)
+        .map(|(i, _)| i)
+        .collect();
+    if layered {
+        rows.push(Row::Section(format!(
+            "Committed on {} · {}",
+            heat.branch_name().unwrap_or("the branch"),
+            count(rest.len())
+        )));
+    }
     let mut current: Option<Option<&str>> = None;
-    for (i, file) in files.iter().enumerate() {
-        let component = file.component.as_deref();
+    for file in rest {
+        let component = heat.files[file].component.as_deref();
         if current != Some(component) {
-            rows.push(Row::Heading(
+            rows.push(Row::Component(
                 component.unwrap_or("Outside any project").to_owned(),
             ));
             current = Some(component);
         }
-        rows.push(Row::File(i));
+        rows.push(Row::File { file, live: false });
     }
     rows
 }
 
+fn count(n: usize) -> String {
+    format!("{n} file{}", if n == 1 { "" } else { "s" })
+}
+
 impl ConcedeRoot {
-    fn changed_files(&self) -> &[ChangedFile] {
-        self.ws.heat().map(|h| h.files.as_slice()).unwrap_or(&[])
+    /// The files in list order (indices into `ChangeHeat::files`); the selection is a
+    /// position in this order.
+    fn visible_files(&self) -> Vec<usize> {
+        let Some(heat) = self.ws.heat() else {
+            return Vec::new();
+        };
+        rows(heat, self.ws.change_layer)
+            .into_iter()
+            .filter_map(|r| match r {
+                Row::File { file, .. } => Some(file),
+                _ => None,
+            })
+            .collect()
     }
 
     /// `g`: open or close the list (map view only, once the map is read).
@@ -51,11 +105,11 @@ impl ConcedeRoot {
         }
         // Start on the file being shown at Level 4, if it's in the list.
         let shown = self.ws.code_view.as_ref().map(|v| v.path.clone());
+        let files = self.visible_files();
         self.ws.changes_selected = shown
             .and_then(|p| {
-                self.changed_files()
-                    .iter()
-                    .position(|f| f.path.as_str() == p)
+                let heat = self.ws.heat()?;
+                files.iter().position(|&f| heat.files[f].path.as_str() == p)
             })
             .unwrap_or(0);
         self.ws.changes_open = true;
@@ -63,7 +117,7 @@ impl ConcedeRoot {
     }
 
     pub(crate) fn changes_step(&mut self, delta: isize) {
-        let count = self.changed_files().len();
+        let count = self.visible_files().len();
         if count == 0 {
             return;
         }
@@ -74,20 +128,37 @@ impl ConcedeRoot {
 
     /// Enter: open the selected file at Level 4 and close the list.
     pub(crate) fn changes_open_selected(&mut self) {
-        let Some(file) = self.changed_files().get(self.ws.changes_selected) else {
+        let files = self.visible_files();
+        let (Some(&file), Some(heat)) = (files.get(self.ws.changes_selected), self.ws.heat())
+        else {
             return;
         };
-        let path = file.path.clone();
+        let path = heat.files[file].path.clone();
         self.ws.changes_open = false;
         self.open_changed_file(path);
     }
 
+    /// `u`: show only the uncommitted layer, or the branch too. Keeps the list's
+    /// selection on a file that's still shown.
+    pub(crate) fn toggle_change_layer(&mut self) {
+        self.ws.change_layer = match self.ws.change_layer {
+            ChangeLayer::All => ChangeLayer::Uncommitted,
+            ChangeLayer::Uncommitted => ChangeLayer::All,
+        };
+        let count = self.visible_files().len();
+        self.ws.changes_selected = self.ws.changes_selected.min(count.saturating_sub(1));
+        self.primed = false;
+    }
+
     /// Keep the selected file in view (rows have a fixed height, so this is arithmetic).
     fn reveal_change(&self) {
-        let rows = rows(self.changed_files());
-        let Some(index) = rows
+        let Some(heat) = self.ws.heat() else {
+            return;
+        };
+        let target = self.visible_files().get(self.ws.changes_selected).copied();
+        let Some(index) = rows(heat, self.ws.change_layer)
             .iter()
-            .position(|r| matches!(r, Row::File(i) if *i == self.ws.changes_selected))
+            .position(|r| matches!(r, Row::File { file, .. } if Some(*file) == target))
         else {
             return;
         };
@@ -111,9 +182,24 @@ impl ConcedeRoot {
         let Some(heat) = self.ws.heat() else {
             return div().into_any_element();
         };
-        let files = &heat.files;
-        let list = rows(files).into_iter().map(|row| match row {
-            Row::Heading(name) => div()
+        let selected_file = self.visible_files().get(self.ws.changes_selected).copied();
+        let rows = rows(heat, self.ws.change_layer);
+        let shown = rows
+            .iter()
+            .filter(|r| matches!(r, Row::File { .. }))
+            .count();
+        let list = rows.into_iter().enumerate().map(|(n, row)| match row {
+            Row::Section(title) => div()
+                .h(px(ROW))
+                .flex()
+                .items_end()
+                .px_3()
+                .pb_1()
+                .text_sm()
+                .text_color(rgb(TEXT))
+                .child(title)
+                .into_any_element(),
+            Row::Component(name) => div()
                 .h(px(ROW))
                 .flex()
                 .items_end()
@@ -123,15 +209,16 @@ impl ConcedeRoot {
                 .text_color(rgb(FAINT))
                 .child(name)
                 .into_any_element(),
-            Row::File(i) => {
-                let file = &files[i];
-                let selected = i == self.ws.changes_selected;
-                let (dir, name) = match file.path.as_str().rsplit_once('/') {
+            Row::File { file, live } => {
+                let f = &heat.files[file];
+                let selected = Some(file) == selected_file;
+                let (dir, name) = match f.path.as_str().rsplit_once('/') {
                     Some((dir, name)) => (format!("{dir}/"), name.to_owned()),
-                    None => (String::new(), file.path.to_string()),
+                    None => (String::new(), f.path.to_string()),
                 };
+                let lines = if live { f.live_lines } else { f.lines };
                 div()
-                    .id(("change", i))
+                    .id(("change", n))
                     .h(px(ROW))
                     .flex()
                     .items_center()
@@ -142,11 +229,24 @@ impl ConcedeRoot {
                     .when(selected, |d| d.bg(rgb(ROW_SELECTED)))
                     .when(!selected, |d| d.hover(|s| s.bg(rgb(ROW_HOVER))))
                     .on_click(cx.listener(move |this, _ev, _window, cx| {
-                        this.ws.changes_selected = i;
-                        this.changes_open_selected();
+                        if let Some(pos) = this.visible_files().iter().position(|&x| x == file) {
+                            this.ws.changes_selected = pos;
+                            this.changes_open_selected();
+                        }
                         cx.notify();
                     }))
-                    .child(div().flex_none().text_color(rgb(TEXT)).child(name))
+                    // A slim mark: loud for work in progress, quiet for committed.
+                    .child(div().flex_none().w(px(3.0)).h(px(14.0)).bg(rgb(if live {
+                        AMBER
+                    } else {
+                        DIVIDER
+                    })))
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_color(rgb(if live { TEXT } else { MUTED }))
+                            .child(name),
+                    )
                     .child(
                         div()
                             .flex_1()
@@ -160,13 +260,13 @@ impl ConcedeRoot {
                         div()
                             .flex_none()
                             .text_xs()
-                            .text_color(rgb(AMBER))
-                            .child(format!("{} line{}", file.lines, plural(file.lines))),
+                            .text_color(rgb(if live { AMBER } else { QUIET }))
+                            .child(format!("{lines} line{}", if lines == 1 { "" } else { "s" })),
                     )
                     .into_any_element()
             }
         });
-        let body = if files.is_empty() {
+        let body = if shown == 0 {
             div()
                 .p_4()
                 .text_sm()
@@ -186,9 +286,10 @@ impl ConcedeRoot {
                 .children(list)
                 .into_any_element()
         };
-        let back = match self.ws.zoom {
-            ZoomLevel::Code => "Esc: back to the code",
-            _ => "Esc: close",
+        let keys = if heat.layered() {
+            "⏎ open · u layer · esc"
+        } else {
+            "⏎ open · esc"
         };
         div()
             .absolute()
@@ -214,31 +315,25 @@ impl ConcedeRoot {
                     .py_2()
                     .border_b_1()
                     .border_color(rgb(DIVIDER))
-                    .child(div().text_color(rgb(TEXT)).child("Changes"))
+                    .child(div().flex_none().text_color(rgb(TEXT)).child("Changes"))
                     .child(
                         div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
                             .text_sm()
-                            .text_color(rgb(ACCENT))
+                            .text_color(rgb(FAINT))
                             .child(heat.base_label()),
                     )
-                    .child(div().text_sm().text_color(rgb(FAINT)).child(format!(
-                        "{} file{}",
-                        files.len(),
-                        plural(files.len() as u32)
-                    )))
-                    .child(div().flex_1())
                     .child(
                         div()
+                            .flex_none()
                             .text_xs()
                             .text_color(rgb(FAINT))
-                            .child(format!("Enter: open · {back}")),
+                            .child(keys),
                     ),
             )
             .child(body)
             .into_any_element()
     }
-}
-
-fn plural(n: u32) -> &'static str {
-    if n == 1 { "" } else { "s" }
 }

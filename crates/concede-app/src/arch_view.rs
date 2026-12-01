@@ -17,7 +17,7 @@ use gpui::{
 
 use crate::heat;
 use crate::levels::{LENS, LENS_BG, LensStory, RIPPLE};
-use crate::map_view::ChangeHeat;
+use crate::map_view::{ChangeHeat, ChangeLayer};
 use crate::workspace::ZoomLevel;
 use crate::{
     ACCENT, ConcedeRoot, DIVIDER, FAINT, MUTED, PANEL, ROW_HOVER, TEXT, centered_message,
@@ -334,20 +334,30 @@ impl ArchModel {
         Lens { touched, ripple }
     }
 
-    /// The change heat of box `i`: the sum over the components it stands for (one, except
-    /// the tests group). `None` when none of them changed.
-    fn box_heat(&self, i: usize, heat: &ChangeHeat) -> Option<Heat> {
-        let mut acc: Option<Heat> = None;
+    /// The change heat of box `i` under `layer`: the sum over the components it stands for
+    /// (one, except the tests group), and whether any of it is loud (uncommitted). Loud
+    /// members win: a box with work in progress reads loud, sized by that work alone.
+    /// `None` when none of them shows a change.
+    fn box_heat(&self, i: usize, heat: &ChangeHeat, layer: ChangeLayer) -> Option<(Heat, bool)> {
+        let mut acc: Option<(Heat, bool)> = None;
         for &m in &self.nodes[i].members {
-            if let Some(part) = heat.component(&self.components.components[m].id) {
-                acc = Some(match acc {
-                    None => part,
-                    Some(a) => Heat {
+            let Some((part, loud)) = heat.component(&self.components.components[m].id, layer)
+            else {
+                continue;
+            };
+            acc = Some(match acc {
+                None => (part, loud),
+                // A loud part replaces a quiet sum; parts of the same loudness add up.
+                Some((_, false)) if loud => (part, true),
+                Some((a, a_loud)) if a_loud == loud => (
+                    Heat {
                         changed_lines: a.changed_lines + part.changed_lines,
                         unreviewed: a.unreviewed || part.unreviewed,
                     },
-                });
-            }
+                    loud,
+                ),
+                Some(a) => a,
+            });
         }
         acc
     }
@@ -807,8 +817,10 @@ impl ConcedeRoot {
             .unwrap_or_default();
 
         // Change heat tints the boxes when no story lens is active (the lens owns the
-        // colour then). All working-tree change is unreviewed, so it reads amber.
+        // colour then). Uncommitted work is loud, the branch's commits quiet (ADR 0022);
+        // all of it is unreviewed today, so it reads amber.
         let heat = lens.is_none().then(|| self.ws.heat()).flatten();
+        let layer = self.ws.change_layer;
         let boxes = arch.order.iter().enumerate().filter_map(|(pos, &index)| {
             let node = &arch.nodes[index];
             let placed = arch.layout.get(&node.id)?;
@@ -816,7 +828,7 @@ impl ConcedeRoot {
             let related = neighbours.contains(&index);
             let touched = lens.as_ref().map_or(0, |l| l.touched[index]);
             let ripple = lens.as_ref().is_some_and(|l| l.ripple[index]);
-            let hot = heat.and_then(|h| arch.box_heat(index, h));
+            let hot = heat.and_then(|h| arch.box_heat(index, h, layer));
             let lit = match &lens {
                 Some(_) => touched > 0 || ripple,
                 None => selected.is_none() || is_selected || related,
@@ -840,7 +852,11 @@ impl ConcedeRoot {
                 .justify_between()
                 .gap_2()
                 .text_xs()
-                .text_color(rgb(FAINT))
+                // Plain faint grey vanishes on a loud tint; lift it there.
+                .text_color(rgb(match hot {
+                    Some((h, true)) => heat::faint_on(h, FAINT, TEXT),
+                    _ => FAINT,
+                }))
                 .child(div().truncate().child(prefix.unwrap_or("").to_owned()))
                 .child(
                     div()
@@ -880,12 +896,11 @@ impl ConcedeRoot {
                         } else {
                             PANEL
                         };
-                        if touched > 0 {
-                            LENS_BG
-                        } else if let Some(h) = hot {
-                            heat::heat_bg(base, h)
-                        } else {
-                            base
+                        match hot {
+                            _ if touched > 0 => LENS_BG,
+                            Some((h, true)) => heat::heat_bg(base, h),
+                            Some((h, false)) => heat::quiet_bg(base, h),
+                            None => base,
                         }
                     }))
                     .border_1()
@@ -895,10 +910,12 @@ impl ConcedeRoot {
                         RIPPLE
                     } else if is_selected {
                         ACCENT
-                    } else if let Some(h) = hot {
-                        heat::heat_border(h)
                     } else {
-                        DIVIDER
+                        match hot {
+                            Some((h, true)) => heat::heat_border(h),
+                            Some((h, false)) => heat::quiet_border(h),
+                            None => DIVIDER,
+                        }
                     }))
                     .cursor_pointer()
                     .when(!is_selected, |d| d.hover(|s| s.bg(rgb(ROW_HOVER))))
@@ -1061,48 +1078,14 @@ impl ConcedeRoot {
             .text_sm()
             .child(details)
             .when(selected.is_none(), |bar| bar.child(legend));
-        // The change spine gets its own slim line above the structural summary — always
-        // visible (never clipped by the row) and only shown when the working tree has edits.
-        let change_line = self.ws.heat().filter(|h| h.total_lines > 0).map(|h| {
-            let amber = heat::heat_color(Heat {
-                changed_lines: h.total_lines,
-                unreviewed: true,
-            });
-            div()
-                .flex()
-                .items_center()
-                .gap_2()
-                .px_4()
-                .pt_2()
-                .text_sm()
-                .text_color(rgb(amber))
-                .child(
-                    div()
-                        .flex_none()
-                        .w(px(7.0))
-                        .h(px(7.0))
-                        .rounded_full()
-                        .bg(rgb(amber)),
-                )
-                .child(format!(
-                    "{} · {} line{} changed in {} file{} across {} component{}",
-                    h.base_label(),
-                    h.total_lines,
-                    if h.total_lines == 1 { "" } else { "s" },
-                    h.files.len(),
-                    if h.files.len() == 1 { "" } else { "s" },
-                    h.touched_components,
-                    if h.touched_components == 1 { "" } else { "s" },
-                ))
-                .child(div().text_color(rgb(FAINT)).child("g: changes"))
-                // The line opens the Changes list, like `g`.
-                .id("change-line")
-                .cursor_pointer()
-                .on_click(cx.listener(|this, _ev, _window, cx| {
-                    this.toggle_changes();
-                    cx.notify();
-                }))
-        });
+        // The change spine gets its own slim line above the structural summary, only shown
+        // when there is change. It says the uncommitted work first, then the branch
+        // (ADR 0022), and opens the Changes list on click.
+        let change_line = self
+            .ws
+            .heat()
+            .filter(|h| h.total_lines > 0)
+            .map(|h| change_line(h, self.ws.change_layer, cx));
         div()
             .flex()
             .flex_col()
@@ -1112,6 +1095,76 @@ impl ConcedeRoot {
             .child(row)
             .into_any_element()
     }
+}
+
+/// The Level 1 bar's change line: the uncommitted work (loud dot), then the branch (quiet
+/// dot), and the keys. Clicking it opens the Changes list.
+fn change_line(h: &ChangeHeat, layer: ChangeLayer, cx: &mut Context<ConcedeRoot>) -> AnyElement {
+    let sample = Heat {
+        changed_lines: h.total_lines,
+        unreviewed: true,
+    };
+    let loud = heat::heat_color(sample);
+    let quiet = heat::quiet_border(sample);
+    let dot = |color: u32| {
+        div()
+            .flex_none()
+            .w(px(7.0))
+            .h(px(7.0))
+            .rounded_full()
+            .bg(rgb(color))
+    };
+    let plural = |n: usize| if n == 1 { "" } else { "s" };
+    let live_files = h.files.iter().filter(|f| f.live_lines > 0).count();
+    let live_text = if live_files == 0 {
+        "nothing uncommitted".to_owned()
+    } else {
+        format!(
+            "{live_files} file{} uncommitted ({} line{}) across {} component{}",
+            plural(live_files),
+            h.live_lines,
+            plural(h.live_lines as usize),
+            h.live_components,
+            plural(h.live_components),
+        )
+    };
+    let mut line = div()
+        .id("change-line")
+        .flex()
+        .items_center()
+        .gap_2()
+        .px_4()
+        .pt_2()
+        .text_sm()
+        .cursor_pointer()
+        .on_click(cx.listener(|this, _ev, _window, cx| {
+            this.toggle_changes();
+            cx.notify();
+        }))
+        .child(dot(loud))
+        .child(div().text_color(rgb(loud)).child(live_text));
+    if h.layered() {
+        line = match layer {
+            ChangeLayer::All => line
+                .child(div().w(px(8.0)))
+                .child(dot(quiet))
+                .child(div().text_color(rgb(MUTED)).child(format!(
+                    "{}: {} file{} ({} lines) on the branch",
+                    h.base_label(),
+                    h.files.len(),
+                    plural(h.files.len()),
+                    h.total_lines,
+                )))
+                .child(div().text_color(rgb(FAINT)).child("u: uncommitted only")),
+            ChangeLayer::Uncommitted => line.child(
+                div()
+                    .text_color(rgb(FAINT))
+                    .child(format!("u: show the branch too ({})", h.base_label())),
+            ),
+        };
+    }
+    line.child(div().text_color(rgb(FAINT)).child("g: changes"))
+        .into_any_element()
 }
 
 /// Level 2's bar: what the story touched and what may feel it.
