@@ -170,6 +170,17 @@ impl<C: ChangeStore> Concede<C> {
         self.component_map_of(&map)
     }
 
+    /// The code map and the architecture map from one listing of the repository's files.
+    /// Listing runs git, and on Windows a second `git ls-files` right after reading every
+    /// source took seconds on a real solution (vs ~0.5 s cold), so callers needing both
+    /// should use this. Does file I/O; keep it off the UI thread.
+    pub fn code_and_components(&self) -> Result<(CodeMap, ComponentMap)> {
+        let files = self.vcs.files()?;
+        let code = CodeMap::from_disk(self.vcs.root(), &files);
+        let components = ComponentMap::from_disk(self.vcs.root(), &files, &code);
+        Ok((code, components))
+    }
+
     /// Build the architecture map from a code map already read (so a caller that needs
     /// both reads the sources once). Does file I/O; keep it off the UI thread.
     pub fn component_map_of(&self, map: &CodeMap) -> Result<ComponentMap> {

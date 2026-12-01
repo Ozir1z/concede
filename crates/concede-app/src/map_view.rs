@@ -37,8 +37,9 @@ pub(crate) struct Loaded {
     /// Components, their layout and per-component structure (Level 1). `None` when the
     /// repository has no project files.
     pub(crate) arch: Option<ArchModel>,
-    /// The working tree's change heat, projected onto nodes and components (5a → 5b).
-    pub(crate) heat: ChangeHeat,
+    /// The branch's change heat, projected onto components. `None` until the change set
+    /// has been read (it arrives after the map; see [`load_changes`]).
+    pub(crate) heat: Option<ChangeHeat>,
 }
 
 /// Change heat ready for the view: per component id, in two layers (ADR 0021, 0022).
@@ -141,22 +142,28 @@ pub(crate) fn load_map(root: &Path) -> MapState {
         Ok(concede) => concede,
         Err(error) => return MapState::Failed(format!("Couldn't open the repository: {error}")),
     };
-    let code = match concede.code_map() {
-        Ok(code) => code,
+    let (code, components) = match concede.code_and_components() {
+        Ok(pair) => pair,
         Err(error) => {
             return MapState::Failed(format!("Couldn't read the code structure: {error}"));
         }
     };
-    // A failure to read project files only costs Level 1; the structure still shows.
-    let components = concede.component_map_of(&code).ok();
-    // The branch's change set, projected onto (if we have them) components, plus the
-    // per-file list. A git failure here just means no heat — the map is unaffected.
-    let heat = concede
-        .branch_change_set()
-        .map(|branch| change_heat(branch, components.as_ref()))
-        .unwrap_or_default();
-    let arch = components.and_then(|components| ArchModel::build(&code, components));
-    MapState::Ready(Box::new(Loaded { code, arch, heat }))
+    let arch = ArchModel::build(&code, components);
+    MapState::Ready(Box::new(Loaded {
+        code,
+        arch,
+        heat: None,
+    }))
+}
+
+/// Read the branch's change set (ADR 0022). Separate from [`load_map`] so the map never
+/// waits on git: it's a handful of git calls, and on Windows each costs 100-200 ms just
+/// to start a process. Blocking: run on the background executor. `None` when git fails —
+/// that just means no heat.
+pub(crate) fn load_changes(root: &Path) -> Option<concede_core::BranchChanges> {
+    Concede::discover(root)
+        .and_then(|c| c.branch_change_set())
+        .ok()
 }
 
 /// Lines per file in a change set.
@@ -169,8 +176,9 @@ fn lines_by_file(changes: &concede_core::ChangeSet) -> BTreeMap<RepoPath, u32> {
 }
 
 /// Roll a branch's change set up for the view: both layers' component heat, totals and
-/// the Changes list.
-fn change_heat(
+/// the Changes list. Cheap (a pass over the changed spans), so it can run on the UI thread
+/// when the change set arrives.
+pub(crate) fn change_heat(
     branch: concede_core::BranchChanges,
     components: Option<&concede_core::ComponentMap>,
 ) -> ChangeHeat {

@@ -93,6 +93,9 @@ pub(crate) struct Workspace {
     /// Bumped per Level 4 read, so a slow read that finishes after another one started
     /// is dropped instead of replacing the newer view.
     pub(crate) code_generation: u64,
+    /// The branch's change set, when it arrives before the map is read; projected onto the
+    /// map as soon as both are there.
+    pub(crate) pending_changes: Option<concede_core::BranchChanges>,
     /// Which layers of the change set the map shows (`u`).
     pub(crate) change_layer: map_view::ChangeLayer,
     /// Whether the Changes list overlay is open, and its selection.
@@ -139,6 +142,7 @@ impl Workspace {
             code_from: ZoomLevel::Structure,
             code_hunk: 0,
             code_generation: 0,
+            pending_changes: None,
             change_layer: map_view::ChangeLayer::All,
             changes_open: false,
             changes_selected: 0,
@@ -158,7 +162,7 @@ impl Workspace {
     /// The branch's change heat, once the map is read.
     pub(crate) fn heat(&self) -> Option<&map_view::ChangeHeat> {
         match &self.map {
-            map_view::MapState::Ready(loaded) => Some(&loaded.heat),
+            map_view::MapState::Ready(loaded) => loaded.heat.as_ref(),
             _ => None,
         }
     }

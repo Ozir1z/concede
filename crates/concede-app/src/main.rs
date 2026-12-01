@@ -893,6 +893,9 @@ struct ConcedeRoot {
     /// A Level 4 read queued by a key or click, started at the next render
     /// (`code_level::start_code_load`).
     pending_code: Option<code_level::CodeRequest>,
+    /// Snapshot tokens that need the change set (`changes`, `change=<n>`), held until it
+    /// has been read.
+    snapshot_changes: Option<snapshot::Snapshot>,
 }
 
 impl ConcedeRoot {
@@ -910,6 +913,7 @@ impl ConcedeRoot {
             snapshot: snapshot::Snapshot::from_env(),
             loading_since: Instant::now(),
             pending_code: None,
+            snapshot_changes: None,
         }
     }
 
@@ -921,8 +925,31 @@ impl ConcedeRoot {
     /// closed window doesn't keep the view alive, and `update` fails harmlessly.
     fn start_map_load(&mut self, cx: &mut Context<Self>) {
         self.ws.map = map_view::MapState::Loading;
+        self.ws.pending_changes = None;
         self.loading_since = Instant::now();
         let root = self.ws.root.clone();
+        // The change set reads in parallel and never holds up the map: heat fades in when
+        // it arrives (ADR 0022).
+        let changes_root = root.clone();
+        cx.spawn(async move |this, cx| {
+            let started = Instant::now();
+            let changes = cx
+                .background_executor()
+                .spawn(async move { map_view::load_changes(&changes_root) })
+                .await;
+            if std::env::var_os("CONCEDE_FRAME_TRACE").is_some() {
+                eprintln!(
+                    "concede: change set read in {:.1}ms",
+                    millis(started.elapsed())
+                );
+            }
+            let _ = this.update(cx, |this, cx| {
+                this.ws.pending_changes = changes;
+                this.project_heat();
+                cx.notify();
+            });
+        })
+        .detach();
         cx.spawn(async move |this, cx| {
             let started = Instant::now();
             let map = cx
@@ -966,11 +993,36 @@ impl ConcedeRoot {
                         .unwrap_or_default();
                 }
                 this.apply_snapshot();
+                this.project_heat();
                 this.primed = false;
                 cx.notify();
             });
         })
         .detach();
+    }
+
+    /// Once both the map and the change set are read, project the change set onto the
+    /// map's components (cheap) and apply any snapshot tokens that needed it.
+    fn project_heat(&mut self) {
+        let map_view::MapState::Ready(loaded) = &mut self.ws.map else {
+            return;
+        };
+        let Some(changes) = self.ws.pending_changes.take() else {
+            return;
+        };
+        let components = loaded.arch.as_ref().map(|a| &a.components);
+        loaded.heat = Some(map_view::change_heat(changes, components));
+        self.primed = false;
+        if let Some(snap) = self.snapshot_changes.take() {
+            if let Some(n) = snap.change {
+                self.toggle_changes();
+                self.ws.changes_selected = n;
+                self.changes_open_selected();
+            }
+            if snap.changes {
+                self.toggle_changes();
+            }
+        }
     }
 
     /// Enter (`open`) or `l`/→ (not `open`): one level deeper. They differ only on
@@ -1024,13 +1076,9 @@ impl ConcedeRoot {
         if snap.stories {
             self.ws.view = View::Stories;
         }
-        if let Some(n) = snap.change {
-            self.toggle_changes();
-            self.ws.changes_selected = n;
-            self.changes_open_selected();
-        }
-        if snap.changes {
-            self.toggle_changes();
+        // The Changes tokens need the change set, which may arrive later.
+        if snap.changes || snap.change.is_some() {
+            self.snapshot_changes = Some(snap);
         }
     }
 
