@@ -39,9 +39,10 @@ use concede_core::{
     Story, StoryKey, StoryStatus, WhyRecord,
 };
 use gpui::{
-    App, Bounds, Context, FocusHandle, KeyBinding, KeyDownEvent, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, ScrollHandle, SharedString, TitlebarOptions, Window,
-    WindowBounds, WindowOptions, actions, div, point, prelude::*, px, rgb, size,
+    Animation, AnimationExt, App, Bounds, Context, FocusHandle, KeyBinding, KeyDownEvent,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ScrollHandle, SharedString,
+    TitlebarOptions, Window, WindowBounds, WindowOptions, actions, div, point, prelude::*, px, rgb,
+    size,
 };
 use workspace::{Workspace, ZoomLevel};
 
@@ -868,6 +869,8 @@ struct ConcedeRoot {
     frame_stats: FrameStats,
     /// A state to open into once the map is read (`CONCEDE_SNAPSHOT`), consumed then.
     snapshot: Option<snapshot::Snapshot>,
+    /// When the current map read started, so the loading screen can cycle its lines.
+    loading_since: Instant,
 }
 
 impl ConcedeRoot {
@@ -883,6 +886,7 @@ impl ConcedeRoot {
             primed: false,
             frame_stats: FrameStats::from_env(),
             snapshot: snapshot::Snapshot::from_env(),
+            loading_since: Instant::now(),
         }
     }
 
@@ -894,12 +898,23 @@ impl ConcedeRoot {
     /// closed window doesn't keep the view alive, and `update` fails harmlessly.
     fn start_map_load(&mut self, cx: &mut Context<Self>) {
         self.ws.map = map_view::MapState::Loading;
+        self.loading_since = Instant::now();
         let root = self.ws.root.clone();
         cx.spawn(async move |this, cx| {
             let started = Instant::now();
             let map = cx
                 .background_executor()
-                .spawn(async move { map_view::load_map(&root) })
+                .spawn(async move {
+                    // Dev-only: hold the loading screen so it can be judged (the real read is
+                    // sub-second). `CONCEDE_SLOW_LOAD=ms` sleeps on the background thread only.
+                    if let Some(ms) = std::env::var("CONCEDE_SLOW_LOAD")
+                        .ok()
+                        .and_then(|v| v.parse::<u64>().ok())
+                    {
+                        std::thread::sleep(Duration::from_millis(ms));
+                    }
+                    map_view::load_map(&root)
+                })
                 .await;
             if std::env::var_os("CONCEDE_FRAME_TRACE").is_some() {
                 eprintln!(
@@ -1322,11 +1337,16 @@ impl Render for ConcedeRoot {
             .child(div().flex_1())
             .child(div().text_sm().text_color(rgb(FAINT)).child(hint));
 
-        let level_bar =
-            (self.ws.view == View::Map && self.ws.code.is_none()).then(|| self.level_bar(cx));
+        // The map is still reading: show the loading state, not an empty architecture.
+        let map_loading =
+            self.ws.view == View::Map && matches!(self.ws.map, map_view::MapState::Loading);
+        let level_bar = (self.ws.view == View::Map && self.ws.code.is_none() && !map_loading)
+            .then(|| self.level_bar(cx));
 
         let body = if self.ws.code.is_some() {
             self.code_pane(cx)
+        } else if map_loading {
+            flame_loading((self.loading_since.elapsed().as_secs() / QUIP_SECONDS) as usize)
         } else if self.ws.view == View::Map {
             match self.ws.zoom {
                 ZoomLevel::Portfolio => self.portfolio_pane(cx),
@@ -2120,6 +2140,84 @@ fn centered_message(text: String) -> gpui::AnyElement {
         .p_8()
         .text_color(rgb(MUTED))
         .child(text)
+        .into_any_element()
+}
+
+/// Playful lines for the loading screen; one every [`QUIP_SECONDS`].
+const QUIPS: [&str; 7] = [
+    "Stoking the embers…",
+    "Reading your architecture by firelight…",
+    "Warming up the code map…",
+    "Counting types, one log at a time…",
+    "Fanning the flames of comprehension…",
+    "Tracing dependencies through the smoke…",
+    "Kindling the dependency graph…",
+];
+/// How long each loading line stays before the next.
+const QUIP_SECONDS: u64 = 3;
+
+/// A changed cell's independent flicker: layered, out-of-phase sines so the pixels of the
+/// flame blink on their own rather than pulsing together. `phase` desynchronises each cell.
+fn flicker(delta: f32, phase: f32) -> f32 {
+    use std::f32::consts::TAU;
+    let t = delta + phase;
+    let wave = 0.6 * (t * TAU).sin()
+        + 0.3 * (t * TAU * 2.3 + phase * 4.0).sin()
+        + 0.2 * (t * TAU * 4.7).sin();
+    (0.6 + 0.4 * wave).clamp(0.22, 1.0)
+}
+
+/// The loading state while the map reads in the background: a small pixel flame whose
+/// squares blink independently, over a line that changes every few seconds — so an empty
+/// architecture never looks broken. `quip` is the current line index (from elapsed time).
+fn flame_loading(quip: usize) -> gpui::AnyElement {
+    // A 3-wide flame silhouette: a tip, then a widening body. `true` cells are lit squares,
+    // `false` cells are invisible spacers that keep the grid aligned.
+    const MASK: [[bool; 3]; 3] = [[false, true, false], [true, true, true], [true, true, true]];
+    // Fire gradient by row: red-orange tip → orange → yellow base (hottest at the bottom).
+    const ROW_COLOR: [u32; 3] = [0xe0592a, 0xef8f3c, 0xf4c242];
+    const CELL: f32 = 13.0;
+
+    let mut grid = div().flex().flex_col().gap(px(3.0));
+    for (r, row) in MASK.iter().enumerate() {
+        let mut line = div().flex().gap(px(3.0));
+        for (c, &lit) in row.iter().enumerate() {
+            let cell = div().flex_none().w(px(CELL)).h(px(CELL));
+            line = line.child(if lit {
+                // Spread the phases across the cells so no two blink in step.
+                let phase = (r * 3 + c) as f32 * 0.13;
+                cell.rounded_sm()
+                    .bg(rgb(ROW_COLOR[r]))
+                    .with_animation(
+                        ("flame-cell", r * 3 + c),
+                        Animation::new(Duration::from_millis(950))
+                            .repeat()
+                            .with_max_fps(30.0),
+                        move |el, delta| el.opacity(flicker(delta, phase)),
+                    )
+                    .into_any_element()
+            } else {
+                cell.into_any_element()
+            });
+        }
+        grid = grid.child(line);
+    }
+
+    div()
+        .flex()
+        .flex_1()
+        .w_full()
+        .flex_col()
+        .justify_center()
+        .items_center()
+        .gap_4()
+        .p_8()
+        .child(grid)
+        .child(
+            div()
+                .text_color(rgb(MUTED))
+                .child(QUIPS[quip % QUIPS.len()]),
+        )
         .into_any_element()
 }
 

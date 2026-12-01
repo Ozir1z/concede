@@ -4,9 +4,11 @@ This file is the **current** handoff prompt. It is updated at the end of every s
 committed, so after `git pull` on any machine you can paste everything below the line into
 Claude Code at the repo root and carry on. Older prompts in this folder are history.
 
-*Last updated: 2026-11-30, after a vision round (ADR 0021) and Phase 4 step 5a (the
-change-set core). Next: step 5b — render change heat at every level and rewire the story
-lens onto the core projection (a GUI step; build with the app running). Then live presence.*
+*Last updated: 2026-11-30, mid step 5b. Done this round: Level 1 change heat (tint + its own
+bar line), a big change-set perf fix (one git call, not ~800), and a pixel-flame loading
+screen. Next: step 5b continued — Level 3 tint + Level 4 change spans, then rewire the story
+lens onto the core projection. Then 5c (ripple) and live presence. A GUI step; build with the
+app running.*
 
 ---
 
@@ -71,8 +73,25 @@ by feeding that loop.
     aggregates member → type → namespace) and onto components by file ownership, both
     through the fact seam (`ChangeFacts` is a `FactProvider`; keys `FACT_CHANGED_LINES`,
     `FACT_UNREVIEWED`). `Concede::working_change_set()` builds one from git working-tree vs
-    HEAD (current lines, unreviewed, no story). Unit + end-to-end tested. **Not yet rendered
-    or wired into the app — that's 5b.**
+    HEAD (current lines, unreviewed, no story). Unit + end-to-end tested.
+  - **Step 5b in progress — Level 1 heat done, loading screen, perf fix:**
+    - **Level 1 heat rendered.** `map_view::ChangeHeat` (component + node roll-up) is built
+      on the map's background task from `working_change_set()`; `app/heat.rs` turns a `Heat`
+      into a subtle tint (border = *changed at all*, background intensity = *how much*,
+      sublinear & capped; amber = unreviewed). `arch_view` tints each box when no story lens
+      is active (the lens owns the colour), and the change spine gets its own slim amber line
+      in the Level 1 bar ("N lines changed across M components"). `app/heat.rs` is unit-tested.
+      Went **direct** (not through `Facts`) so the reviewed/unreviewed split survives; the
+      `ChangeFacts` provider stays the seam for extensions/live presence.
+    - **Perf (important):** `ChangeStore::working_tree_changes` gets the whole working tree in
+      one `git diff -U0 HEAD` (parsed per file by `change_store::parse_file_hunks`) plus
+      untracked files read directly — not ~4–5 git spawns per file. eShop load went ~5 s → ~30
+      ms, and it stopped writing a blob into `.git` per file. `working_change_set()` now calls
+      it. Tested in core.
+    - **Loading screen:** `app/main.rs::flame_loading` — a 3-wide pixel flame whose squares
+      blink independently (`AnimationExt`/`with_animation`, out-of-phase sines on opacity) over
+      a line that cycles every 3 s. Shown whenever `MapState::Loading`. `CONCEDE_SLOW_LOAD=ms`
+      (background sleep, dev-only) holds it so the flame can be judged.
 - Vision round (ADR 0021): live presence is pillar 10; Level 1 becomes a *lens* (project /
   domain / layer); the change set is the spine across levels; AI is in-context at every level
   with no mascot; external-tracker (Jira/DevOps) stories via an MCP extension, lean.
@@ -91,29 +110,34 @@ by feeding that loop.
   code) with `target/debug` on PATH, then check `concede stories` / `concede inbox`. Ask
   the user how it went; fix capture problems first. Step 5 needs these stories.
 
-## Next: Phase 4 step 5b — render change heat at every level
+## Next: finish Phase 4 step 5b (Level 1 heat already done — see above)
 
 **This is a GUI step: build it with the app running (the user can launch it) and show a
 screenshot early; the user cares about the first impression.** Show a plan and wait for the
-user's OK before writing code. The core is already done (5a); 5b only renders it and rewires
-the lens. Proposal the user has seen (keep heat subtle to start):
+user's OK before writing code. Keep heat subtle. **Note: snapshots are Linux/KDE only; on the
+user's macOS the user runs the app and reports.** What's left of 5b:
 
-- **Heat as always-on tint, not new boxes.** Changed components/types/members glow in
-  proportion to `FACT_CHANGED_LINES`; **unreviewed** change reads in a distinct hue (amber)
-  from reviewed (cooler). Build `ChangeFacts` from `Concede::working_change_set()` on the
-  background task beside the map; read values through `Facts` (ADR 0017), exactly as the
-  structure overlay does.
-- **Level 1 and Level 3:** tint the boxes/rows that changed; the summary line says
-  "N changed across M components."
-- **Rewire the story lens** (`ArchModel::lens` in `arch_view.rs`, `levels.rs`): it's
-  currently component-level and file-count based — move it onto the core projection so it's
-  line-accurate and works at Level 3 too. Then build a *story-attributed* change set from
-  the full log (map recorded hunks → current lines via the `why`/`linemap` machinery, tag
-  each span with its story + review state) so the lens and heat share one source.
-- **Drill-down:** selecting a hot node already opens its code (Level 4, ADR 0020); highlight
-  the change spans there.
-- Keep it cheap: compute in the background with the map; the canvas already paints arrows
-  from precomputed routes. Anything over 16 ms on the UI thread is a bug.
+- **Level 3 tint (next).** Tint type cards / member rows / namespace headers by **node** heat.
+  `ChangeHeat` already has component heat; add node heat back (it was trimmed from commit 1 to
+  stay clippy-clean — re-add the `nodes: BTreeMap<String, Heat>` field + a `node(id)` accessor,
+  filled from `changes.node_heat(&code)` in `map_view::load_map`). Reuse `heat::heat_bg` /
+  `heat_border` keyed by `MapNode.id`. Add a "N changed" note to the Level 3 breadcrumb.
+- **Level 4 change spans.** `levels::code_view_for` already highlights the zoomed node's lines;
+  also mark the working change set's spans for that file in amber (thread the spans in from
+  `Loaded`). Selecting a hot node already opens its code (ADR 0020).
+- **Rewire the story lens** (own mini-design first; ADR addendum). `ArchModel::lens` in
+  `arch_view.rs` is component-level and **file-count** based — move it onto the core projection
+  so it's line-accurate and works at Level 3. Build a *story-attributed* `ChangeSet` in core:
+  map each story's recorded hunks → current lines via `linemap`/`why`, tag each span with its
+  story + review state. Then heat and lens share one source, and reviewed spans read cool while
+  unreviewed read amber (`heat.rs` already has `WARM`/`COOL`).
+- Keep it cheap: compute in the background with the map. Anything over 16 ms on the UI thread
+  is a bug.
+
+**Heat design already set (don't relitigate):** border = *changed at all*, background
+intensity = *how much* (sublinear, capped ~33%); amber = unreviewed. Tunables live in
+`app/heat.rs` (`MAX_BG_BLEND`, `BORDER_BLEND`, `SATURATION_LINES`). The user liked this. The
+bottom-bar change info is its **own slim line** (not crammed into the structural row).
 
 Then **5c:** ripple heat along edges to dependents and tests at every level (generalise the
 lens's existing ripple).
@@ -168,6 +192,10 @@ expanding the Tests box, Level 3 restyle to match Level 1, keyboard spatial navi
   bounds (used for scroll-into-view in `map_view.rs`; use it for arrows too).
 - Big maps: a frame builds every element; keep element counts bounded (semantic zoom, ADR
   0014). Anything over 16 ms on the UI thread is a bug.
+- Looping animation: `element.with_animation(id, Animation::new(dur).repeat().with_max_fps(n),
+  |el, delta| …)` (blanket `AnimationExt`; `delta` is 0→1). It schedules its own frames, so the
+  whole app re-renders while visible — use it only for transient UI (e.g. the loading flame),
+  not steadily behind the map. `.opacity(f32)` is on `Styled`. See `flame_loading` in main.rs.
 - Never copy code from the Zed editor (GPL-3.0). Build on GPUI only.
 
 ## Working rules (short; full list in CLAUDE.md)

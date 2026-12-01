@@ -179,6 +179,18 @@ Level 3; the home becomes Level 1, Architecture. Reference codebase: eShopOnWeb 
     (`ChangeFacts`); `Concede::working_change_set()` from git working tree vs HEAD.
   - ⏳ 5b (app): render heat at every level (tint, unreviewed distinct), rewire the Level 2
     lens onto the core projection and carry it into Level 3, drill to the diff. GUI step.
+    - ✅ Level 1 heat: `ChangeHeat` (component + node roll-up) built on the map's background
+      task from `working_change_set()`; `heat.rs` tints each box (border = changed, fill
+      intensity = how much, amber = unreviewed); the change spine gets its own slim line in
+      the Level 1 bar. Suppressed under the story lens (the lens owns the colour).
+    - ✅ Perf: `ChangeStore::working_tree_changes` gets the whole working tree in **one**
+      `git diff -U0 HEAD` (+ untracked files read directly) instead of ~4–5 git spawns per
+      file. eShop load dropped from ~5 s to ~30 ms, and it no longer writes a blob per file.
+    - ✅ Loading screen: a pixel flame (squares blink independently) over a line that cycles
+      every 3 s, so an empty architecture never shows while the map reads. `CONCEDE_SLOW_LOAD=ms`
+      holds it for design iteration.
+    - ⏳ Level 3 tint + Level 4 change spans (next), then rewire the story lens onto the core
+      projection (its own mini-design: story → recorded hunks → current lines via `linemap`).
   - ⏳ 5c: ripple heat along edges to dependents and tests.
 - Step 6 — zoom to code (Level 4; read-only template exists)
 
