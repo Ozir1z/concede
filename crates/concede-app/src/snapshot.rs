@@ -6,7 +6,9 @@
 //! - `zoom`: zoom into the selected component (Level 3);
 //! - `stories`: show the story inbox instead of the map;
 //! - `portfolio`: Level 0; `lens` or `lens=<n>`: the Level 2 story lens (on story n);
-//! - `code`: after `zoom`, walk into the first member and open its code (Level 4).
+//! - `code`: after `zoom`, walk into the first member and open its code (Level 4);
+//! - `changes`: open the Changes list; `change=<n>`: open the n-th changed file (from 0)
+//!   at Level 4 with its diff.
 //!
 //! `CONCEDE_WINDOW=<w>x<h>` sets the initial window size. Both are developer aids: they
 //! never change what the app shows unless set.
@@ -20,6 +22,8 @@ pub(crate) struct Snapshot {
     pub(crate) portfolio: bool,
     pub(crate) lens: Option<usize>,
     pub(crate) code: bool,
+    pub(crate) changes: bool,
+    pub(crate) change: Option<usize>,
 }
 
 impl Snapshot {
@@ -40,6 +44,8 @@ impl Snapshot {
                 None if token == "lens" => snap.lens = Some(0),
                 Some(("lens", n)) if n.parse::<usize>().is_ok() => snap.lens = n.parse().ok(),
                 None if token == "code" => snap.code = true,
+                None if token == "changes" => snap.changes = true,
+                Some(("change", n)) if n.parse::<usize>().is_ok() => snap.change = n.parse().ok(),
                 _ => eprintln!("concede: ignoring snapshot token {token:?}"),
             }
         }

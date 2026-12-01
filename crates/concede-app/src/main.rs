@@ -1021,6 +1021,14 @@ impl ConcedeRoot {
         if snap.stories {
             self.ws.view = View::Stories;
         }
+        if let Some(n) = snap.change {
+            self.toggle_changes();
+            self.ws.changes_selected = n;
+            self.changes_open_selected();
+        }
+        if snap.changes {
+            self.toggle_changes();
+        }
     }
 
     /// Reset the per-file scroll handles and the detail scroll when the selection
