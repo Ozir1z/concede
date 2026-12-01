@@ -7,9 +7,11 @@ Claude Code at the repo root and carry on. Older prompts in this folder are hist
 *Last updated: 2026-12-01. Set up and verified on the user's Windows work laptop; first
 hands-on session on a real work solution. Verdict: "feels like an overview of code, not an
 IDE yet." Re-planned (ADR 0022): the rest of 5b/5c is paused for an **"IDE you can work in"**
-phase. **Step A is built** (branch change set, Changes list `g`, inline diff at Level 4 with
-`n`/`p`) and awaits the user's hands-on check; then D (agent from a node), C (real editor),
-B (context panel).*
+phase. **Step A is built and tested on the user's real repos** (branch change set with two
+layers — uncommitted loud, branch quiet, `u` toggles; Changes list `g`; inline diff at
+Level 4 with `n`/`p`), plus a load-time fix (15 s → ~1.7 s). Next: chat with the user about
+it, then fit-to-window, then D (agent from a node, starting with a **fake agent** the user
+asked for — scripted edits through the real capture path, no tokens), C, B.*
 
 ---
 
@@ -122,6 +124,11 @@ Order A → D → C → B (user may swap C ahead of D). See ADR 0022 for each st
   fallback uncommitted-vs-HEAD on the default branch. Level 4 shows added/changed lines in
   the gutter and removed lines as ghost rows; a Changes list opens each changed file.
 - **D.** Agent from a node: in-context prompt → Claude Code headless → live heat + capture.
+  **Start with a fake agent** (user's request, 2026-12-01): `concede fake-agent <scenario>`
+  edits files in a scratch repo at a human pace and records decisions through the same
+  capture path as Claude Code, so the whole flow (agent starts → edits land live → story in
+  the log → review) can be exercised without spending tokens. Real Claude Code then slots in
+  behind the same interface.
 - **C.** Real editor at Level 4 (selection, undo/redo, tree-sitter highlighting, save).
 - **B.** Context panel: zoom path as an expandable outline + Changes list.
 
@@ -188,7 +195,10 @@ expanding the Tests box, Level 3 restyle to match Level 1, keyboard spatial navi
     MCP config. The reference codebase.
   - `examples/try-it.sh`: the small C# sample in `scratch/sample`.
 - **Run:** `cargo run -p concede-app -- <repo>`; `CONCEDE_FRAME_TRACE=1` logs frame build
-  times and the map read time.
+  times and the map / change-set read times.
+- **Screenshots on Windows:** `./examples/snapshot.ps1 <repo> scratch/shot.png "<tokens>"`
+  (captures only the Concede window; tokens as `snapshot.rs`, plus `changes`, `change=<n>`).
+  Use it to check UI work yourself before handing it to the user.
 - **Design iteration (Linux/KDE):** `examples/setup-shapes.py` makes `scratch/shapes/{tiny,
   tangled,enterprise}`; `examples/snapshot.sh <repo> <out.png> "<tokens>" [WxH]` screenshots
   the app in a state (`select=Web zoom`, `lens=1`, `portfolio`, `code`) inside a private

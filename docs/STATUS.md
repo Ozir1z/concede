@@ -208,6 +208,20 @@ you can get to work." Order:
     Changes list (`g`, `changes.rs`, grouped by component); Level 4 (`code_level.rs`) draws
     the diff inline (amber gutter for added/changed, ghost rows for removed), `n`/`p` step
     through changes, read on a background task; Esc returns to where Level 4 was opened.
+  - Tested by Claude on the user's real solutions (Windows screenshots via
+    `examples/snapshot.ps1`). Findings, all fixed:
+    - **Two layers.** On a branch 214 files ahead of master, 6 uncommitted files were lost.
+      Now uncommitted work is loud and branch commits quiet (same amber, a third of the
+      tint), `u` toggles "uncommitted only", the Changes list has an Uncommitted section
+      first, Level 4 marks uncommitted lines loud. `BranchChanges` carries `uncommitted`
+      and `head`.
+    - **Load time 15 s → ~1.7 s** on a 2,700-file solution: skip generated code (Roslyn
+      convention; 261 EF migration designers were ~10 s), parallel parse with an in-order
+      merge (byte-identical), one file listing for structure + components, and the map no
+      longer waits for git (heat fades in; each git spawn is 100–200 ms on this laptop).
+    - Readable secondary text on tinted boxes.
+  - Still open: Level 1 doesn't fit 39 projects, so the box with uncommitted work can sit
+    off screen (fit-to-window); the change set still takes 2–6 s in-app on Windows.
 - **D.** Run an agent from a node: in-context prompt → Claude Code headless → live heat and
   decision-log capture (live presence v1).
 - **C.** A real editor at Level 4: selection, undo/redo, tree-sitter highlighting, save.
