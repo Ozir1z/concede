@@ -4,11 +4,11 @@ This file is the **current** handoff prompt. It is updated at the end of every s
 committed, so after `git pull` on any machine you can paste everything below the line into
 Claude Code at the repo root and carry on. Older prompts in this folder are history.
 
-*Last updated: 2026-11-30, mid step 5b. Done this round: Level 1 change heat (tint + its own
-bar line), a big change-set perf fix (one git call, not ~800), and a pixel-flame loading
-screen. Next: step 5b continued — Level 3 tint + Level 4 change spans, then rewire the story
-lens onto the core projection. Then 5c (ripple) and live presence. A GUI step; build with the
-app running.*
+*Last updated: 2026-12-01. Set up and verified on the user's Windows work laptop; first
+hands-on session on a real work solution. Verdict: "feels like an overview of code, not an
+IDE yet." Re-planned (ADR 0022): the rest of 5b/5c is paused for an **"IDE you can work in"**
+phase — A (branch change set + inline diff + Changes list, next; plan awaiting the user's
+OK), then D (agent from a node), C (real editor), B (context panel).*
 
 ---
 
@@ -99,18 +99,31 @@ by feeding that loop.
 
 ## Open items from the user
 
-- **Hands-on check of the zoom path** (user): `CONCEDE_FIXTURES=1 cargo run -p
-  concede-app -- scratch/eshop`. Esc → portfolio, Enter → architecture, `s` → story lens,
-  Enter → structure, Enter on a class or member → code; click the level bar to jump, and
-  try the mouse (double-click, canvas click, back button), which the snapshot session
-  can't drive. Ask what they think before polishing.
+- **Hands-on check: done 2026-12-01** on a real 9-project work solution (Windows). Liked the
+  map; wants it to feel like an IDE: see branch changes and diffs, select/edit code at
+  Level 4, keep context while zooming, launch agents. → ADR 0022.
+- **The user's real repos** live in `C:\dev` on the Windows laptop (their employer's .NET
+  solutions). Browsing in place is fine (the app only reads); agent sessions go on clones in
+  `scratch/` or a branch with `.concede/` in `.git/info/exclude`.
 - **Real agent stories on eShopOnWeb** (user runs these; not done yet as of 2026-11-30,
   `scratch/eshop` on the Linux box was freshly recreated for it): run 2–3 Claude Code
   sessions in `scratch/eshop` (e.g. order cancellation; stock per catalog item; a discount
   code) with `target/debug` on PATH, then check `concede stories` / `concede inbox`. Ask
   the user how it went; fix capture problems first. Step 5 needs these stories.
 
-## Next: finish Phase 4 step 5b (Level 1 heat already done — see above)
+## Next: "IDE you can work in" (ADR 0022), step A first
+
+Order A → D → C → B (user may swap C ahead of D). See ADR 0022 for each step.
+
+- **A. Branch change set + inline diff + Changes list.** Default heat = merge-base with the
+  default branch (`origin/HEAD`, else `main`/`master`) to the working tree, one `git diff`;
+  fallback uncommitted-vs-HEAD on the default branch. Level 4 shows added/changed lines in
+  the gutter and removed lines as ghost rows; a Changes list opens each changed file.
+- **D.** Agent from a node: in-context prompt → Claude Code headless → live heat + capture.
+- **C.** Real editor at Level 4 (selection, undo/redo, tree-sitter highlighting, save).
+- **B.** Context panel: zoom path as an expandable outline + Changes list.
+
+## Paused: rest of Phase 4 step 5b (Level 1 heat already done — see above)
 
 **This is a GUI step: build it with the app running (the user can launch it) and show a
 screenshot early; the user cares about the first impression.** Show a plan and wait for the
@@ -163,6 +176,9 @@ expanding the Tests box, Level 3 restyle to match Level 1, keyboard spatial navi
 - **Toolchain:** rustup, pinned by `rust-toolchain.toml`. If the Bash tool can't find
   `cargo`, prefix commands with `export PATH=$HOME/.cargo/bin:$PATH` (it runs a non-login
   shell).
+- **Windows:** Visual Studio (or Build Tools) with the "Desktop development with C++"
+  workload (MSVC + Windows SDK), then `winget install Rustlang.Rustup`. In PowerShell set env
+  vars with `$env:CONCEDE_FIXTURES=1; cargo run ...`. First build ~10 min.
 - **macOS:** the GPUI app needs Apple's Metal Toolchain. **Linux:** GPUI's system libraries
   (apt list in `.github/workflows/ci.yml`).
 - **Test data** (`scratch/` is git-ignored, so recreate it):

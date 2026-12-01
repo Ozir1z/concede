@@ -192,7 +192,22 @@ Level 3; the home becomes Level 1, Architecture. Reference codebase: eShopOnWeb 
     - ⏳ Level 3 tint + Level 4 change spans (next), then rewire the story lens onto the core
       projection (its own mini-design: story → recorded hunks → current lines via `linemap`).
   - ⏳ 5c: ripple heat along edges to dependents and tests.
+  - ⏸ The rest of 5b and 5c are paused for the "IDE you can work in" phase (ADR 0022).
 - Step 6 — zoom to code (Level 4; read-only template exists)
+
+**"IDE you can work in" phase (ADR 0022, 2026-12-01)** — after the first hands-on session
+on a real work solution (Windows): "it feels like an overview of code; it needs to feel like
+you can get to work." Order:
+
+- ⏳ **A.** Branch change set (merge-base with the default branch + uncommitted) as the
+  default heat, inline diff at Level 4, a Changes list. (next)
+- **D.** Run an agent from a node: in-context prompt → Claude Code headless → live heat and
+  decision-log capture (live presence v1).
+- **C.** A real editor at Level 4: selection, undo/redo, tree-sitter highlighting, save.
+- **B.** Context panel: the zoom path as an expandable outline + the Changes list.
+
+Windows verified 2026-12-01: build, tests, clippy and fmt pass with VS 2026 + "Desktop
+development with C++" and rustup.
 
 **Vision round (ADR 0021, 2026-11-30):** the thesis is agency + visual + real time + no
 context switch. New: **live presence** (pillar 10 — a model's work on the map in real time
