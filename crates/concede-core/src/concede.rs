@@ -6,8 +6,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path};
 
-use crate::change_set::{ChangeSet, ChangeSpan};
-use crate::change_store::ChangeStore;
+use crate::change_set::{BranchChanges, ChangeBase, ChangeSet, ChangeSpan};
+use crate::change_store::{ChangeStore, DiffHunk};
 use crate::code_map::CodeMap;
 use crate::components::ComponentMap;
 use crate::error::{Error, Result};
@@ -182,9 +182,32 @@ impl<C: ChangeStore> Concede<C> {
     /// story and count as unreviewed; story-attributed change sets come from the log.
     /// Does file I/O and runs git; keep it off the UI thread.
     pub fn working_change_set(&self) -> Result<ChangeSet> {
-        let head = self.vcs.head()?;
+        self.change_set_since(self.vcs.head()?.as_ref())
+    }
+
+    /// The branch's change set (ADR 0022): everything since the branch left the default
+    /// branch plus uncommitted edits, in one diff against the merge-base. On the default
+    /// branch, or with no base found, it falls back to uncommitted-versus-HEAD. What a pull
+    /// request would show, and the default heat. Runs git; keep it off the UI thread.
+    pub fn branch_change_set(&self) -> Result<BranchChanges> {
+        let base = match self.vcs.branch_base()? {
+            Some(branch) => ChangeBase::Branch(branch),
+            None => ChangeBase::Head(self.vcs.head()?),
+        };
+        let changes = self.change_set_since(base.commit())?;
+        Ok(BranchChanges { base, changes })
+    }
+
+    /// One file's diff against a change set's base, with removed text, for drawing the
+    /// diff inline at Level 4. Runs git; keep it off the UI thread.
+    pub fn file_diff(&self, base: &ChangeBase, path: &RepoPath) -> Result<Vec<DiffHunk>> {
+        self.vcs.file_diff(base.commit(), path)
+    }
+
+    /// Working-tree changes versus `base` as unreviewed, story-less spans.
+    fn change_set_since(&self, base: Option<&CommitId>) -> Result<ChangeSet> {
         let mut spans = Vec::new();
-        for (path, hunks) in self.vcs.working_tree_changes(head.as_ref())? {
+        for (path, hunks) in self.vcs.working_tree_changes(base)? {
             for hunk in hunks {
                 spans.push(ChangeSpan {
                     path: path.clone(),
@@ -650,6 +673,43 @@ mod tests {
         );
         // Working-tree edits carry no story and are unreviewed.
         assert!(cs.spans.iter().all(|s| !s.reviewed && s.story.is_none()));
+    }
+
+    #[test]
+    fn branch_change_set_falls_back_on_main_and_spans_the_branch_elsewhere() {
+        let (repo, concede) = setup();
+        // On main: uncommitted versus HEAD, and nothing yet.
+        let on_main = concede.branch_change_set().unwrap();
+        assert!(matches!(on_main.base, ChangeBase::Head(Some(_))));
+        assert!(on_main.changes.spans.is_empty());
+
+        repo.git(&["checkout", "-q", "-b", "feature"]);
+        repo.write("src/Order.cs", &replace_line(&lines(30), 5, "committed()"));
+        repo.commit_all("branch work");
+        repo.write(
+            "src/Order.cs",
+            &replace_line(&replace_line(&lines(30), 5, "committed()"), 20, "pending()"),
+        );
+        let branch = concede.branch_change_set().unwrap();
+        assert!(matches!(&branch.base, ChangeBase::Branch(b) if b.base_name == "main"));
+        let touches = |line: u32| {
+            branch
+                .changes
+                .spans
+                .iter()
+                .any(|s| s.lines.start <= line && s.lines.end >= line)
+        };
+        assert!(touches(5), "the committed change counts");
+        assert!(touches(20), "the uncommitted change counts");
+
+        let diff = concede
+            .file_diff(&branch.base, &RepoPath::new("src/Order.cs").unwrap())
+            .unwrap();
+        let removed: Vec<&str> = diff
+            .iter()
+            .flat_map(|h| h.removed.iter().map(String::as_str))
+            .collect();
+        assert_eq!(removed, vec!["line 5", "line 20"]);
     }
 
     #[test]

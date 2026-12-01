@@ -7,7 +7,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::OnceLock;
 
-use crate::change_store::{ChangeStore, parse_file_hunks, parse_hunk_headers};
+use crate::change_store::{
+    BranchBase, ChangeStore, DiffHunk, parse_diff_hunks, parse_file_hunks, parse_hunk_headers,
+};
 use crate::error::{Error, Result};
 use crate::model::{BlobId, CommitId, Hunk, RepoPath};
 
@@ -181,6 +183,98 @@ impl ChangeStore for GitCli {
             new.as_str(),
         ])?;
         Ok(parse_hunk_headers(&out))
+    }
+
+    /// The default branch is the first that exists of `origin/HEAD`'s target, `origin/main`,
+    /// `origin/master`, `main`, `master`. A remote-tracking ref comes first because the local
+    /// `main` is often stale; on a local `main` with unpushed commits the base is
+    /// `origin/main`, so those commits count as the branch's work.
+    fn branch_base(&self) -> Result<Option<BranchBase>> {
+        let Some(head) = self.head()? else {
+            return Ok(None);
+        };
+        let branch = self
+            .git_ok(["symbolic-ref", "--quiet", "--short", "HEAD"])?
+            .filter(|b| !b.is_empty());
+        let mut candidates: Vec<String> = Vec::new();
+        if let Some(target) = self.git_ok([
+            "symbolic-ref",
+            "--quiet",
+            "--short",
+            "refs/remotes/origin/HEAD",
+        ])? {
+            candidates.push(target);
+        }
+        candidates.extend(["origin/main", "origin/master", "main", "master"].map(String::from));
+        for name in candidates {
+            let spec = format!("{name}^{{commit}}");
+            if self
+                .git_ok(["rev-parse", "--verify", "--quiet", spec.as_str()])?
+                .is_none()
+            {
+                continue;
+            }
+            // No merge-base means unrelated histories: there is no branch to speak of.
+            let Some(base) = self.git_ok(["merge-base", "HEAD", name.as_str()])? else {
+                return Ok(None);
+            };
+            let commit: CommitId = parse_object_id(&base)?;
+            // HEAD is the default branch's tip or behind it: nothing of its own.
+            if commit == head {
+                return Ok(None);
+            }
+            return Ok(Some(BranchBase {
+                branch,
+                base_name: name,
+                commit,
+            }));
+        }
+        Ok(None)
+    }
+
+    /// One `git diff -U0` for the file. An untracked file (or one missing from `base`)
+    /// doesn't show in `git diff`, so it is read directly and reported as wholly added.
+    fn file_diff(&self, base: Option<&CommitId>, path: &RepoPath) -> Result<Vec<DiffHunk>> {
+        let hunks = match base {
+            Some(commit) => parse_diff_hunks(&self.git([
+                "diff",
+                "-U0",
+                "--no-color",
+                "--no-ext-diff",
+                "--no-textconv",
+                commit.as_str(),
+                "--",
+                path.as_str(),
+            ])?),
+            None => Vec::new(),
+        };
+        if !hunks.is_empty() {
+            return Ok(hunks);
+        }
+        let in_base = match base {
+            Some(commit) => self.blob_at(commit, path)?.is_some(),
+            None => false,
+        };
+        if in_base {
+            return Ok(hunks); // unchanged
+        }
+        let Ok(content) = std::fs::read_to_string(self.root.join(path.as_str())) else {
+            return Ok(hunks);
+        };
+        let lines = content.lines().count() as u32;
+        Ok(if lines == 0 {
+            Vec::new()
+        } else {
+            vec![DiffHunk {
+                hunk: Hunk {
+                    old_start: 0,
+                    old_lines: 0,
+                    new_start: 1,
+                    new_lines: lines,
+                },
+                removed: Vec::new(),
+            }]
+        })
     }
 
     /// The whole working tree versus `base` in one `git diff`, plus untracked files read
@@ -456,6 +550,89 @@ pub(crate) mod tests {
         // The untracked file is wholly added.
         let new_hunks = find("src/New.cs").expect("New.cs is untracked");
         assert_eq!(new_hunks[0].new_side(), LineRange::new(1, 3).unwrap());
+    }
+
+    #[test]
+    fn branch_base_is_the_merge_base_with_the_default_branch() {
+        let repo = TestRepo::new();
+        let git = repo.store();
+        assert_eq!(git.branch_base().unwrap(), None, "no commits yet");
+        repo.write("a.txt", &lines(5));
+        let base = repo.commit_all("base");
+        // On main itself there is no branch of its own.
+        assert_eq!(git.branch_base().unwrap(), None);
+
+        repo.git(&["checkout", "-q", "-b", "feature/x"]);
+        repo.write("a.txt", &lines(6));
+        repo.commit_all("feature work");
+        // main moves on after the branch split off; the base stays at the split.
+        repo.git(&["checkout", "-q", "main"]);
+        repo.write("b.txt", "x\n");
+        repo.commit_all("main moves on");
+        repo.git(&["checkout", "-q", "feature/x"]);
+
+        let found = git
+            .branch_base()
+            .unwrap()
+            .expect("feature branch has a base");
+        assert_eq!(found.commit, base);
+        assert_eq!(found.base_name, "main");
+        assert_eq!(found.branch.as_deref(), Some("feature/x"));
+    }
+
+    #[test]
+    fn branch_changes_include_commits_and_uncommitted_edits() {
+        let repo = TestRepo::new();
+        repo.write("src/A.cs", &lines(10));
+        repo.write("src/B.cs", &lines(10));
+        repo.commit_all("base");
+        repo.git(&["checkout", "-q", "-b", "feature"]);
+        // Committed on the branch: A line 3. Uncommitted: B line 7, and a new file.
+        repo.write("src/A.cs", &lines(10).replace("line 3\n", "changed\n"));
+        repo.commit_all("branch commit");
+        repo.write("src/B.cs", &lines(10).replace("line 7\n", "edited\n"));
+        repo.write("src/C.cs", "new\n");
+        let git = repo.store();
+        let base = git.branch_base().unwrap().unwrap();
+        let files: Vec<String> = git
+            .working_tree_changes(Some(&base.commit))
+            .unwrap()
+            .into_iter()
+            .map(|(p, _)| p.to_string())
+            .collect();
+        assert_eq!(files, vec!["src/A.cs", "src/B.cs", "src/C.cs"]);
+    }
+
+    #[test]
+    fn file_diff_has_removed_text_and_treats_new_files_as_added() {
+        let repo = TestRepo::new();
+        repo.write("src/A.cs", &lines(6));
+        let base = repo.commit_all("base");
+        repo.write(
+            "src/A.cs",
+            "line 1\nline 2\nline three\nline 4\nline 6\nline 7\n",
+        );
+        repo.write("src/New.cs", "a\nb\n");
+        let git = repo.store();
+
+        let diff = git.file_diff(Some(&base), &p("src/A.cs")).unwrap();
+        let removed: Vec<&str> = diff
+            .iter()
+            .flat_map(|h| h.removed.iter().map(String::as_str))
+            .collect();
+        assert_eq!(removed, vec!["line 3", "line 5"]);
+
+        let added = git.file_diff(Some(&base), &p("src/New.cs")).unwrap();
+        assert_eq!(added.len(), 1);
+        assert_eq!((added[0].hunk.new_start, added[0].hunk.new_lines), (1, 2));
+        // An unchanged file has no diff.
+        repo.commit_all("all in");
+        let head = git.head().unwrap().unwrap();
+        assert!(
+            git.file_diff(Some(&head), &p("src/A.cs"))
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]

@@ -31,9 +31,10 @@ pub mod store;
 mod validate;
 
 pub use change_set::{
-    ChangeFacts, ChangeSet, ChangeSpan, FACT_CHANGED_LINES, FACT_UNREVIEWED, Heat,
+    BranchChanges, ChangeBase, ChangeFacts, ChangeSet, ChangeSpan, FACT_CHANGED_LINES,
+    FACT_UNREVIEWED, Heat,
 };
-pub use change_store::ChangeStore;
+pub use change_store::{BranchBase, ChangeStore, DiffHunk};
 pub use code_map::{CodeMap, Edge, Language, Location, MapNode, MapProblem, MapStep, NodeKind};
 pub use components::{Component, ComponentEdge, ComponentMap, DepStatus};
 pub use concede::{

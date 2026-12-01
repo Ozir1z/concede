@@ -9,6 +9,26 @@ use std::path::Path;
 use crate::error::Result;
 use crate::model::{BlobId, CommitId, Hunk, RepoPath};
 
+/// Where the current branch split off the repository's default branch (ADR 0022).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BranchBase {
+    /// The current branch, or `None` when HEAD is detached.
+    pub branch: Option<String>,
+    /// The default branch compared against, as git names it (`origin/main`, `main`).
+    pub base_name: String,
+    /// The merge-base of HEAD and `base_name`: where the branch's own work starts.
+    pub commit: CommitId,
+}
+
+/// One hunk of a file's diff, with the text of the lines it removed, so the diff can be
+/// drawn inline (added lines are read from the current file).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiffHunk {
+    pub hunk: Hunk,
+    /// The removed lines' text, in order, without line endings.
+    pub removed: Vec<String>,
+}
+
 /// What `concede-core` needs from a version-control system.
 ///
 /// Methods are synchronous and may spawn processes or do I/O: call them from the CLI
@@ -74,6 +94,64 @@ pub trait ChangeStore {
         }
         Ok(changes)
     }
+
+    /// Where the current branch split off the default branch, or `None` when HEAD *is* the
+    /// default branch's tip (or behind it), no default branch is found, or the backend
+    /// doesn't know branches. The default knows none.
+    fn branch_base(&self) -> Result<Option<BranchBase>> {
+        Ok(None)
+    }
+
+    /// One file's diff from `base` (an empty file when `None`) to the working tree, with
+    /// removed text. The default has no removed text; `GitCli` fills it in.
+    fn file_diff(&self, base: Option<&CommitId>, path: &RepoPath) -> Result<Vec<DiffHunk>> {
+        Ok(self
+            .changed_hunks(base, path)?
+            .into_iter()
+            .map(|hunk| DiffHunk {
+                hunk,
+                removed: Vec::new(),
+            })
+            .collect())
+    }
+}
+
+/// Parse a single-file unified diff (as from `git diff -U0 -- <path>`) into hunks with
+/// their removed lines' text. Each header announces how many `-` and `+` lines follow, so
+/// exactly that many are consumed as content: a removed line that itself starts with
+/// `@@ ` or `--- ` is never mistaken for a header. A trailing `\r` (CRLF files) is dropped.
+pub fn parse_diff_hunks(diff: &str) -> Vec<DiffHunk> {
+    let mut hunks: Vec<DiffHunk> = Vec::new();
+    let (mut old_left, mut new_left) = (0u32, 0u32);
+    for line in diff.lines() {
+        if old_left > 0 || new_left > 0 {
+            if let Some(text) = line.strip_prefix('-') {
+                old_left = old_left.saturating_sub(1);
+                if let Some(h) = hunks.last_mut() {
+                    h.removed
+                        .push(text.strip_suffix('\r').unwrap_or(text).to_owned());
+                }
+                continue;
+            }
+            if line.starts_with('+') {
+                new_left = new_left.saturating_sub(1);
+                continue;
+            }
+            if line.starts_with('\\') {
+                continue; // "\ No newline at end of file"
+            }
+            // Anything else means the counts were off; resynchronise on headers.
+            (old_left, new_left) = (0, 0);
+        }
+        if let Some(hunk) = parse_hunk_header(line) {
+            (old_left, new_left) = (hunk.old_lines, hunk.new_lines);
+            hunks.push(DiffHunk {
+                hunk,
+                removed: Vec::new(),
+            });
+        }
+    }
+    hunks
 }
 
 /// Parse the hunk headers of a unified diff (`@@ -a,b +c,d @@`). Counts default to 1
@@ -253,5 +331,35 @@ diff --git a/x b/x
         assert_eq!(files.len(), 1);
         assert_eq!(files[0].0, "x");
         assert_eq!(files[0].1.len(), 1);
+    }
+
+    #[test]
+    fn diff_hunks_carry_removed_text() {
+        // A change, a pure deletion whose removed line looks like a header, a pure
+        // addition, and CRLF content.
+        let diff = "\
+diff --git a/x b/x
+index 1..2 100644
+--- a/x
++++ b/x
+@@ -2 +2 @@ fn a()
+-old two\r
++new two\r
+@@ -5,2 +4,0 @@
+-@@ -1 +1 @@
+--- not a header
+@@ -9,0 +8,2 @@
++added one
++added two
+\\ No newline at end of file
+";
+        let hunks = parse_diff_hunks(diff);
+        assert_eq!(hunks.len(), 3);
+        assert_eq!(hunks[0].removed, vec!["old two"]);
+        assert_eq!(hunks[0].hunk.new_start, 2);
+        assert_eq!(hunks[1].removed, vec!["@@ -1 +1 @@", "-- not a header"]);
+        assert_eq!(hunks[1].hunk.new_lines, 0);
+        assert!(hunks[2].removed.is_empty());
+        assert_eq!((hunks[2].hunk.new_start, hunks[2].hunk.new_lines), (8, 2));
     }
 }

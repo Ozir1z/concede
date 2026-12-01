@@ -13,10 +13,11 @@
 
 use std::collections::BTreeMap;
 
+use crate::change_store::BranchBase;
 use crate::code_map::CodeMap;
 use crate::components::ComponentMap;
 use crate::facts::{Fact, FactProvider};
-use crate::model::{LineRange, RepoPath};
+use crate::model::{CommitId, LineRange, RepoPath};
 
 /// Changed lines in one file, optionally attributed to a story and a review state.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -35,6 +36,34 @@ pub struct ChangeSpan {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ChangeSet {
     pub spans: Vec<ChangeSpan>,
+}
+
+/// What a change set is measured against (ADR 0022).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ChangeBase {
+    /// The branch's own work: everything since it left the default branch, plus
+    /// uncommitted edits.
+    Branch(BranchBase),
+    /// Uncommitted edits versus HEAD (on the default branch, or when no base was found).
+    /// `None` before the first commit.
+    Head(Option<CommitId>),
+}
+
+impl ChangeBase {
+    /// The commit the working tree is diffed against.
+    pub fn commit(&self) -> Option<&CommitId> {
+        match self {
+            ChangeBase::Branch(b) => Some(&b.commit),
+            ChangeBase::Head(head) => head.as_ref(),
+        }
+    }
+}
+
+/// A change set and what it's measured against.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BranchChanges {
+    pub base: ChangeBase,
+    pub changes: ChangeSet,
 }
 
 /// How a change set touches one node (or component): changed lines, and whether any of the
