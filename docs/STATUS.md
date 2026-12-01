@@ -199,8 +199,15 @@ Level 3; the home becomes Level 1, Architecture. Reference codebase: eShopOnWeb 
 on a real work solution (Windows): "it feels like an overview of code; it needs to feel like
 you can get to work." Order:
 
-- ⏳ **A.** Branch change set (merge-base with the default branch + uncommitted) as the
-  default heat, inline diff at Level 4, a Changes list. (next)
+- ⏳ **A.** Built, awaiting the user's hands-on check on Windows:
+  - Core: `ChangeStore::branch_base` (merge-base with `origin/HEAD`'s target, else
+    `origin/main`, `origin/master`, `main`, `master`), `Concede::branch_change_set` →
+    `BranchChanges { base: ChangeBase, changes }`, `Concede::file_diff` (hunks + removed text,
+    `parse_diff_hunks`). Tested with temp repos (branch off main, commit, edit).
+  - App: Level 1 heat from the branch; the bar's change line names the base and opens the
+    Changes list (`g`, `changes.rs`, grouped by component); Level 4 (`code_level.rs`) draws
+    the diff inline (amber gutter for added/changed, ghost rows for removed), `n`/`p` step
+    through changes, read on a background task; Esc returns to where Level 4 was opened.
 - **D.** Run an agent from a node: in-context prompt → Claude Code headless → live heat and
   decision-log capture (live presence v1).
 - **C.** A real editor at Level 4: selection, undo/redo, tree-sitter highlighting, save.

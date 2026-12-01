@@ -7,8 +7,9 @@ Claude Code at the repo root and carry on. Older prompts in this folder are hist
 *Last updated: 2026-12-01. Set up and verified on the user's Windows work laptop; first
 hands-on session on a real work solution. Verdict: "feels like an overview of code, not an
 IDE yet." Re-planned (ADR 0022): the rest of 5b/5c is paused for an **"IDE you can work in"**
-phase — A (branch change set + inline diff + Changes list, next; plan awaiting the user's
-OK), then D (agent from a node), C (real editor), B (context panel).*
+phase. **Step A is built** (branch change set, Changes list `g`, inline diff at Level 4 with
+`n`/`p`) and awaits the user's hands-on check; then D (agent from a node), C (real editor),
+B (context panel).*
 
 ---
 
@@ -115,7 +116,8 @@ by feeding that loop.
 
 Order A → D → C → B (user may swap C ahead of D). See ADR 0022 for each step.
 
-- **A. Branch change set + inline diff + Changes list.** Default heat = merge-base with the
+- **A. Branch change set + inline diff + Changes list — built (commits b8f764c, 6969206),
+  awaiting the user's check.** Ask how it feels on their repos before planning D. Default heat = merge-base with the
   default branch (`origin/HEAD`, else `main`/`master`) to the working tree, one `git diff`;
   fallback uncommitted-vs-HEAD on the default branch. Level 4 shows added/changed lines in
   the gutter and removed lines as ghost rows; a Changes list opens each changed file.
