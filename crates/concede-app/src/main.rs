@@ -23,6 +23,7 @@
 //!   `v` toggles to the story inbox and back. See ADR 0014 and `map_view`.
 
 mod arch_view;
+mod heat;
 mod levels;
 mod map_view;
 mod snapshot;

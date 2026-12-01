@@ -7,7 +7,7 @@
 //! underneath them from the same coordinates (no element-bounds round-trip).
 
 use concede_core::{
-    CodeMap, ComponentMap, DepStatus, Layout, LayoutNode, LayoutOptions, Route, layout_with,
+    CodeMap, ComponentMap, DepStatus, Heat, Layout, LayoutNode, LayoutOptions, Route, layout_with,
     redundant_edges, route_edges,
 };
 use gpui::{
@@ -15,7 +15,9 @@ use gpui::{
     px, rgb,
 };
 
+use crate::heat;
 use crate::levels::{LENS, LENS_BG, LensStory, RIPPLE};
+use crate::map_view::ChangeHeat;
 use crate::workspace::ZoomLevel;
 use crate::{
     ACCENT, ConcedeRoot, DIVIDER, FAINT, MUTED, PANEL, ROW_HOVER, TEXT, centered_message,
@@ -330,6 +332,24 @@ impl ArchModel {
             }
         }
         Lens { touched, ripple }
+    }
+
+    /// The change heat of box `i`: the sum over the components it stands for (one, except
+    /// the tests group). `None` when none of them changed.
+    fn box_heat(&self, i: usize, heat: &ChangeHeat) -> Option<Heat> {
+        let mut acc: Option<Heat> = None;
+        for &m in &self.nodes[i].members {
+            if let Some(part) = heat.component(&self.components.components[m].id) {
+                acc = Some(match acc {
+                    None => part,
+                    Some(a) => Heat {
+                        changed_lines: a.changed_lines + part.changed_lines,
+                        unreviewed: a.unreviewed || part.unreviewed,
+                    },
+                });
+            }
+        }
+        acc
     }
 
     /// Edges out of node `i`.
@@ -786,6 +806,9 @@ impl ConcedeRoot {
             })
             .unwrap_or_default();
 
+        // Change heat tints the boxes when no story lens is active (the lens owns the
+        // colour then). All working-tree change is unreviewed, so it reads amber.
+        let heat = lens.is_none().then(|| self.ws.heat()).flatten();
         let boxes = arch.order.iter().enumerate().filter_map(|(pos, &index)| {
             let node = &arch.nodes[index];
             let placed = arch.layout.get(&node.id)?;
@@ -793,6 +816,7 @@ impl ConcedeRoot {
             let related = neighbours.contains(&index);
             let touched = lens.as_ref().map_or(0, |l| l.touched[index]);
             let ripple = lens.as_ref().is_some_and(|l| l.ripple[index]);
+            let hot = heat.and_then(|h| arch.box_heat(index, h));
             let lit = match &lens {
                 Some(_) => touched > 0 || ripple,
                 None => selected.is_none() || is_selected || related,
@@ -848,14 +872,21 @@ impl ConcedeRoot {
                     .justify_center()
                     .px_3()
                     .rounded_md()
-                    .bg(rgb(if touched > 0 {
-                        LENS_BG
-                    } else if is_selected || related {
-                        BOX_ACTIVE
-                    } else if node.group {
-                        GROUP_BG
-                    } else {
-                        PANEL
+                    .bg(rgb({
+                        let base = if is_selected || related {
+                            BOX_ACTIVE
+                        } else if node.group {
+                            GROUP_BG
+                        } else {
+                            PANEL
+                        };
+                        if touched > 0 {
+                            LENS_BG
+                        } else if let Some(h) = hot {
+                            heat::heat_bg(base, h)
+                        } else {
+                            base
+                        }
                     }))
                     .border_1()
                     .border_color(rgb(if touched > 0 {
@@ -864,6 +895,8 @@ impl ConcedeRoot {
                         RIPPLE
                     } else if is_selected {
                         ACCENT
+                    } else if let Some(h) = hot {
+                        heat::heat_border(h)
                     } else {
                         DIVIDER
                     }))
@@ -1014,17 +1047,53 @@ impl ConcedeRoot {
             .child(legend_item("implied (on select)", EDGE_TRANSITIVE, false))
             .child(legend_item("declared, unused", EDGE_UNUSED, true))
             .child(legend_item("undeclared", EDGE_UNDECLARED, false));
-        div()
+        let row = div()
             .flex()
             .items_center()
             .gap_3()
             .px_4()
             .py_2()
-            .border_t_1()
-            .border_color(rgb(DIVIDER))
             .text_sm()
             .child(details)
-            .when(selected.is_none(), |bar| bar.child(legend))
+            .when(selected.is_none(), |bar| bar.child(legend));
+        // The change spine gets its own slim line above the structural summary — always
+        // visible (never clipped by the row) and only shown when the working tree has edits.
+        let change_line = self.ws.heat().filter(|h| h.total_lines > 0).map(|h| {
+            let amber = heat::heat_color(Heat {
+                changed_lines: h.total_lines,
+                unreviewed: true,
+            });
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .px_4()
+                .pt_2()
+                .text_sm()
+                .text_color(rgb(amber))
+                .child(
+                    div()
+                        .flex_none()
+                        .w(px(7.0))
+                        .h(px(7.0))
+                        .rounded_full()
+                        .bg(rgb(amber)),
+                )
+                .child(format!(
+                    "{} line{} changed across {} component{}",
+                    h.total_lines,
+                    if h.total_lines == 1 { "" } else { "s" },
+                    h.touched_components,
+                    if h.touched_components == 1 { "" } else { "s" },
+                ))
+        });
+        div()
+            .flex()
+            .flex_col()
+            .border_t_1()
+            .border_color(rgb(DIVIDER))
+            .children(change_line)
+            .child(row)
             .into_any_element()
     }
 }

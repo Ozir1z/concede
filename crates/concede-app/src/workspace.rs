@@ -133,6 +133,14 @@ impl Workspace {
         }
     }
 
+    /// The working tree's change heat, once the map is read.
+    pub(crate) fn heat(&self) -> Option<&map_view::ChangeHeat> {
+        match &self.map {
+            map_view::MapState::Ready(loaded) => Some(&loaded.heat),
+            _ => None,
+        }
+    }
+
     /// The stories the lens can show: the recorded ones, or the examples.
     pub(crate) fn lens_stories(&self) -> Vec<LensStory> {
         if self.data.stories.is_empty() {

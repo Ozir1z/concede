@@ -7,10 +7,11 @@
 //! selection, which is a path of child indices (`CodeMap::step` does the moving).
 
 use std::cell::Cell;
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::rc::Rc;
 
-use concede_core::{CodeMap, Concede, MapNode, MapStep, NodeKind};
+use concede_core::{CodeMap, Concede, Heat, MapNode, MapStep, NodeKind};
 use gpui::{AnyElement, Context, ScrollHandle, canvas, div, point, prelude::*, px, rgb};
 
 use crate::arch_view::ArchModel;
@@ -34,6 +35,30 @@ pub(crate) struct Loaded {
     /// Components, their layout and per-component structure (Level 1). `None` when the
     /// repository has no project files.
     pub(crate) arch: Option<ArchModel>,
+    /// The working tree's change heat, projected onto nodes and components (5a → 5b).
+    pub(crate) heat: ChangeHeat,
+}
+
+/// Change heat ready for the view: per node id and per component id (ADR 0021). Computed
+/// once on the background task from [`Concede::working_change_set`]; the view only looks
+/// values up. It goes direct rather than through the [`concede_core::Facts`] seam because
+/// the tint needs the reviewed/unreviewed split that a plain fact value would flatten; the
+/// `ChangeFacts` provider remains the seam for extensions and live presence (ADR 0017).
+#[derive(Debug, Clone, Default)]
+pub(crate) struct ChangeHeat {
+    /// Heat by component id (the architecture level).
+    components: BTreeMap<String, Heat>,
+    /// Changed lines across the whole working tree, and how many components they touch,
+    /// for the overview summary.
+    pub(crate) total_lines: u32,
+    pub(crate) touched_components: usize,
+}
+
+impl ChangeHeat {
+    /// The heat of a component, if it changed.
+    pub(crate) fn component(&self, id: &str) -> Option<Heat> {
+        self.components.get(id).copied()
+    }
 }
 
 /// Build the map for the repository containing `root`: the sources are parsed once,
@@ -51,11 +76,33 @@ pub(crate) fn load_map(root: &Path) -> MapState {
         }
     };
     // A failure to read project files only costs Level 1; the structure still shows.
-    let arch = concede
-        .component_map_of(&code)
-        .ok()
-        .and_then(|components| ArchModel::build(&code, components));
-    MapState::Ready(Box::new(Loaded { code, arch }))
+    let components = concede.component_map_of(&code).ok();
+    // The working tree's change set, projected onto nodes and (if we have them) components.
+    // A git failure here just means no heat — the map is unaffected.
+    let heat = concede
+        .working_change_set()
+        .map(|changes| {
+            let (components_heat, touched) = match &components {
+                Some(c) => {
+                    let h = changes.component_heat(c);
+                    let touched = h.len();
+                    (h, touched)
+                }
+                None => (BTreeMap::new(), 0),
+            };
+            ChangeHeat {
+                components: components_heat,
+                total_lines: changes
+                    .spans
+                    .iter()
+                    .map(|s| s.lines.end - s.lines.start + 1)
+                    .sum(),
+                touched_components: touched,
+            }
+        })
+        .unwrap_or_default();
+    let arch = components.and_then(|components| ArchModel::build(&code, components));
+    MapState::Ready(Box::new(Loaded { code, arch, heat }))
 }
 
 /// Cards with more members than this collapse, unless the selection is inside them.
