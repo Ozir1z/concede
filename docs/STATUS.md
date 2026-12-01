@@ -230,7 +230,9 @@ you can get to work." Order:
 - **LLM-structured repos (ADR 0023):** after the fake agent, a one-off headless run proposes
   a checked-in structure file (groups, layers, names) plus conventions, notes and agent
   skills; loading only reads it, the rule-based map stays the baseline, proposals are
-  reviewed and validated, drift is flagged.
+  reviewed and validated, drift is flagged. Connecting a model must be near-zero effort:
+  auto-detect an installed Claude Code, else one setup screen; keys in the OS credential
+  store (ADR 0023 §7, designed into step D's agent interface).
 - **C.** A real editor at Level 4: selection, undo/redo, tree-sitter highlighting, save.
 - **B.** Context panel: the zoom path as an expandable outline + the Changes list.
 

@@ -159,6 +159,10 @@ Order A → D → C → B (user may swap C ahead of D). See ADR 0022 for each st
   plus conventions, node notes and agent skills/`CLAUDE.md`; the app only reads the file
   (no model on load), validates it against the repo, shows it as a reviewable proposal,
   and hints when it drifts. Test it first with a "fake structurer" scenario.
+- **Connecting your model must be really easy** (user, 2026-12-01; ADR 0023 §7): one agent
+  interface (fake / Claude Code / others), auto-detect an installed and logged-in `claude`,
+  else one setup screen with test-connection; keys in the OS credential store. Design this
+  into step D's agent interface from the start.
 - **C.** Real editor at Level 4 (selection, undo/redo, tree-sitter highlighting, save).
 - **B.** Context panel: zoom path as an expandable outline + Changes list.
 

@@ -41,6 +41,14 @@ write the notes, conventions and agent skills the IDE needs to work well.
    scenario that writes a canned file, so the whole flow (run → proposal → review →
    map updates) can be built and tested without spending tokens.
 
+7. **Connecting your model must be near-zero effort** (user, 2026-12-01). One agent
+   interface behind which the fake agent, Claude Code and later other providers sit.
+   First run: detect what's already there (e.g. `claude` on PATH and logged in) and use it
+   with no setup; otherwise one screen to pick a provider and paste a key or sign in, with a
+   "test connection" button. Keys go in the OS credential store, never in the repo. The
+   user always sees which model a run will use and that it costs tokens; the fake agent is
+   the default until a real one is connected.
+
 **Order:** after the performance pass + fit-to-window and the fake agent; it reuses the
 step D plumbing. A well-structured map still needs to open fast and fit the screen.
 
