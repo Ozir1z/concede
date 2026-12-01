@@ -1,0 +1,258 @@
+//! The **change set** projected onto the map (VISION "the change set is the spine",
+//! ADR 0021). A [`ChangeSet`] is changed line-spans in the working tree, attributed where
+//! we know the story and whether it's reviewed. It projects two ways:
+//!
+//! - onto [`CodeMap`] nodes by line-span overlap — a member's change also counts for the
+//!   type and namespace that contain it, so change heat aggregates up the structure (Levels
+//!   3 → 1);
+//! - onto [`ComponentMap`] components by file ownership — the architecture level's heat.
+//!
+//! Both go through the fact seam (ADR 0017): [`ChangeFacts`] is a [`FactProvider`], so the
+//! same overlay that draws static heat today is what live presence animates later, and what
+//! an extension could contribute.
+
+use std::collections::BTreeMap;
+
+use crate::code_map::CodeMap;
+use crate::components::ComponentMap;
+use crate::facts::{Fact, FactProvider};
+use crate::model::{LineRange, RepoPath};
+
+/// Changed lines in one file, optionally attributed to a story and a review state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChangeSpan {
+    pub path: RepoPath,
+    /// Lines in the current file (new-side line numbers).
+    pub lines: LineRange,
+    /// The change story these lines belong to, if known.
+    pub story: Option<String>,
+    /// Whether the change has been reviewed (approved). Uncommitted/unexplained edits are
+    /// unreviewed.
+    pub reviewed: bool,
+}
+
+/// A set of changed line-spans across the working tree.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ChangeSet {
+    pub spans: Vec<ChangeSpan>,
+}
+
+/// How a change set touches one node (or component): changed lines, and whether any of the
+/// change is still unreviewed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Heat {
+    pub changed_lines: u32,
+    pub unreviewed: bool,
+}
+
+/// First-party fact keys for change heat.
+pub const FACT_CHANGED_LINES: &str = "changed_lines";
+/// `1.0` when some of a node's change is unreviewed, else `0.0`.
+pub const FACT_UNREVIEWED: &str = "unreviewed";
+
+/// Overlap length of two inclusive ranges (0 if they don't overlap).
+fn overlap_len(a: LineRange, b: LineRange) -> u32 {
+    let start = a.start.max(b.start);
+    let end = a.end.min(b.end);
+    end.saturating_sub(start)
+        .saturating_add(if start <= end { 1 } else { 0 })
+}
+
+impl ChangeSet {
+    /// Heat per node id: for each map node, how many of its declared lines a change touches,
+    /// and whether any of that change is unreviewed. Nodes with no change are omitted.
+    ///
+    /// Spans from the working tree (or non-overlapping hunks) don't overlap each other, so
+    /// summing per-span overlaps counts each changed line once.
+    pub fn node_heat(&self, map: &CodeMap) -> BTreeMap<String, Heat> {
+        let mut heat: BTreeMap<String, Heat> = BTreeMap::new();
+        for node in map.nodes() {
+            let mut lines = 0u32;
+            let mut unreviewed = false;
+            for loc in &node.locations {
+                for span in &self.spans {
+                    if span.path == loc.path {
+                        let n = overlap_len(loc.lines, span.lines);
+                        if n > 0 {
+                            lines += n;
+                            unreviewed |= !span.reviewed;
+                        }
+                    }
+                }
+            }
+            if lines > 0 {
+                heat.insert(
+                    node.id.clone(),
+                    Heat {
+                        changed_lines: lines,
+                        unreviewed,
+                    },
+                );
+            }
+        }
+        heat
+    }
+
+    /// Heat per component id, rolled up by file ownership (the architecture level).
+    pub fn component_heat(&self, components: &ComponentMap) -> BTreeMap<String, Heat> {
+        let mut heat: BTreeMap<String, Heat> = BTreeMap::new();
+        for span in &self.spans {
+            let Some(owner) = components.owner_of(span.path.as_str()) else {
+                continue;
+            };
+            let len = span.lines.end - span.lines.start + 1;
+            let entry = heat.entry(owner.id.clone()).or_insert(Heat {
+                changed_lines: 0,
+                unreviewed: false,
+            });
+            entry.changed_lines += len;
+            entry.unreviewed |= !span.reviewed;
+        }
+        heat
+    }
+
+    /// The set of files the change set touches, sorted and deduplicated.
+    pub fn files(&self) -> Vec<RepoPath> {
+        let mut files: Vec<RepoPath> = self.spans.iter().map(|s| s.path.clone()).collect();
+        files.sort();
+        files.dedup();
+        files
+    }
+}
+
+/// A [`FactProvider`] over a change set, keying heat to node ids (ADR 0017). The view reads
+/// `FACT_CHANGED_LINES` / `FACT_UNREVIEWED` the same way it reads structure facts.
+#[derive(Debug, Clone)]
+pub struct ChangeFacts {
+    facts: Vec<Fact>,
+}
+
+impl ChangeFacts {
+    /// Project a change set onto the map's nodes.
+    pub fn project(map: &CodeMap, changes: &ChangeSet) -> Self {
+        let mut facts = Vec::new();
+        for (node, heat) in changes.node_heat(map) {
+            facts.push(Fact::new(
+                &node,
+                FACT_CHANGED_LINES,
+                heat.changed_lines as f64,
+            ));
+            if heat.unreviewed {
+                facts.push(Fact::new(&node, FACT_UNREVIEWED, 1.0));
+            }
+        }
+        Self { facts }
+    }
+}
+
+impl FactProvider for ChangeFacts {
+    fn id(&self) -> &str {
+        "changes"
+    }
+    fn facts(&self) -> Vec<Fact> {
+        self.facts.clone()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::facts::Facts;
+
+    fn p(path: &str) -> RepoPath {
+        RepoPath::new(path).unwrap()
+    }
+
+    fn span(path: &str, start: u32, end: u32, reviewed: bool) -> ChangeSpan {
+        ChangeSpan {
+            path: p(path),
+            lines: LineRange::new(start, end).unwrap(),
+            story: None,
+            reviewed,
+        }
+    }
+
+    const SRC: &str = "\
+namespace Shop
+{
+    public class Order
+    {
+        public int Total() { return 0; }
+        public void Cancel() { }
+    }
+}
+";
+
+    #[test]
+    fn heat_aggregates_up_from_member_to_type_to_namespace() {
+        let map = CodeMap::from_sources([(p("Order.cs"), SRC)]);
+        // Change line 5: the body of Total().
+        let changes = ChangeSet {
+            spans: vec![span("Order.cs", 5, 5, false)],
+        };
+        let heat = changes.node_heat(&map);
+        // Total (the member) is hit, and so are its containing type and namespace.
+        assert!(heat.contains_key("Shop.Order.Total"));
+        assert!(heat.contains_key("Shop.Order"));
+        assert!(heat.contains_key("Shop"));
+        // Cancel, untouched, has no heat.
+        assert!(!heat.contains_key("Shop.Order.Cancel"));
+        assert!(heat["Shop.Order.Total"].unreviewed);
+    }
+
+    #[test]
+    fn changed_lines_count_the_overlap_only() {
+        let map = CodeMap::from_sources([(p("Order.cs"), SRC)]);
+        // Two lines changed, both inside the class body.
+        let changes = ChangeSet {
+            spans: vec![span("Order.cs", 5, 6, true)],
+        };
+        let heat = changes.node_heat(&map);
+        assert_eq!(heat["Shop.Order.Total"].changed_lines, 1); // line 5 only
+        assert_eq!(heat["Shop.Order.Cancel"].changed_lines, 1); // line 6 only
+        assert_eq!(heat["Shop.Order"].changed_lines, 2); // both, within the type span
+        assert!(!heat["Shop.Order"].unreviewed); // the change was reviewed
+    }
+
+    #[test]
+    fn exposed_through_the_fact_seam() {
+        let map = CodeMap::from_sources([(p("Order.cs"), SRC)]);
+        let changes = ChangeSet {
+            spans: vec![span("Order.cs", 5, 5, false)],
+        };
+        let provider = ChangeFacts::project(&map, &changes);
+        let facts = Facts::from_providers(&[&provider]);
+        assert_eq!(
+            facts.value("Shop.Order.Total", FACT_CHANGED_LINES),
+            Some(1.0)
+        );
+        assert_eq!(facts.value("Shop.Order.Total", FACT_UNREVIEWED), Some(1.0));
+        assert_eq!(facts.value("Shop.Order.Cancel", FACT_CHANGED_LINES), None);
+    }
+
+    #[test]
+    fn component_heat_rolls_up_by_file_ownership() {
+        let map = CodeMap::from_sources([
+            (p("src/Core/Order.cs"), SRC),
+            (p("src/Web/Page.cs"), "namespace W { class Page { } }"),
+        ]);
+        let arch = ComponentMap::from_sources(
+            [
+                (p("src/Core/Core.csproj"), "<Project></Project>"),
+                (p("src/Web/Web.csproj"), "<Project></Project>"),
+            ],
+            &map,
+        );
+        let changes = ChangeSet {
+            spans: vec![
+                span("src/Core/Order.cs", 5, 6, false),
+                span("src/Web/Page.cs", 1, 1, true),
+            ],
+        };
+        let heat = changes.component_heat(&arch);
+        assert_eq!(heat["src/Core/Core.csproj"].changed_lines, 2);
+        assert!(heat["src/Core/Core.csproj"].unreviewed);
+        assert_eq!(heat["src/Web/Web.csproj"].changed_lines, 1);
+        assert!(!heat["src/Web/Web.csproj"].unreviewed);
+    }
+}

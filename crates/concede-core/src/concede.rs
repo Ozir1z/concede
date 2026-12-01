@@ -6,6 +6,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path};
 
+use crate::change_set::{ChangeSet, ChangeSpan};
 use crate::change_store::ChangeStore;
 use crate::code_map::CodeMap;
 use crate::components::ComponentMap;
@@ -173,6 +174,27 @@ impl<C: ChangeStore> Concede<C> {
     /// both reads the sources once). Does file I/O; keep it off the UI thread.
     pub fn component_map_of(&self, map: &CodeMap) -> Result<ComponentMap> {
         ComponentMap::build(&self.vcs, map)
+    }
+
+    /// The change set of the working tree: every file's uncommitted changes versus HEAD,
+    /// as current-line spans (ADR 0021). These are the edits not yet committed — the change
+    /// heat the map shows now and that live presence animates as it lands. They carry no
+    /// story and count as unreviewed; story-attributed change sets come from the log.
+    /// Does file I/O and runs git; keep it off the UI thread.
+    pub fn working_change_set(&self) -> Result<ChangeSet> {
+        let head = self.vcs.head()?;
+        let mut spans = Vec::new();
+        for path in self.vcs.files()? {
+            for hunk in self.vcs.changed_hunks(head.as_ref(), &path)? {
+                spans.push(ChangeSpan {
+                    path: path.clone(),
+                    lines: hunk.new_side(),
+                    story: None,
+                    reviewed: false,
+                });
+            }
+        }
+        Ok(ChangeSet { spans })
     }
 
     /// Turn a user- or agent-supplied path into a repository path.
@@ -608,6 +630,26 @@ mod tests {
 
     fn range(start: u32, end: u32) -> LineRange {
         LineRange::new(start, end).unwrap()
+    }
+
+    #[test]
+    fn working_change_set_reports_uncommitted_edits() {
+        let (repo, concede) = setup();
+        // A clean tree has no change set.
+        assert!(concede.working_change_set().unwrap().spans.is_empty());
+
+        repo.write("src/Order.cs", &replace_line(&lines(30), 10, "retry()"));
+        let cs = concede.working_change_set().unwrap();
+        assert_eq!(cs.files(), vec![RepoPath::new("src/Order.cs").unwrap()]);
+        assert!(
+            cs.spans
+                .iter()
+                .any(|s| s.lines.start <= 10 && s.lines.end >= 10),
+            "edited line 10 should be in a span: {:?}",
+            cs.spans
+        );
+        // Working-tree edits carry no story and are unreviewed.
+        assert!(cs.spans.iter().all(|s| !s.reviewed && s.story.is_none()));
     }
 
     #[test]

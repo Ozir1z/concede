@@ -12,6 +12,7 @@
 //! [`CodeMap`] is the structure index behind the Code Map (ADR 0013): namespaces,
 //! types and members parsed with tree-sitter.
 
+pub mod change_set;
 pub mod change_store;
 pub mod code_map;
 pub mod components;
@@ -29,6 +30,9 @@ pub mod schema;
 pub mod store;
 mod validate;
 
+pub use change_set::{
+    ChangeFacts, ChangeSet, ChangeSpan, FACT_CHANGED_LINES, FACT_UNREVIEWED, Heat,
+};
 pub use change_store::ChangeStore;
 pub use code_map::{CodeMap, Edge, Language, Location, MapNode, MapProblem, MapStep, NodeKind};
 pub use components::{Component, ComponentEdge, ComponentMap, DepStatus};
