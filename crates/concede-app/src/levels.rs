@@ -5,20 +5,13 @@
 //! - **Level 2, Story lens**: Level 1 seen through one change story — the projects it
 //!   touched glow, and what depends on them is marked as the ripple. Uses the recorded
 //!   stories; with `CONCEDE_FIXTURES=1` and none recorded, clearly labelled examples.
-//! - **Level 4, Code**: the selected member's (or type's) code, read-only, its lines
-//!   highlighted. Esc returns to the same spot in Level 3.
+//! - **Level 4, Code**: lives in `code_level.rs` (the file with its diff, ADR 0022).
 
-use std::collections::BTreeSet;
-
-use concede_core::CodeMap;
-use gpui::{AnyElement, Context, div, point, prelude::*, px, rgb};
+use gpui::{AnyElement, Context, div, prelude::*, px, rgb};
 
 use crate::arch_view::ArchModel;
 use crate::workspace::ZoomLevel;
-use crate::{
-    ACCENT, CODE_BG, CODE_HIGHLIGHT, CodeLine, ConcedeRoot, DIVIDER, FAINT, MONO_FONT, MUTED,
-    PANEL, ROW_SELECTED, TEXT, centered_message, code_lines, vertical_scrollbar,
-};
+use crate::{ACCENT, ConcedeRoot, DIVIDER, FAINT, MUTED, PANEL, ROW_SELECTED, TEXT};
 
 /// The story lens's colour: touched projects and the story's arrows.
 pub(crate) const LENS: u32 = 0xe5b567;
@@ -26,8 +19,6 @@ pub(crate) const LENS: u32 = 0xe5b567;
 pub(crate) const RIPPLE: u32 = 0x7d6a45;
 /// A touched box's background tint.
 pub(crate) const LENS_BG: u32 = 0x3a3326;
-/// One code row's height in Level 4, so scrolling to a line is exact.
-const CODE_ROW: f32 = 20.0;
 
 /// One story as the lens shows it.
 #[derive(Debug, Clone)]
@@ -39,16 +30,6 @@ pub(crate) struct LensStory {
     pub(crate) files: Vec<String>,
     /// Made up from the code (`CONCEDE_FIXTURES`), not recorded.
     pub(crate) example: bool,
-}
-
-/// Level 4's content: one file, with the selected node's lines highlighted.
-pub(crate) struct CodeView {
-    pub(crate) path: String,
-    /// What was zoomed into (`OrderService.Cancel`).
-    pub(crate) title: String,
-    pub(crate) lines: Vec<CodeLine>,
-    pub(crate) start: u32,
-    pub(crate) end: u32,
 }
 
 /// Whether example stories are wanted (`CONCEDE_FIXTURES=1`).
@@ -109,6 +90,10 @@ impl ConcedeRoot {
     /// One step up (Esc, the mouse's back button): clear a Level 1 selection first, then
     /// zoom out level by level to the portfolio.
     pub(crate) fn go_back(&mut self) {
+        if self.ws.changes_open {
+            self.ws.changes_open = false;
+            return;
+        }
         match self.ws.zoom {
             ZoomLevel::Portfolio => {}
             ZoomLevel::Architecture => {
@@ -174,7 +159,8 @@ impl ConcedeRoot {
                 self.primed = false;
             }
             ZoomLevel::Structure => {
-                if leaving_code {
+                // Leaving Level 4 already landed on Level 3 when it was opened from there.
+                if leaving_code && self.ws.zoom == ZoomLevel::Structure {
                     return;
                 }
                 if self.ws.arch().is_none() {
@@ -307,13 +293,19 @@ impl ConcedeRoot {
                     None => format!("{repo} · {trail}"),
                 }
             }
-            ZoomLevel::Code => match (&self.ws.code_view, project()) {
-                (Some(v), Some(p)) => {
-                    format!("{repo} · {p} · {}  ({}:{})", v.title, v.path, v.start)
+            ZoomLevel::Code => {
+                let Some(v) = &self.ws.code_view else {
+                    return repo.clone();
+                };
+                let at = match v.focus {
+                    Some((start, _)) => format!("{}:{start}", v.path),
+                    None => v.path.clone(),
+                };
+                match project().filter(|_| self.ws.code_from == ZoomLevel::Structure) {
+                    Some(p) => format!("{repo} · {p} · {}  ({at})", v.title),
+                    None => format!("{repo} · {}  ({at})", v.title),
                 }
-                (Some(v), None) => format!("{repo} · {}  ({}:{})", v.title, v.path, v.start),
-                _ => repo.clone(),
-            },
+            }
         }
     }
 
@@ -553,138 +545,4 @@ impl ConcedeRoot {
         }
         list.into_any_element()
     }
-
-    // ---- Level 4 -------------------------------------------------------------------
-
-    /// Zoom from the selected Level 3 node into its code. `false` when it has no single
-    /// place to show (a namespace) or the file can't be read.
-    pub(crate) fn open_code(&mut self) -> bool {
-        let Some(map) = self.ws.structure() else {
-            return false;
-        };
-        let Some(view) = code_view_for(map, &self.ws.map_selected, &self.ws.root) else {
-            return false;
-        };
-        let top = (view.start.saturating_sub(4)) as f32 * CODE_ROW;
-        self.ws.code_view = Some(view);
-        self.ws
-            .code_view_scroll
-            .set_offset(point(px(0.0), px(-top)));
-        self.ws.zoom = ZoomLevel::Code;
-        self.primed = false;
-        true
-    }
-
-    /// Back from Level 4 to the same spot in Level 3.
-    pub(crate) fn close_code(&mut self) {
-        self.ws.code_view = None;
-        self.ws.zoom = ZoomLevel::Structure;
-        self.ws.map_reveal.set(true);
-        self.primed = false;
-    }
-
-    /// Level 4: the code, read-only, with the zoomed-into lines highlighted.
-    pub(crate) fn code_view_pane(&self, cx: &mut Context<Self>) -> AnyElement {
-        let Some(view) = &self.ws.code_view else {
-            return centered_message("No code to show.".to_owned());
-        };
-        let rows = view.lines.iter().map(|line| {
-            div()
-                .flex()
-                .h(px(CODE_ROW))
-                .when(line.highlighted, |d| d.bg(rgb(CODE_HIGHLIGHT)))
-                .child(
-                    div()
-                        .w(px(52.0))
-                        .flex_none()
-                        .pr_3()
-                        .text_right()
-                        .text_color(rgb(FAINT))
-                        .child(line.number.to_string()),
-                )
-                .child(
-                    div()
-                        .whitespace_nowrap()
-                        .text_color(rgb(if line.highlighted { TEXT } else { MUTED }))
-                        .child(line.text.clone()),
-                )
-        });
-        let code = div()
-            .id("code-view")
-            .flex()
-            .flex_col()
-            .size_full()
-            .py_2()
-            .overflow_scroll()
-            .track_scroll(&self.ws.code_view_scroll)
-            .on_scroll(cx.listener(|_this, _ev, _window, cx| cx.notify()))
-            .font_family(MONO_FONT)
-            .text_sm()
-            .bg(rgb(CODE_BG))
-            .children(rows);
-        div()
-            .flex()
-            .flex_col()
-            .flex_1()
-            .min_h_0()
-            .child(
-                div()
-                    .relative()
-                    .flex_1()
-                    .min_h_0()
-                    .child(code)
-                    .children(vertical_scrollbar(&self.ws.code_view_scroll, cx)),
-            )
-            .child(
-                div()
-                    .flex()
-                    .gap_3()
-                    .px_4()
-                    .py_2()
-                    .border_t_1()
-                    .border_color(rgb(DIVIDER))
-                    .text_sm()
-                    .child(div().text_color(rgb(TEXT)).child(view.title.clone()))
-                    .child(
-                        div()
-                            .text_color(rgb(FAINT))
-                            .child(format!("{}:{}-{}", view.path, view.start, view.end)),
-                    )
-                    .child(div().flex_1())
-                    .child(
-                        div()
-                            .text_color(rgb(FAINT))
-                            .child("read-only · editing here arrives with the editor".to_owned()),
-                    ),
-            )
-            .into_any_element()
-    }
-}
-
-/// Read the file of the node at `path` and mark its lines. Small source files only, read
-/// on the UI thread like the inbox's detail pane does; a later step moves file reads to
-/// a background task with file-watching.
-fn code_view_for(map: &CodeMap, path: &[usize], root: &std::path::Path) -> Option<CodeView> {
-    let node = map.node(path)?;
-    if node.kind.is_namespace() {
-        return None;
-    }
-    let location = node.locations.first()?;
-    let content = std::fs::read_to_string(root.join(location.path.as_str())).ok()?;
-    let (start, end) = (location.lines.start, location.lines.end);
-    let marked: BTreeSet<u32> = (start..=end).collect();
-    let title = map
-        .ancestry(path)
-        .iter()
-        .filter(|n| !n.kind.is_namespace())
-        .map(|n| n.name.as_str())
-        .collect::<Vec<_>>()
-        .join(".");
-    Some(CodeView {
-        path: location.path.to_string(),
-        title,
-        lines: code_lines(&content, &marked),
-        start,
-        end,
-    })
 }

@@ -16,7 +16,8 @@ use concede_core::CodeMap;
 use gpui::ScrollHandle;
 
 use crate::arch_view::ArchModel;
-use crate::levels::{CodeView, LensStory};
+use crate::code_level::CodeView;
+use crate::levels::LensStory;
 use crate::{AppData, CodeMode, FocusArea, View, code_scroll_pool, map_view};
 
 /// Which level of thinking the map shows (ADR 0015). Levels 0, 2 and 4 are templates
@@ -81,9 +82,21 @@ pub(crate) struct Workspace {
     pub(crate) example_stories: Vec<LensStory>,
     /// The level Level 3 returns to when stepping out of its top (Level 1 or 2).
     pub(crate) zoomed_from: ZoomLevel,
-    /// Level 4: the code being shown.
+    /// Level 4: the code being shown (`None` while it reads in the background).
     pub(crate) code_view: Option<CodeView>,
     pub(crate) code_view_scroll: ScrollHandle,
+    /// The level Level 4 returns to: Level 3 when zoomed in from a node, or wherever the
+    /// Changes list was opened.
+    pub(crate) code_from: ZoomLevel,
+    /// Level 4: the change (index into `CodeView::hunk_rows`) that `n`/`p` last moved to.
+    pub(crate) code_hunk: usize,
+    /// Bumped per Level 4 read, so a slow read that finishes after another one started
+    /// is dropped instead of replacing the newer view.
+    pub(crate) code_generation: u64,
+    /// Whether the Changes list overlay is open, and its selection.
+    pub(crate) changes_open: bool,
+    pub(crate) changes_selected: usize,
+    pub(crate) changes_scroll: ScrollHandle,
 }
 
 impl Workspace {
@@ -121,6 +134,12 @@ impl Workspace {
             zoomed_from: ZoomLevel::Architecture,
             code_view: None,
             code_view_scroll: ScrollHandle::new(),
+            code_from: ZoomLevel::Structure,
+            code_hunk: 0,
+            code_generation: 0,
+            changes_open: false,
+            changes_selected: 0,
+            changes_scroll: ScrollHandle::new(),
         }
     }
 
@@ -133,7 +152,7 @@ impl Workspace {
         }
     }
 
-    /// The working tree's change heat, once the map is read.
+    /// The branch's change heat, once the map is read.
     pub(crate) fn heat(&self) -> Option<&map_view::ChangeHeat> {
         match &self.map {
             map_view::MapState::Ready(loaded) => Some(&loaded.heat),

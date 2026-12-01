@@ -1,0 +1,537 @@
+//! Level 4, Code (ADR 0020, ADR 0022): one file, with the branch's diff drawn inline —
+//! added and changed lines marked in the gutter, removed lines as ghost rows where they
+//! used to be — and the zoomed-into node's lines highlighted. Reached by zooming into a
+//! Level 3 node, or straight from the Changes list. Read-only until the editor (step C).
+//!
+//! The file and its diff are read on a background task (a `git diff` is tens of
+//! milliseconds on Windows). State transitions stay synchronous: `request_code` queues a
+//! read and the next render — which every action triggers — starts it, so the many sync
+//! callers (keys, level bar, snapshots) don't all need a `Context`.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+
+use concede_core::{ChangeBase, CodeMap, Concede, DiffHunk, RepoPath};
+use gpui::{AnyElement, Context, div, point, prelude::*, px, rgb};
+
+use crate::workspace::ZoomLevel;
+use crate::{
+    CODE_BG, CODE_HIGHLIGHT, ConcedeRoot, DIVIDER, FAINT, MONO_FONT, MUTED, TEXT, centered_message,
+    vertical_scrollbar,
+};
+
+/// One code row's height, so scrolling to a row is exact.
+pub(crate) const CODE_ROW: f32 = 20.0;
+/// Rows of context kept above a line we scroll to.
+const SCROLL_CONTEXT: usize = 4;
+
+/// Added/changed lines: the change heat's amber (see `heat.rs`).
+const ADDED_MARK: u32 = 0xe5b567;
+const ADDED_BG: u32 = 0x2e2a22;
+/// Removed lines: a muted red, so ghosts read as "no longer here".
+const REMOVED_MARK: u32 = 0xc9625b;
+const REMOVED_BG: u32 = 0x2e2224;
+const REMOVED_TEXT: u32 = 0xb58a86;
+
+/// How a row relates to the diff.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RowChange {
+    None,
+    /// Added or changed in the change set.
+    Added,
+    /// A removed line, shown as a ghost row (it has no line number).
+    Removed,
+}
+
+/// One row of Level 4.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CodeRow {
+    /// The line number in the current file; `None` for a removed (ghost) line.
+    pub(crate) number: Option<u32>,
+    pub(crate) text: String,
+    pub(crate) change: RowChange,
+    /// Inside the node that was zoomed into.
+    pub(crate) focus: bool,
+}
+
+/// Level 4's content.
+pub(crate) struct CodeView {
+    pub(crate) path: String,
+    /// What was zoomed into (`OrderService.Cancel`), or the file name.
+    pub(crate) title: String,
+    /// The zoomed-into node's lines, if opened from a node.
+    pub(crate) focus: Option<(u32, u32)>,
+    pub(crate) rows: Vec<CodeRow>,
+    /// The first row of each change, in order, for `n`/`p`.
+    pub(crate) hunk_rows: Vec<usize>,
+    /// What the diff is measured against, for the footer.
+    pub(crate) base_label: String,
+    /// Shown instead of the code when the file couldn't be read.
+    pub(crate) problem: Option<String>,
+}
+
+impl CodeView {
+    /// The row to scroll to on open: the focus's first line, else the first change.
+    fn landing_row(&self) -> usize {
+        let focus_row = self.focus.and_then(|(start, _)| {
+            self.rows
+                .iter()
+                .position(|r| r.number.is_some_and(|n| n >= start))
+        });
+        focus_row
+            .or_else(|| self.hunk_rows.first().copied())
+            .unwrap_or(0)
+    }
+}
+
+/// A queued Level 4 read.
+#[derive(Debug, Clone)]
+pub(crate) struct CodeRequest {
+    pub(crate) path: RepoPath,
+    pub(crate) title: String,
+    pub(crate) focus: Option<(u32, u32)>,
+    pub(crate) base: Option<ChangeBase>,
+    pub(crate) base_label: String,
+}
+
+/// Lay out a file's rows with its diff: each hunk's removed lines go as ghost rows just
+/// before where they were (before the hunk's first new line, or — for a pure deletion —
+/// after the line git anchors it to), and its new lines are marked added. Also returns
+/// each hunk's first row, for `n`/`p`. Pure, so it's unit-tested.
+pub(crate) fn build_rows(
+    content: &str,
+    hunks: &[DiffHunk],
+    focus: Option<(u32, u32)>,
+) -> (Vec<CodeRow>, Vec<usize>) {
+    let mut added: BTreeSet<u32> = BTreeSet::new();
+    let mut ghosts: BTreeMap<u32, Vec<&str>> = BTreeMap::new();
+    let mut anchors: BTreeSet<u32> = BTreeSet::new();
+    for h in hunks {
+        let hunk = &h.hunk;
+        added.extend(hunk.new_start..hunk.new_start + hunk.new_lines);
+        // The line the hunk shows up before: its first new line, or for a pure deletion
+        // (`+N,0`, "after line N") the line after N.
+        let anchor = if hunk.new_lines > 0 {
+            hunk.new_start
+        } else {
+            hunk.new_start + 1
+        };
+        anchors.insert(anchor);
+        ghosts
+            .entry(anchor)
+            .or_default()
+            .extend(h.removed.iter().map(String::as_str));
+    }
+    let in_focus = |n: u32| focus.is_some_and(|(start, end)| n >= start && n <= end);
+    let mut rows: Vec<CodeRow> = Vec::new();
+    let mut hunk_rows: Vec<usize> = Vec::new();
+    let ghost_rows = |rows: &mut Vec<CodeRow>, texts: &[&str]| {
+        rows.extend(texts.iter().map(|t| CodeRow {
+            number: None,
+            text: non_empty(t),
+            change: RowChange::Removed,
+            focus: false,
+        }));
+    };
+    let mut last = 0;
+    for (i, line) in content.lines().enumerate() {
+        let number = i as u32 + 1;
+        last = number;
+        if anchors.contains(&number) {
+            hunk_rows.push(rows.len());
+        }
+        if let Some(texts) = ghosts.get(&number) {
+            ghost_rows(&mut rows, texts);
+        }
+        rows.push(CodeRow {
+            number: Some(number),
+            text: non_empty(line),
+            change: if added.contains(&number) {
+                RowChange::Added
+            } else {
+                RowChange::None
+            },
+            focus: in_focus(number),
+        });
+    }
+    // Deletions at the very end of the file anchor past its last line.
+    for (&anchor, texts) in ghosts.range(last + 1..) {
+        if anchors.contains(&anchor) {
+            hunk_rows.push(rows.len());
+        }
+        ghost_rows(&mut rows, texts);
+    }
+    (rows, hunk_rows)
+}
+
+/// Keep a row non-empty so blank lines still take a row's height.
+fn non_empty(text: &str) -> String {
+    if text.is_empty() {
+        " ".to_owned()
+    } else {
+        text.to_owned()
+    }
+}
+
+/// Read a file and its diff. Blocking: run on the background executor.
+fn load_code(root: &Path, request: CodeRequest) -> CodeView {
+    let mut view = CodeView {
+        path: request.path.to_string(),
+        title: request.title,
+        focus: request.focus,
+        rows: Vec::new(),
+        hunk_rows: Vec::new(),
+        base_label: request.base_label,
+        problem: None,
+    };
+    let content = match std::fs::read_to_string(root.join(request.path.as_str())) {
+        Ok(content) => content,
+        Err(error) => {
+            view.problem = Some(format!("Couldn't read {}: {error}", view.path));
+            return view;
+        }
+    };
+    // No diff (no base, or git failing) just means no change marks.
+    let hunks = request
+        .base
+        .as_ref()
+        .and_then(|base| {
+            Concede::discover(root)
+                .and_then(|c| c.file_diff(base, &request.path))
+                .ok()
+        })
+        .unwrap_or_default();
+    (view.rows, view.hunk_rows) = build_rows(&content, &hunks, request.focus);
+    view
+}
+
+/// The request for zooming into the node at `path` of `map`: its file, its lines, and a
+/// dotted title. `None` for a namespace (no single place to show).
+pub(crate) fn node_request(
+    map: &CodeMap,
+    path: &[usize],
+) -> Option<(RepoPath, String, (u32, u32))> {
+    let node = map.node(path)?;
+    if node.kind.is_namespace() {
+        return None;
+    }
+    let location = node.locations.first()?;
+    let title = map
+        .ancestry(path)
+        .iter()
+        .filter(|n| !n.kind.is_namespace())
+        .map(|n| n.name.as_str())
+        .collect::<Vec<_>>()
+        .join(".");
+    Some((
+        location.path.clone(),
+        title,
+        (location.lines.start, location.lines.end),
+    ))
+}
+
+impl ConcedeRoot {
+    /// Zoom from the selected Level 3 node into its code. `false` when it has no single
+    /// place to show (a namespace).
+    pub(crate) fn open_code(&mut self) -> bool {
+        let Some(map) = self.ws.structure() else {
+            return false;
+        };
+        let Some((path, title, focus)) = node_request(map, &self.ws.map_selected) else {
+            return false;
+        };
+        self.ws.code_from = ZoomLevel::Structure;
+        self.request_code(path, title, Some(focus));
+        true
+    }
+
+    /// Open a changed file at Level 4 (from the Changes list), returning to the level it
+    /// was opened from.
+    pub(crate) fn open_changed_file(&mut self, path: RepoPath) {
+        if self.ws.zoom != ZoomLevel::Code {
+            self.ws.code_from = self.ws.zoom;
+        }
+        let title = path
+            .as_str()
+            .rsplit('/')
+            .next()
+            .unwrap_or(path.as_str())
+            .to_owned();
+        self.request_code(path, title, None);
+    }
+
+    /// Switch to Level 4 and queue the read; `start_code_load` runs it at the next render.
+    fn request_code(&mut self, path: RepoPath, title: String, focus: Option<(u32, u32)>) {
+        let (base, base_label) = match self.ws.heat() {
+            Some(heat) => (heat.base.clone(), heat.base_label()),
+            None => (None, String::new()),
+        };
+        self.ws.code_generation += 1;
+        self.ws.code_view = None;
+        self.ws.code_hunk = 0;
+        self.pending_code = Some(CodeRequest {
+            path,
+            title,
+            focus,
+            base,
+            base_label,
+        });
+        self.ws.zoom = ZoomLevel::Code;
+        self.primed = false;
+    }
+
+    /// Start a queued Level 4 read on the background executor (called from render).
+    pub(crate) fn start_code_load(&mut self, cx: &mut Context<Self>) {
+        let Some(request) = self.pending_code.take() else {
+            return;
+        };
+        let root: PathBuf = self.ws.root.clone();
+        let generation = self.ws.code_generation;
+        cx.spawn(async move |this, cx| {
+            let view = cx
+                .background_executor()
+                .spawn(async move { load_code(&root, request) })
+                .await;
+            // `this` is weak: if the window closed meanwhile, the update just fails.
+            let _ = this.update(cx, |this, cx| {
+                if this.ws.code_generation != generation || this.ws.zoom != ZoomLevel::Code {
+                    return; // a newer read started, or we left Level 4
+                }
+                let top = view.landing_row().saturating_sub(SCROLL_CONTEXT) as f32 * CODE_ROW;
+                this.ws.code_hunk = view
+                    .hunk_rows
+                    .iter()
+                    .position(|&r| r >= view.landing_row())
+                    .unwrap_or(0);
+                this.ws.code_view = Some(view);
+                this.ws
+                    .code_view_scroll
+                    .set_offset(point(px(0.0), px(-top)));
+                this.primed = false;
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Back from Level 4 to where it was opened from.
+    pub(crate) fn close_code(&mut self) {
+        self.ws.code_view = None;
+        self.pending_code = None;
+        self.ws.code_generation += 1;
+        self.ws.zoom = self.ws.code_from;
+        if self.ws.zoom == ZoomLevel::Structure {
+            self.ws.map_reveal.set(true);
+        }
+        self.primed = false;
+    }
+
+    /// `n`/`p` at Level 4: scroll to the next or previous change.
+    pub(crate) fn code_change_step(&mut self, delta: isize) {
+        let Some(view) = &self.ws.code_view else {
+            return;
+        };
+        if view.hunk_rows.is_empty() {
+            return;
+        }
+        let last = view.hunk_rows.len() - 1;
+        let next = (self.ws.code_hunk as isize + delta).clamp(0, last as isize) as usize;
+        self.ws.code_hunk = next;
+        let top = view.hunk_rows[next].saturating_sub(SCROLL_CONTEXT) as f32 * CODE_ROW;
+        self.ws
+            .code_view_scroll
+            .set_offset(point(px(0.0), px(-top)));
+    }
+
+    /// Level 4: the code with its diff, read-only.
+    pub(crate) fn code_view_pane(&self, cx: &mut Context<Self>) -> AnyElement {
+        let Some(view) = &self.ws.code_view else {
+            return centered_message("Reading…".to_owned());
+        };
+        if let Some(problem) = &view.problem {
+            return centered_message(problem.clone());
+        }
+        let rows = view.rows.iter().map(|row| {
+            let (mark, bg) = match row.change {
+                RowChange::Added => (Some(ADDED_MARK), Some(ADDED_BG)),
+                RowChange::Removed => (Some(REMOVED_MARK), Some(REMOVED_BG)),
+                RowChange::None => (None, None),
+            };
+            let bg = if row.focus && row.change != RowChange::Removed {
+                Some(CODE_HIGHLIGHT)
+            } else {
+                bg
+            };
+            let text_color = match (row.change, row.focus) {
+                (RowChange::Removed, _) => REMOVED_TEXT,
+                (RowChange::Added, _) | (_, true) => TEXT,
+                _ => MUTED,
+            };
+            div()
+                .flex()
+                .h(px(CODE_ROW))
+                .when_some(bg, |d, bg| d.bg(rgb(bg)))
+                .child(
+                    div()
+                        .w(px(52.0))
+                        .flex_none()
+                        .pr_2()
+                        .text_right()
+                        .text_color(rgb(FAINT))
+                        .child(row.number.map(|n| n.to_string()).unwrap_or_default()),
+                )
+                // The change gutter: a slim bar in the change's colour.
+                .child(
+                    div()
+                        .w(px(3.0))
+                        .flex_none()
+                        .mr_3()
+                        .when_some(mark, |d, mark| d.bg(rgb(mark))),
+                )
+                .child(
+                    div()
+                        .whitespace_nowrap()
+                        .text_color(rgb(text_color))
+                        .child(row.text.clone()),
+                )
+        });
+        let code = div()
+            .id("code-view")
+            .flex()
+            .flex_col()
+            .size_full()
+            .py_2()
+            .overflow_scroll()
+            .track_scroll(&self.ws.code_view_scroll)
+            .on_scroll(cx.listener(|_this, _ev, _window, cx| cx.notify()))
+            .font_family(MONO_FONT)
+            .text_sm()
+            .bg(rgb(CODE_BG))
+            .children(rows);
+        let changes = view.hunk_rows.len();
+        let change_note = match changes {
+            0 if view.base_label.is_empty() => String::new(),
+            0 => format!("no changes ({})", view.base_label),
+            n => format!(
+                "change {} of {n} ({}) · n/p: next/prev",
+                (self.ws.code_hunk + 1).min(n),
+                view.base_label
+            ),
+        };
+        let location = match view.focus {
+            Some((start, end)) => format!("{}:{start}-{end}", view.path),
+            None => view.path.clone(),
+        };
+        div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .child(
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .child(code)
+                    .children(vertical_scrollbar(&self.ws.code_view_scroll, cx)),
+            )
+            .child(
+                div()
+                    .flex()
+                    .gap_3()
+                    .px_4()
+                    .py_2()
+                    .border_t_1()
+                    .border_color(rgb(DIVIDER))
+                    .text_sm()
+                    .child(div().text_color(rgb(TEXT)).child(view.title.clone()))
+                    .child(div().text_color(rgb(FAINT)).child(location))
+                    .child(div().flex_1())
+                    .child(div().text_color(rgb(ADDED_MARK)).child(change_note))
+                    .child(
+                        div()
+                            .text_color(rgb(FAINT))
+                            .child("read-only · editing arrives with the editor".to_owned()),
+                    ),
+            )
+            .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use concede_core::Hunk;
+
+    fn hunk(
+        old_start: u32,
+        old_lines: u32,
+        new_start: u32,
+        new_lines: u32,
+        removed: &[&str],
+    ) -> DiffHunk {
+        DiffHunk {
+            hunk: Hunk {
+                old_start,
+                old_lines,
+                new_start,
+                new_lines,
+            },
+            removed: removed.iter().map(|s| s.to_string()).collect(),
+        }
+    }
+
+    /// Rows as compact strings: "3 x" for line 3 unchanged, "+3 x" added, "- x" removed.
+    fn shape(rows: &[CodeRow]) -> Vec<String> {
+        rows.iter()
+            .map(|r| match (r.change, r.number) {
+                (RowChange::Removed, _) => format!("- {}", r.text),
+                (RowChange::Added, Some(n)) => format!("+{n} {}", r.text),
+                (_, Some(n)) => format!("{n} {}", r.text),
+                (_, None) => unreachable!(),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_change_shows_old_lines_before_the_new_ones() {
+        let content = "a\nB\nc\n";
+        let (rows, hunks) = build_rows(content, &[hunk(2, 1, 2, 1, &["b"])], None);
+        assert_eq!(shape(&rows), vec!["1 a", "- b", "+2 B", "3 c"]);
+        assert_eq!(hunks, vec![1]);
+    }
+
+    #[test]
+    fn deletions_anchor_after_their_line_including_at_the_ends() {
+        // Old: x a b y z ; new: a y. Deleted "x" at the top (after line 0), "b" after
+        // line 1, "z" at the end (after line 2).
+        let content = "a\ny\n";
+        let hunks = [
+            hunk(1, 1, 0, 0, &["x"]),
+            hunk(3, 1, 1, 0, &["b"]),
+            hunk(5, 1, 2, 0, &["z"]),
+        ];
+        let (rows, starts) = build_rows(content, &hunks, None);
+        assert_eq!(shape(&rows), vec!["- x", "1 a", "- b", "2 y", "- z"]);
+        assert_eq!(starts, vec![0, 2, 4]);
+    }
+
+    #[test]
+    fn additions_are_marked_and_focus_is_kept() {
+        let content = "a\nnew1\nnew2\nb\n";
+        let (rows, starts) = build_rows(content, &[hunk(1, 0, 2, 2, &[])], Some((2, 4)));
+        assert_eq!(shape(&rows), vec!["1 a", "+2 new1", "+3 new2", "4 b"]);
+        assert_eq!(starts, vec![1]);
+        assert_eq!(
+            rows.iter().map(|r| r.focus).collect::<Vec<_>>(),
+            vec![false, true, true, true]
+        );
+    }
+
+    #[test]
+    fn no_diff_is_just_the_file() {
+        let (rows, starts) = build_rows("a\n\nc", &[], None);
+        assert_eq!(shape(&rows), vec!["1 a", "2  ", "3 c"]);
+        assert!(starts.is_empty());
+    }
+}

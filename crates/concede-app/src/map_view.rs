@@ -11,7 +11,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::rc::Rc;
 
-use concede_core::{CodeMap, Concede, Heat, MapNode, MapStep, NodeKind};
+use concede_core::{ChangeBase, CodeMap, Concede, Heat, MapNode, MapStep, NodeKind, RepoPath};
 use gpui::{AnyElement, Context, ScrollHandle, canvas, div, point, prelude::*, px, rgb};
 
 use crate::arch_view::ArchModel;
@@ -40,24 +40,54 @@ pub(crate) struct Loaded {
 }
 
 /// Change heat ready for the view: per node id and per component id (ADR 0021). Computed
-/// once on the background task from [`Concede::working_change_set`]; the view only looks
-/// values up. It goes direct rather than through the [`concede_core::Facts`] seam because
-/// the tint needs the reviewed/unreviewed split that a plain fact value would flatten; the
-/// `ChangeFacts` provider remains the seam for extensions and live presence (ADR 0017).
+/// once on the background task from [`Concede::branch_change_set`] (ADR 0022: the branch's
+/// work plus uncommitted edits); the view only looks values up. It goes direct rather than
+/// through the [`concede_core::Facts`] seam because the tint needs the reviewed/unreviewed
+/// split that a plain fact value would flatten; the `ChangeFacts` provider remains the seam
+/// for extensions and live presence (ADR 0017).
 #[derive(Debug, Clone, Default)]
 pub(crate) struct ChangeHeat {
     /// Heat by component id (the architecture level).
     components: BTreeMap<String, Heat>,
-    /// Changed lines across the whole working tree, and how many components they touch,
+    /// Changed lines across the whole change set, and how many components they touch,
     /// for the overview summary.
     pub(crate) total_lines: u32,
     pub(crate) touched_components: usize,
+    /// What the change set is measured against (`None` if git couldn't say).
+    pub(crate) base: Option<ChangeBase>,
+    /// Every changed file, for the Changes list: grouped by component (in name order,
+    /// files outside any component last), then by path.
+    pub(crate) files: Vec<ChangedFile>,
+}
+
+/// One changed file in the Changes list.
+#[derive(Debug, Clone)]
+pub(crate) struct ChangedFile {
+    pub(crate) path: RepoPath,
+    /// Changed lines (new side; a pure deletion counts the two lines around it).
+    pub(crate) lines: u32,
+    /// The owning component's name, if any.
+    pub(crate) component: Option<String>,
 }
 
 impl ChangeHeat {
     /// The heat of a component, if it changed.
     pub(crate) fn component(&self, id: &str) -> Option<Heat> {
         self.components.get(id).copied()
+    }
+
+    /// "since main" / "uncommitted": what the numbers are relative to, for labels.
+    pub(crate) fn base_label(&self) -> String {
+        match &self.base {
+            Some(ChangeBase::Branch(b)) => {
+                let base = b.base_name.strip_prefix("origin/").unwrap_or(&b.base_name);
+                match &b.branch {
+                    Some(branch) => format!("{branch} · since {base}"),
+                    None => format!("since {base}"),
+                }
+            }
+            _ => "uncommitted".to_owned(),
+        }
     }
 }
 
@@ -77,32 +107,54 @@ pub(crate) fn load_map(root: &Path) -> MapState {
     };
     // A failure to read project files only costs Level 1; the structure still shows.
     let components = concede.component_map_of(&code).ok();
-    // The working tree's change set, projected onto nodes and (if we have them) components.
-    // A git failure here just means no heat — the map is unaffected.
+    // The branch's change set, projected onto (if we have them) components, plus the
+    // per-file list. A git failure here just means no heat — the map is unaffected.
     let heat = concede
-        .working_change_set()
-        .map(|changes| {
-            let (components_heat, touched) = match &components {
-                Some(c) => {
-                    let h = changes.component_heat(c);
-                    let touched = h.len();
-                    (h, touched)
-                }
-                None => (BTreeMap::new(), 0),
-            };
-            ChangeHeat {
-                components: components_heat,
-                total_lines: changes
-                    .spans
-                    .iter()
-                    .map(|s| s.lines.end - s.lines.start + 1)
-                    .sum(),
-                touched_components: touched,
-            }
-        })
+        .branch_change_set()
+        .map(|branch| change_heat(branch.base, &branch.changes, components.as_ref()))
         .unwrap_or_default();
     let arch = components.and_then(|components| ArchModel::build(&code, components));
     MapState::Ready(Box::new(Loaded { code, arch, heat }))
+}
+
+/// Roll a change set up for the view: component heat, totals and the Changes list.
+fn change_heat(
+    base: ChangeBase,
+    changes: &concede_core::ChangeSet,
+    components: Option<&concede_core::ComponentMap>,
+) -> ChangeHeat {
+    let components_heat = components
+        .map(|c| changes.component_heat(c))
+        .unwrap_or_default();
+    let mut by_file: BTreeMap<RepoPath, u32> = BTreeMap::new();
+    for span in &changes.spans {
+        *by_file.entry(span.path.clone()).or_default() += span.lines.end - span.lines.start + 1;
+    }
+    let mut files: Vec<ChangedFile> = by_file
+        .into_iter()
+        .map(|(path, lines)| ChangedFile {
+            component: components
+                .and_then(|c| c.owner_of(path.as_str()))
+                .map(|c| c.name.clone()),
+            path,
+            lines,
+        })
+        .collect();
+    // `None` sorts first for Option; put files outside any component last instead.
+    files.sort_by(|a, b| {
+        (a.component.is_none(), &a.component, &a.path).cmp(&(
+            b.component.is_none(),
+            &b.component,
+            &b.path,
+        ))
+    });
+    ChangeHeat {
+        touched_components: components_heat.len(),
+        components: components_heat,
+        total_lines: files.iter().map(|f| f.lines).sum(),
+        base: Some(base),
+        files,
+    }
 }
 
 /// Cards with more members than this collapse, unless the selection is inside them.

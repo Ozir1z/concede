@@ -960,7 +960,7 @@ impl ConcedeRoot {
             .child(graph_area);
         let bar = match (&lens, self.lens_story()) {
             (Some(l), Some(story)) if self.ws.zoom == ZoomLevel::Story => lens_bar(arch, l, &story),
-            _ => self.arch_bar(arch, selected),
+            _ => self.arch_bar(arch, selected, cx),
         };
         div()
             .flex()
@@ -974,7 +974,12 @@ impl ConcedeRoot {
 
     /// The bottom bar: the selected box, what it depends on and what uses it, and the
     /// arrow legend.
-    fn arch_bar(&self, arch: &ArchModel, selected: Option<usize>) -> AnyElement {
+    fn arch_bar(
+        &self,
+        arch: &ArchModel,
+        selected: Option<usize>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let list = |names: Vec<&str>| {
             if names.is_empty() {
                 "nothing".to_owned()
@@ -1080,12 +1085,23 @@ impl ConcedeRoot {
                         .bg(rgb(amber)),
                 )
                 .child(format!(
-                    "{} line{} changed across {} component{}",
+                    "{} · {} line{} changed in {} file{} across {} component{}",
+                    h.base_label(),
                     h.total_lines,
                     if h.total_lines == 1 { "" } else { "s" },
+                    h.files.len(),
+                    if h.files.len() == 1 { "" } else { "s" },
                     h.touched_components,
                     if h.touched_components == 1 { "" } else { "s" },
                 ))
+                .child(div().text_color(rgb(FAINT)).child("g: changes"))
+                // The line opens the Changes list, like `g`.
+                .id("change-line")
+                .cursor_pointer()
+                .on_click(cx.listener(|this, _ev, _window, cx| {
+                    this.toggle_changes();
+                    cx.notify();
+                }))
         });
         div()
             .flex()

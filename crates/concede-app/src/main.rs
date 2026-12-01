@@ -23,6 +23,8 @@
 //!   `v` toggles to the story inbox and back. See ADR 0014 and `map_view`.
 
 mod arch_view;
+mod changes;
+mod code_level;
 mod heat;
 mod levels;
 mod map_view;
@@ -65,7 +67,10 @@ actions!(
         Save,
         Paste,
         ToggleView,
-        StoryLens
+        StoryLens,
+        ToggleChanges,
+        NextChange,
+        PrevChange
     ]
 );
 
@@ -187,6 +192,14 @@ fn key_bindings(config: &KeyConfig) -> Vec<KeyBinding> {
     // Code mode runs under its own key context so the single-letter visual-mode
     // binds above (a, j/k, …) don't fire while typing; see ADR 0009. Only these
     // few keys are bound there — every other key reaches the editor as text input.
+    // The change set (ADR 0022), the same in both presets: `g` opens the Changes list,
+    // `n`/`p` step through a file's changes at Level 4.
+    binds.extend([
+        KeyBinding::new("g", ToggleChanges, CONTEXT),
+        KeyBinding::new("n", NextChange, CONTEXT),
+        KeyBinding::new("p", PrevChange, CONTEXT),
+    ]);
+
     const CODE: Option<&str> = Some("ConcedeCode");
     binds.extend([
         KeyBinding::new("escape", ExitCode, CODE),
@@ -212,6 +225,9 @@ fn key_bindings(config: &KeyConfig) -> Vec<KeyBinding> {
             "save" => KeyBinding::new(key, Save, CODE),
             "toggle_view" => KeyBinding::new(key, ToggleView, CONTEXT),
             "story_lens" => KeyBinding::new(key, StoryLens, CONTEXT),
+            "changes" => KeyBinding::new(key, ToggleChanges, CONTEXT),
+            "next_change" => KeyBinding::new(key, NextChange, CONTEXT),
+            "prev_change" => KeyBinding::new(key, PrevChange, CONTEXT),
             _ => continue,
         };
         binds.push(bind);
@@ -871,6 +887,9 @@ struct ConcedeRoot {
     snapshot: Option<snapshot::Snapshot>,
     /// When the current map read started, so the loading screen can cycle its lines.
     loading_since: Instant,
+    /// A Level 4 read queued by a key or click, started at the next render
+    /// (`code_level::start_code_load`).
+    pending_code: Option<code_level::CodeRequest>,
 }
 
 impl ConcedeRoot {
@@ -887,6 +906,7 @@ impl ConcedeRoot {
             frame_stats: FrameStats::from_env(),
             snapshot: snapshot::Snapshot::from_env(),
             loading_since: Instant::now(),
+            pending_code: None,
         }
     }
 
@@ -1282,6 +1302,8 @@ impl Render for ConcedeRoot {
             self.primed = true;
             cx.notify();
         }
+        // A Level 4 read queued by a key or click since the last frame starts now.
+        self.start_code_load(cx);
         // Keyboard-first: focus the root so key bindings reach it from the start.
         if !self.focused_once {
             self.focused_once = true;
@@ -1295,7 +1317,7 @@ impl Render for ConcedeRoot {
         } else if self.ws.view == View::Map && self.ws.zoom == ZoomLevel::Story {
             "j/k story · enter or double-click: its main project · s/esc lens off"
         } else if self.ws.view == View::Map && self.ws.zoom == ZoomLevel::Code {
-            "j/k scroll · esc back to the structure"
+            "j/k scroll · n/p next/prev change · g changes · esc back"
         } else if self.ws.view == View::Map && self.ws.zoom == ZoomLevel::Architecture {
             if self.vim {
                 "j/k project · l or double-click zoom in · s story lens · h up"
@@ -1369,6 +1391,19 @@ impl Render for ConcedeRoot {
                 .into_any_element()
         };
 
+        // The Changes list floats over whatever level is showing (ADR 0022). The body
+        // always sits in this wrapper so the element tree keeps its shape either way.
+        let show_changes = self.ws.changes_open && self.ws.view == View::Map && !map_loading;
+        let body = div()
+            .relative()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .child(body)
+            .when(show_changes, |d| d.child(self.changes_overlay(cx)))
+            .into_any_element();
+
         // In code mode the root advertises a different key context so the
         // single-letter visual-mode binds don't fire while typing (ADR 0009).
         let key_context = if self.ws.code.is_some() {
@@ -1384,6 +1419,11 @@ impl Render for ConcedeRoot {
             // At Level 1 they move between projects and zoom in; at Level 3, stepping
             // out of a top-level node zooms back out to Level 1.
             .on_action(cx.listener(|this, _: &SelectNext, _window, cx| {
+                if this.ws.changes_open {
+                    this.changes_step(1);
+                    cx.notify();
+                    return;
+                }
                 match (this.ws.view, this.ws.zoom) {
                     (View::Map, ZoomLevel::Architecture) => this.arch_step(1),
                     (View::Map, ZoomLevel::Story) => this.story_step(1),
@@ -1397,6 +1437,11 @@ impl Render for ConcedeRoot {
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &SelectPrev, _window, cx| {
+                if this.ws.changes_open {
+                    this.changes_step(-1);
+                    cx.notify();
+                    return;
+                }
                 match (this.ws.view, this.ws.zoom) {
                     (View::Map, ZoomLevel::Architecture) => this.arch_step(-1),
                     (View::Map, ZoomLevel::Story) => this.story_step(-1),
@@ -1410,12 +1455,36 @@ impl Render for ConcedeRoot {
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &FocusDetail, _window, cx| {
-                this.zoom_in_by_key(false);
+                if this.ws.changes_open {
+                    this.changes_open_selected();
+                } else {
+                    this.zoom_in_by_key(false);
+                }
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &Open, _window, cx| {
-                this.zoom_in_by_key(true);
+                if this.ws.changes_open {
+                    this.changes_open_selected();
+                } else {
+                    this.zoom_in_by_key(true);
+                }
                 cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &ToggleChanges, _window, cx| {
+                this.toggle_changes();
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &NextChange, _window, cx| {
+                if this.ws.view == View::Map && this.ws.zoom == ZoomLevel::Code {
+                    this.code_change_step(1);
+                    cx.notify();
+                }
+            }))
+            .on_action(cx.listener(|this, _: &PrevChange, _window, cx| {
+                if this.ws.view == View::Map && this.ws.zoom == ZoomLevel::Code {
+                    this.code_change_step(-1);
+                    cx.notify();
+                }
             }))
             .on_action(cx.listener(|this, _: &FocusList, _window, cx| {
                 match this.ws.view {
