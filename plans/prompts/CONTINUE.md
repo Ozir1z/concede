@@ -24,7 +24,7 @@ with GPUI. Read these first, in this order; they are the source of truth:
 2. `docs/VISION.md`: goals, principles, interaction model (zoom levels), the ten pillars,
    docs and whiteboard, mission control, extensions. **Amended 2026-11-30 (ADR 0021).**
 3. `docs/STATUS.md`: what's done per phase and the re-planned roadmap.
-4. `docs/decisions/`: ADRs 0001–0021. Most relevant now: **0021** (real-time agency: live
+4. `docs/decisions/`: ADRs 0001–0023 (**0022**: IDE you can work in; **0023**: LLM-structured repos). Most relevant now: **0021** (real-time agency: live
    presence, Level 1 as a lens, the change set as the spine, AI without a mascot), **0015**
    (zoom levels, contract, findings, workspaces), **0016** (type-level edges), **0017**
    (extensions: facts on nodes, MCP-first), **0018** (conventions, docs, whiteboard),
@@ -154,6 +154,11 @@ Order A → D → C → B (user may swap C ahead of D). See ADR 0022 for each st
   capture path as Claude Code, so the whole flow (agent starts → edits land live → story in
   the log → review) can be exercised without spending tokens. Real Claude Code then slots in
   behind the same interface.
+- **LLM-structured repos (ADR 0023)**, right after the fake agent, reusing D's plumbing:
+  a headless run proposes `.concede/architecture.toml` (groups, layers, names, purposes),
+  plus conventions, node notes and agent skills/`CLAUDE.md`; the app only reads the file
+  (no model on load), validates it against the repo, shows it as a reviewable proposal,
+  and hints when it drifts. Test it first with a "fake structurer" scenario.
 - **C.** Real editor at Level 4 (selection, undo/redo, tree-sitter highlighting, save).
 - **B.** Context panel: zoom path as an expandable outline + Changes list.
 

@@ -227,6 +227,10 @@ you can get to work." Order:
     rapid look-and-feel iteration, then D.**
 - **D.** Run an agent from a node: in-context prompt → Claude Code headless → live heat and
   decision-log capture (live presence v1).
+- **LLM-structured repos (ADR 0023):** after the fake agent, a one-off headless run proposes
+  a checked-in structure file (groups, layers, names) plus conventions, notes and agent
+  skills; loading only reads it, the rule-based map stays the baseline, proposals are
+  reviewed and validated, drift is flagged.
 - **C.** A real editor at Level 4: selection, undo/redo, tree-sitter highlighting, save.
 - **B.** Context panel: the zoom path as an expandable outline + the Changes list.
 
