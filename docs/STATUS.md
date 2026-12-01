@@ -220,8 +220,11 @@ you can get to work." Order:
       merge (byte-identical), one file listing for structure + components, and the map no
       longer waits for git (heat fades in; each git spawn is 100–200 ms on this laptop).
     - Readable secondary text on tinted boxes.
-  - Still open: Level 1 doesn't fit 39 projects, so the box with uncommitted work can sit
-    off screen (fit-to-window); the change set still takes 2–6 s in-app on Windows.
+  - Still open (user feedback, end of 2026-12-01): Level 1 doesn't fit 39 projects and has
+    no horizontal scroll, so the box with uncommitted work can sit off screen; opening code
+    at Level 4 takes 1–2 s (must be instant); the change set still takes 2–6 s in-app on
+    Windows; the look "isn't quite there yet". **Next: a performance pass + fit/scroll, then
+    rapid look-and-feel iteration, then D.**
 - **D.** Run an agent from a node: in-context prompt → Claude Code headless → live heat and
   decision-log capture (live presence v1).
 - **C.** A real editor at Level 4: selection, undo/redo, tree-sitter highlighting, save.

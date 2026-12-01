@@ -9,9 +9,11 @@ hands-on session on a real work solution. Verdict: "feels like an overview of co
 IDE yet." Re-planned (ADR 0022): the rest of 5b/5c is paused for an **"IDE you can work in"**
 phase. **Step A is built and tested on the user's real repos** (branch change set with two
 layers — uncommitted loud, branch quiet, `u` toggles; Changes list `g`; inline diff at
-Level 4 with `n`/`p`), plus a load-time fix (15 s → ~1.7 s). Next: chat with the user about
-it, then fit-to-window, then D (agent from a node, starting with a **fake agent** the user
-asked for — scripted edits through the real capture path, no tokens), C, B.*
+Level 4 with `n`/`p`), plus a load-time fix (15 s → ~1.7 s). User's latest feedback: the
+initial overview doesn't fit and there's no horizontal scroll; opening code takes 1–2 s and
+must be instant; the look isn't there yet. **Next: a performance pass + fit/scroll, then
+rapid look-and-feel iteration with the user (screenshot loop), then D** (starting with the
+**fake agent**), C, B.*
 
 ---
 
@@ -114,12 +116,35 @@ by feeding that loop.
   code) with `target/debug` on PATH, then check `concede stories` / `concede inbox`. Ask
   the user how it went; fix capture problems first. Step 5 needs these stories.
 
-## Next: "IDE you can work in" (ADR 0022), step A first
+## Next up (user, 2026-12-01, end of session): performance pass + layout, then looks
+
+Plan this first and get the user's OK (rule 1), then do it before step D:
+
+1. **Opening code at Level 4 must be instant** (now 1–2 s on Windows). Likely causes, measure
+   first with `CONCEDE_FRAME_TRACE=1`: `request_code` runs two `git diff -U0` spawns per open
+   (base + live layer; each spawn is 100–200 ms here before git even works, and a diff
+   against the merge-base is slower), plus an untracked check. Ideas: show the file from disk
+   immediately and paint the diff when it lands; get every file's hunks from the one
+   `git diff` the branch change set already runs (keep them in `BranchChanges`) so opening a
+   changed file needs no spawn; cache per path; prefetch the selected node's file.
+2. **A general performance pass:** profile map load, change set (2–6 s in-app; fewer spawns —
+   batch into one `git diff` with `--numstat`/`-U0`, or gix later, ask before adding),
+   zoom transitions and frame times on the big solution; anything over 16 ms on the UI
+   thread is a bug.
+3. **Level 1 doesn't fit and has no horizontal scroll.** On a 39-project solution the box
+   holding the uncommitted work is off screen. Fit-to-window on open (scale down to fit,
+   with a readable minimum) and pan/scroll both axes beyond that.
+4. **Rapid look-and-feel iteration.** The user wants fast loops on how it looks ("not quite
+   there yet"). Use `examples/snapshot.ps1` to screenshot after each tweak, show the user,
+   adjust; keep tweaks small and committed separately.
+
+## Then: "IDE you can work in" (ADR 0022)
 
 Order A → D → C → B (user may swap C ahead of D). See ADR 0022 for each step.
 
-- **A. Branch change set + inline diff + Changes list — built (commits b8f764c, 6969206),
-  awaiting the user's check.** Ask how it feels on their repos before planning D. Default heat = merge-base with the
+- **A. Branch change set + inline diff + Changes list — done and tested** (b8f764c,
+  6969206, 3c87888 two layers, 08097fc load time). Open questions for the user: should
+  non-code files (`plans/*.md`) be grouped separately or hidden in the Changes list? Default heat = merge-base with the
   default branch (`origin/HEAD`, else `main`/`master`) to the working tree, one `git diff`;
   fallback uncommitted-vs-HEAD on the default branch. Level 4 shows added/changed lines in
   the gutter and removed lines as ghost rows; a Changes list opens each changed file.
