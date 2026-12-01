@@ -173,13 +173,25 @@ Level 3; the home becomes Level 1, Architecture. Reference codebase: eShopOnWeb 
     `Open` action, keymap name `open`); `l`/→ still step into a type's members.
   - ⏳ the user's hands-on check of the whole zoom path (mouse included: clicks can't be
     driven in the snapshot session).
-- Step 5 — change heat + story lens at every level, ripple along edges (Level 2 lens
-  template exists; heat via the fact seam and the Level 3 lens remain)
+- Step 5 — change heat + story lens at every level, ripple along edges ⏳
+  - ✅ 5a (core, ADR 0021): `change_set` — a `ChangeSet` projects onto nodes (heat
+    aggregates member → type → namespace) and components, through the fact seam
+    (`ChangeFacts`); `Concede::working_change_set()` from git working tree vs HEAD.
+  - ⏳ 5b (app): render heat at every level (tint, unreviewed distinct), rewire the Level 2
+    lens onto the core projection and carry it into Level 3, drill to the diff. GUI step.
+  - ⏳ 5c: ripple heat along edges to dependents and tests.
 - Step 6 — zoom to code (Level 4; read-only template exists)
 
-Then: Phase 5 Architecture Contract (declared, AI-proposed), Phase 6 Findings, Phase 7
-Workspaces and mission control (Level 0), then Extensions (MCP-client extensions,
-outside actions governed and logged; ADR 0017). See ADR 0015.
+**Vision round (ADR 0021, 2026-11-30):** the thesis is agency + visual + real time + no
+context switch. New: **live presence** (pillar 10 — a model's work on the map in real time
+off the hook stream), **Level 1 as a lens** (project / domain / layer), the **change set as
+the spine** across levels, **in-context AI with no mascot**, and lean **external-tracker
+stories**. The prototype path pulls live presence ahead of the contract.
+
+Then: live presence v1 (watch an agent edit live; then multi-agent colours → Level 0), then
+Phase 5 Architecture Contract (with domains + conventions), Phase 6 Findings, Phase 7
+Workspaces and mission control, then Extensions (MCP-client extensions, external-tracker
+stories, outside actions governed and logged; ADR 0017). See ADR 0015, 0021.
 
 Docs and whiteboard (ADR 0018): coding conventions join the contract (Phase 5); docs
 become map nodes (early, after Phase 4); a whiteboard on the map's canvas, promotable to

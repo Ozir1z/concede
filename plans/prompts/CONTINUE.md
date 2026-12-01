@@ -4,9 +4,9 @@ This file is the **current** handoff prompt. It is updated at the end of every s
 committed, so after `git pull` on any machine you can paste everything below the line into
 Claude Code at the repo root and carry on. Older prompts in this folder are history.
 
-*Last updated: 2026-11-30, after the level bar, mouse parity and Enter-opens-code (ADR
-0020). Pushed to `origin/main` so the user can continue on another device. Next: the
-user's hands-on check of the zoom path and agent sessions, then step 5.*
+*Last updated: 2026-11-30, after a vision round (ADR 0021) and Phase 4 step 5a (the
+change-set core). Next: step 5b — render change heat at every level and rewire the story
+lens onto the core projection (a GUI step; build with the app running). Then live presence.*
 
 ---
 
@@ -14,23 +14,33 @@ We're building **Concede**, a free, open-source, native IDE for AI-augmented cod
 with GPUI. Read these first, in this order; they are the source of truth:
 
 1. `CLAUDE.md`: commands, layout and working rules (follow them).
-2. `docs/VISION.md`: goals, principles, interaction model (zoom levels), the nine pillars,
-   docs and whiteboard, mission control, extensions.
+2. `docs/VISION.md`: goals, principles, interaction model (zoom levels), the ten pillars,
+   docs and whiteboard, mission control, extensions. **Amended 2026-11-30 (ADR 0021).**
 3. `docs/STATUS.md`: what's done per phase and the re-planned roadmap.
-4. `docs/decisions/`: ADRs 0001–0020. Most relevant now: **0015** (thinking above the
-   code: zoom levels, contract, findings, workspaces, the re-plan), **0016** (type-level
-   edges), **0017** (extensions: facts on nodes, MCP-first), **0018** (conventions, docs as
-   nodes, whiteboard on the map's canvas), **0019** (architecture level, layout engine,
-   as built) and **0020** (readable Level 1, templates for levels 0/2/4, the snapshot loop).
+4. `docs/decisions/`: ADRs 0001–0021. Most relevant now: **0021** (real-time agency: live
+   presence, Level 1 as a lens, the change set as the spine, AI without a mascot), **0015**
+   (zoom levels, contract, findings, workspaces), **0016** (type-level edges), **0017**
+   (extensions: facts on nodes, MCP-first), **0018** (conventions, docs, whiteboard),
+   **0019** (architecture level + layout engine) and **0020** (readable Level 1, level
+   templates, the snapshot loop).
 
 ## The point
 
 AI writes most of the code now; with two or three agents running, people stop reading it
-and lose the architecture and the art of problem solving. Concede gives the thinking back
-by letting the human work **above the code**: zoom levels are levels of thinking (0
-Portfolio, 1 Architecture, 2 Story, 3 Structure, 4 Code). The human decides at levels 0–2,
-agents work at level 4. The decision log (which intent produced which change, recorded at
-write time) is the differentiator.
+and lose the architecture, the art of problem solving — and their *presence*: the loop is
+prompt → spinner → a pile of files you never watched take shape. Concede turns coding back
+into a **continuous visual act with agency in front**. The thesis, now the knife that keeps
+scope honest (ADR 0021), is four things at once: **agency** (human decides and steers),
+**visual** (a place you navigate, not a wall of diff text), **real time** (you watch the
+work happen), and **no context switch** (model and code in one surface, never a terminal
+beside it).
+
+Zoom levels are levels of thinking (0 Portfolio, 1 Architecture, 2 Story, 3 Structure, 4
+Code); the human decides at 0–2, agents work at 4. Two things anchor the product: the
+**decision log** (which intent produced which change, recorded at write time) and **live
+presence** (a model's work shows on the map in real time off the hook stream — pillar 10,
+the "oh wow"). The map and live presence *are* the product; everything else earns its place
+by feeding that loop.
 
 ## Where we are (all on `main`)
 
@@ -56,7 +66,17 @@ write time) is the differentiator.
     are and jumps on click; double-click = Enter everywhere; on Level 3 Enter or
     double-click on a class or member opens its code (`l`/→ still step into members);
     mouse back = Esc.
-- Tests green (`cargo test --workspace`), clippy and fmt clean.
+  - **Step 5a done (ADR 0021): the change-set core** (`concede_core::change_set`). A
+    `ChangeSet` of changed line-spans projects onto `CodeMap` nodes by line overlap (heat
+    aggregates member → type → namespace) and onto components by file ownership, both
+    through the fact seam (`ChangeFacts` is a `FactProvider`; keys `FACT_CHANGED_LINES`,
+    `FACT_UNREVIEWED`). `Concede::working_change_set()` builds one from git working-tree vs
+    HEAD (current lines, unreviewed, no story). Unit + end-to-end tested. **Not yet rendered
+    or wired into the app — that's 5b.**
+- Vision round (ADR 0021): live presence is pillar 10; Level 1 becomes a *lens* (project /
+  domain / layer); the change set is the spine across levels; AI is in-context at every level
+  with no mascot; external-tracker (Jira/DevOps) stories via an MCP extension, lean.
+- Tests green (`cargo test --workspace`: ~123 core), clippy and fmt clean.
 
 ## Open items from the user
 
@@ -71,26 +91,48 @@ write time) is the differentiator.
   code) with `target/debug` on PATH, then check `concede stories` / `concede inbox`. Ask
   the user how it went; fix capture problems first. Step 5 needs these stories.
 
-## Next: Phase 4 step 5 — change heat + story lens at every level
+## Next: Phase 4 step 5b — render change heat at every level
 
-**Show a plan and wait for the user's OK before writing code.** Starting points:
+**This is a GUI step: build it with the app running (the user can launch it) and show a
+screenshot early; the user cares about the first impression.** Show a plan and wait for the
+user's OK before writing code. The core is already done (5a); 5b only renders it and rewires
+the lens. Proposal the user has seen (keep heat subtle to start):
 
-- A second fact provider (ADR 0017 seam, `concede_core::facts`): change heat per node id
-  from the decision log + git (which types/components changed, how recently, by which
-  story). Roll type-level heat up to components with `ComponentMap::owner_of`.
-- Level 1: boxes glow by heat. The Level 2 story lens exists as a template
-  (`ArchModel::lens`, `levels.rs`): move its data onto the fact seam, and carry it into
-  Level 3 (changed types/members marked, with the story's line ranges).
-- Keep the UI cheap: compute in the background with the map; the canvas already paints
-  arrows from precomputed routes.
+- **Heat as always-on tint, not new boxes.** Changed components/types/members glow in
+  proportion to `FACT_CHANGED_LINES`; **unreviewed** change reads in a distinct hue (amber)
+  from reviewed (cooler). Build `ChangeFacts` from `Concede::working_change_set()` on the
+  background task beside the map; read values through `Facts` (ADR 0017), exactly as the
+  structure overlay does.
+- **Level 1 and Level 3:** tint the boxes/rows that changed; the summary line says
+  "N changed across M components."
+- **Rewire the story lens** (`ArchModel::lens` in `arch_view.rs`, `levels.rs`): it's
+  currently component-level and file-count based — move it onto the core projection so it's
+  line-accurate and works at Level 3 too. Then build a *story-attributed* change set from
+  the full log (map recorded hunks → current lines via the `why`/`linemap` machinery, tag
+  each span with its story + review state) so the lens and heat share one source.
+- **Drill-down:** selecting a hot node already opens its code (Level 4, ADR 0020); highlight
+  the change spans there.
+- Keep it cheap: compute in the background with the map; the canvas already paints arrows
+  from precomputed routes. Anything over 16 ms on the UI thread is a bug.
 
-Possible polish (only if the user asks): fit-to-window or semantic zoom for 50+ projects,
-expanding the Tests box, Level 3 restyle to match Level 1, keyboard spatial navigation
-(arrows between layers), real workspaces on Level 0 (Phase 7).
+Then **5c:** ripple heat along edges to dependents and tests at every level (generalise the
+lens's existing ripple).
 
-After step 5: step 6 zoom to code (Level 4). Then Phase 5 Architecture Contract (with conventions), Phase 6 Findings,
-Phase 7 Workspaces and mission control, then Extensions, docs and whiteboard (ADRs
-0015–0018).
+## After step 5: live presence (the "oh wow"), pulled forward
+
+Per ADR 0021 the prototype path now puts **live presence before the contract**:
+
+- **Live presence v1:** turn the capture path into a **watched event bus** — the app
+  file-watches `.concede/` and the worktree (the Phase 2 file-watching deferral), rebuilds
+  the change set incrementally, and animates the heat from step 5 as edits land. Then give
+  each concurrent agent its own colour → Level 0 mission control.
+- Then **Level 1 lenses** (the layer lens is nearly free; the domain lens needs declared
+  domains, so it rides in with the contract), **Phase 5** Architecture Contract (with
+  domains + conventions) and **Phase 6** Findings, then **Extensions** (external-tracker
+  stories + the in-context AI model client live here), docs and whiteboard (ADRs 0015–0018).
+
+Possible polish (only if the user asks): fit-to-window / semantic zoom for 50+ projects,
+expanding the Tests box, Level 3 restyle to match Level 1, keyboard spatial navigation.
 
 ## Setting up on a fresh machine
 
