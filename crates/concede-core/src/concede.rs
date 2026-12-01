@@ -184,8 +184,8 @@ impl<C: ChangeStore> Concede<C> {
     pub fn working_change_set(&self) -> Result<ChangeSet> {
         let head = self.vcs.head()?;
         let mut spans = Vec::new();
-        for path in self.vcs.files()? {
-            for hunk in self.vcs.changed_hunks(head.as_ref(), &path)? {
+        for (path, hunks) in self.vcs.working_tree_changes(head.as_ref())? {
+            for hunk in hunks {
                 spans.push(ChangeSpan {
                     path: path.clone(),
                     lines: hunk.new_side(),

@@ -1,12 +1,13 @@
 //! [`ChangeStore`] implemented by running the `git` binary (ADR 0006).
 
+use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::OnceLock;
 
-use crate::change_store::{ChangeStore, parse_hunk_headers};
+use crate::change_store::{ChangeStore, parse_file_hunks, parse_hunk_headers};
 use crate::error::{Error, Result};
 use crate::model::{BlobId, CommitId, Hunk, RepoPath};
 
@@ -61,6 +62,21 @@ impl GitCli {
             .status
             .success()
             .then(|| stdout_line(&output).to_owned()))
+    }
+
+    /// Untracked files not excluded by `.gitignore` (new files not yet added), sorted.
+    /// These don't appear in `git diff`, so the change set adds them separately.
+    fn untracked_files(&self) -> Result<Vec<RepoPath>> {
+        let out = self.git(["ls-files", "-z", "--others", "--exclude-standard"])?;
+        let mut files: Vec<RepoPath> = out
+            .split('\0')
+            .filter(|p| !p.is_empty())
+            .filter(|p| self.root.join(p).is_file())
+            .filter_map(|p| RepoPath::new(p).ok())
+            .collect();
+        files.sort();
+        files.dedup();
+        Ok(files)
     }
 
     fn empty_blob(&self) -> Result<BlobId> {
@@ -165,6 +181,57 @@ impl ChangeStore for GitCli {
             new.as_str(),
         ])?;
         Ok(parse_hunk_headers(&out))
+    }
+
+    /// The whole working tree versus `base` in one `git diff`, plus untracked files read
+    /// directly — one or two processes total, instead of four or five per file. This is the
+    /// hot path when the app opens a repository (ADR 0021), so it must not scale with the
+    /// file count.
+    fn working_tree_changes(&self, base: Option<&CommitId>) -> Result<Vec<(RepoPath, Vec<Hunk>)>> {
+        let Some(commit) = base else {
+            // No commits yet (rare): the single-diff trick needs a base, so fall back to the
+            // straightforward per-file path.
+            let mut changes = Vec::new();
+            for path in self.files()? {
+                let hunks = self.changed_hunks(None, &path)?;
+                if !hunks.is_empty() {
+                    changes.push((path, hunks));
+                }
+            }
+            return Ok(changes);
+        };
+        // Tracked changes (staged and unstaged) against HEAD, all in one call.
+        let out = self.git([
+            "diff",
+            "-U0",
+            "--no-color",
+            "--no-ext-diff",
+            "--no-textconv",
+            commit.as_str(),
+        ])?;
+        let mut by_path: BTreeMap<RepoPath, Vec<Hunk>> = BTreeMap::new();
+        for (path, hunks) in parse_file_hunks(&out) {
+            if let Ok(path) = RepoPath::new(path) {
+                by_path.entry(path).or_default().extend(hunks);
+            }
+        }
+        // Untracked files aren't in `git diff`: mark each wholly added, counting lines with a
+        // plain read (no git spawn, no blob written to the object store).
+        for path in self.untracked_files()? {
+            let Ok(content) = std::fs::read_to_string(self.root.join(path.as_str())) else {
+                continue; // binary or unreadable: nothing to attribute to the map
+            };
+            let lines = content.lines().count() as u32;
+            if lines > 0 {
+                by_path.entry(path).or_default().push(Hunk {
+                    old_start: 0,
+                    old_lines: 0,
+                    new_start: 1,
+                    new_lines: lines,
+                });
+            }
+        }
+        Ok(by_path.into_iter().collect())
     }
 }
 
@@ -351,6 +418,44 @@ pub(crate) mod tests {
             !git.commit_exists(&CommitId::new("0".repeat(40)).unwrap())
                 .unwrap()
         );
+    }
+
+    #[test]
+    fn working_tree_changes_covers_tracked_edits_and_untracked_files() {
+        use crate::model::LineRange;
+        let repo = TestRepo::new();
+        repo.write("src/A.cs", &lines(10));
+        repo.write("src/B.cs", &lines(10));
+        let base = repo.commit_all("base");
+        let git = repo.store();
+
+        // A clean tree reports nothing.
+        assert!(git.working_tree_changes(Some(&base)).unwrap().is_empty());
+
+        // Edit a tracked file (line 4) and add a new untracked file.
+        let mut a: Vec<String> = lines(10).lines().map(str::to_owned).collect();
+        a[3] = "changed".into();
+        repo.write("src/A.cs", &(a.join("\n") + "\n"));
+        repo.write("src/New.cs", &lines(3));
+
+        let changes = git.working_tree_changes(Some(&base)).unwrap();
+        let find = |name: &str| {
+            changes
+                .iter()
+                .find(|(path, _)| path.as_str() == name)
+                .map(|(_, hunks)| hunks.clone())
+        };
+
+        let a_hunks = find("src/A.cs").expect("A.cs changed");
+        assert!(a_hunks.iter().any(|h| {
+            let r = h.new_side();
+            r.start <= 4 && r.end >= 4
+        }));
+        // The untouched file is absent.
+        assert!(find("src/B.cs").is_none());
+        // The untracked file is wholly added.
+        let new_hunks = find("src/New.cs").expect("New.cs is untracked");
+        assert_eq!(new_hunks[0].new_side(), LineRange::new(1, 3).unwrap());
     }
 
     #[test]
