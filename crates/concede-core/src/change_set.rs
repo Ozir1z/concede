@@ -12,8 +12,11 @@
 //! an extension could contribute.
 
 use std::collections::BTreeMap;
+use std::path::Path;
+use std::sync::Arc;
+use std::time::{Duration, SystemTime};
 
-use crate::change_store::BranchBase;
+use crate::change_store::{BranchBase, BranchDiff, DiffHunk};
 use crate::code_map::CodeMap;
 use crate::components::ComponentMap;
 use crate::facts::{Fact, FactProvider};
@@ -72,6 +75,69 @@ pub struct BranchChanges {
     pub uncommitted: ChangeSet,
     /// HEAD, the base of the uncommitted layer (`None` before the first commit).
     pub head: Option<CommitId>,
+    /// Both layers' hunks by file, so opening a file needs no git. Shared (`Arc`) because
+    /// the view keeps it while background reads use it.
+    pub diffs: Arc<BranchDiffs>,
+}
+
+/// A branch's hunks by file, as of one moment.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BranchDiffs {
+    changes: BTreeMap<RepoPath, Vec<DiffHunk>>,
+    uncommitted: BTreeMap<RepoPath, Vec<DiffHunk>>,
+    /// Just before the diffs were read: a file modified since may not match them.
+    taken: SystemTime,
+    /// Changed files' size and modified time when the diffs had been read.
+    stamps: BTreeMap<RepoPath, Option<Stamp>>,
+}
+
+type Stamp = (u64, SystemTime);
+
+/// File systems stamp with a coarser clock than the system's, so a write just after
+/// `taken` can look slightly older than it.
+const CLOCK_SLACK: Duration = Duration::from_millis(100);
+
+fn stamp(root: &Path, path: &RepoPath) -> Option<Stamp> {
+    let meta = std::fs::metadata(root.join(path.as_str())).ok()?;
+    Some((meta.len(), meta.modified().ok()?))
+}
+
+impl BranchDiffs {
+    pub(crate) fn new(root: &Path, diff: BranchDiff, taken: SystemTime) -> Self {
+        let mut stamps = BTreeMap::new();
+        for (path, _) in diff.changes.iter().chain(&diff.uncommitted) {
+            if !stamps.contains_key(path) {
+                stamps.insert(path.clone(), stamp(root, path));
+            }
+        }
+        Self {
+            changes: diff.changes.into_iter().collect(),
+            uncommitted: diff.uncommitted.into_iter().collect(),
+            taken,
+            stamps,
+        }
+    }
+
+    /// A file's hunks versus the branch's base; empty when it hasn't changed.
+    pub fn changes(&self, path: &RepoPath) -> &[DiffHunk] {
+        self.changes.get(path).map_or(&[], Vec::as_slice)
+    }
+
+    /// A file's hunks versus HEAD; empty when it has nothing uncommitted.
+    pub fn uncommitted(&self, path: &RepoPath) -> &[DiffHunk] {
+        self.uncommitted.get(path).map_or(&[], Vec::as_slice)
+    }
+
+    /// Whether the file may have changed since these hunks were read: it was modified
+    /// after, or (for a changed file) its size or modified time is different. Reads the
+    /// file's metadata; keep it off the UI thread.
+    pub fn is_stale(&self, root: &Path, path: &RepoPath) -> bool {
+        let now = stamp(root, path);
+        if now.is_some_and(|(_, modified)| modified + CLOCK_SLACK >= self.taken) {
+            return true;
+        }
+        self.stamps.get(path).is_some_and(|then| *then != now)
+    }
 }
 
 /// How a change set touches one node (or component): changed lines, and whether any of the
@@ -96,6 +162,22 @@ fn overlap_len(a: LineRange, b: LineRange) -> u32 {
 }
 
 impl ChangeSet {
+    /// Changed files' hunks as unreviewed, story-less spans.
+    pub(crate) fn from_diffs(files: &[(RepoPath, Vec<DiffHunk>)]) -> Self {
+        let spans = files
+            .iter()
+            .flat_map(|(path, hunks)| {
+                hunks.iter().map(|h| ChangeSpan {
+                    path: path.clone(),
+                    lines: h.hunk.new_side(),
+                    story: None,
+                    reviewed: false,
+                })
+            })
+            .collect();
+        Self { spans }
+    }
+
     /// Heat per node id: for each map node, how many of its declared lines a change touches,
     /// and whether any of that change is unreviewed. Nodes with no change are omitted.
     ///
@@ -219,6 +301,35 @@ namespace Shop
     }
 }
 ";
+
+    #[test]
+    fn diffs_go_stale_when_a_file_is_modified_resized_or_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let file = root.join("A.cs");
+        let old = SystemTime::now() - Duration::from_secs(60);
+        let write = |text: &str, modified: SystemTime| {
+            std::fs::write(&file, text).unwrap();
+            let f = std::fs::File::options().write(true).open(&file).unwrap();
+            f.set_modified(modified).unwrap();
+        };
+        write("a\n", old);
+        let diff = BranchDiff {
+            head: None,
+            base: None,
+            changes: vec![(p("A.cs"), Vec::new())],
+            uncommitted: Vec::new(),
+        };
+        let diffs = BranchDiffs::new(root, diff, SystemTime::now());
+        assert!(!diffs.is_stale(root, &p("A.cs")));
+        assert!(!diffs.is_stale(root, &p("never-existed.cs")));
+        write("a\n", SystemTime::now());
+        assert!(diffs.is_stale(root, &p("A.cs")), "modified since");
+        write("a longer one\n", old);
+        assert!(diffs.is_stale(root, &p("A.cs")), "other size, old time");
+        std::fs::remove_file(&file).unwrap();
+        assert!(diffs.is_stale(root, &p("A.cs")), "removed");
+    }
 
     #[test]
     fn heat_aggregates_up_from_member_to_type_to_namespace() {

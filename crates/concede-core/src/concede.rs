@@ -5,8 +5,10 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path};
+use std::sync::Arc;
+use std::time::SystemTime;
 
-use crate::change_set::{BranchChanges, ChangeBase, ChangeSet, ChangeSpan};
+use crate::change_set::{BranchChanges, BranchDiffs, ChangeBase, ChangeSet};
 use crate::change_store::{ChangeStore, DiffHunk};
 use crate::code_map::CodeMap;
 use crate::components::ComponentMap;
@@ -193,7 +195,9 @@ impl<C: ChangeStore> Concede<C> {
     /// story and count as unreviewed; story-attributed change sets come from the log.
     /// Does file I/O and runs git; keep it off the UI thread.
     pub fn working_change_set(&self) -> Result<ChangeSet> {
-        self.change_set_since(self.vcs.head()?.as_ref())
+        let head = self.vcs.head()?;
+        let files = self.vcs.working_tree_changes(head.as_ref())?;
+        Ok(ChangeSet::from_diffs(&files))
     }
 
     /// The branch's change set (ADR 0022): everything since the branch left the default
@@ -201,23 +205,20 @@ impl<C: ChangeStore> Concede<C> {
     /// branch, or with no base found, it falls back to uncommitted-versus-HEAD. What a pull
     /// request would show, and the default heat. Runs git; keep it off the UI thread.
     ///
-    /// Also returns the uncommitted layer on its own (a second diff, against HEAD), so the
-    /// work in progress can be told apart from the branch's commits.
+    /// Also returns the uncommitted layer on its own, so the work in progress can be told
+    /// apart from the branch's commits, and both layers' hunks for showing files.
     pub fn branch_change_set(&self) -> Result<BranchChanges> {
-        let head = self.vcs.head()?;
-        let uncommitted = self.change_set_since(head.as_ref())?;
-        let (base, changes) = match self.vcs.branch_base()? {
-            Some(branch) => {
-                let changes = self.change_set_since(Some(&branch.commit))?;
-                (ChangeBase::Branch(branch), changes)
-            }
-            None => (ChangeBase::Head(head.clone()), uncommitted.clone()),
-        };
+        let taken = SystemTime::now();
+        let diff = self.vcs.branch_diff()?;
         Ok(BranchChanges {
-            base,
-            changes,
-            uncommitted,
-            head,
+            base: match &diff.base {
+                Some(branch) => ChangeBase::Branch(branch.clone()),
+                None => ChangeBase::Head(diff.head.clone()),
+            },
+            changes: ChangeSet::from_diffs(&diff.changes),
+            uncommitted: ChangeSet::from_diffs(&diff.uncommitted),
+            head: diff.head.clone(),
+            diffs: Arc::new(BranchDiffs::new(self.vcs.root(), diff, taken)),
         })
     }
 
@@ -225,22 +226,6 @@ impl<C: ChangeStore> Concede<C> {
     /// diff inline at Level 4. Runs git; keep it off the UI thread.
     pub fn file_diff(&self, base: &ChangeBase, path: &RepoPath) -> Result<Vec<DiffHunk>> {
         self.vcs.file_diff(base.commit(), path)
-    }
-
-    /// Working-tree changes versus `base` as unreviewed, story-less spans.
-    fn change_set_since(&self, base: Option<&CommitId>) -> Result<ChangeSet> {
-        let mut spans = Vec::new();
-        for (path, hunks) in self.vcs.working_tree_changes(base)? {
-            for hunk in hunks {
-                spans.push(ChangeSpan {
-                    path: path.clone(),
-                    lines: hunk.new_side(),
-                    story: None,
-                    reviewed: false,
-                });
-            }
-        }
-        Ok(ChangeSet { spans })
     }
 
     /// Turn a user- or agent-supplied path into a repository path.
@@ -742,6 +727,17 @@ mod tests {
             .flat_map(|h| h.removed.iter().map(String::as_str))
             .collect();
         assert_eq!(removed, vec!["line 5", "line 20"]);
+
+        // The kept hunks are the same diff, in both layers.
+        let order = RepoPath::new("src/Order.cs").unwrap();
+        assert_eq!(branch.diffs.changes(&order), diff);
+        let live: Vec<&str> = branch
+            .diffs
+            .uncommitted(&order)
+            .iter()
+            .flat_map(|h| h.removed.iter().map(String::as_str))
+            .collect();
+        assert_eq!(live, vec!["line 20"]);
     }
 
     #[test]

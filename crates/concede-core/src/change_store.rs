@@ -29,6 +29,21 @@ pub struct DiffHunk {
     pub removed: Vec<String>,
 }
 
+/// Changed files with their hunks, sorted by path.
+pub type FileDiffs = Vec<(RepoPath, Vec<DiffHunk>)>;
+
+/// The working tree measured two ways at once (ADR 0022).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BranchDiff {
+    pub head: Option<CommitId>,
+    /// Where the branch split off, or `None` on the default branch.
+    pub base: Option<BranchBase>,
+    /// Versus `base`, or the same as `uncommitted` when there is none.
+    pub changes: FileDiffs,
+    /// Versus HEAD.
+    pub uncommitted: FileDiffs,
+}
+
 /// What `concede-core` needs from a version-control system.
 ///
 /// Methods are synchronous and may spawn processes or do I/O: call them from the CLI
@@ -80,19 +95,36 @@ pub trait ChangeStore {
         self.diff_blobs(Some(blob), current.as_ref())
     }
 
-    /// Every changed file's working-tree hunks versus `base` (new-side spans), unchanged
-    /// files omitted. The default diffs file by file; a backend can — and `GitCli` does —
-    /// override it to diff the whole working tree at once, which matters on large
-    /// repositories (one process, not four or five per file).
-    fn working_tree_changes(&self, base: Option<&CommitId>) -> Result<Vec<(RepoPath, Vec<Hunk>)>> {
+    /// Every changed file's working-tree hunks versus `base`, unchanged files omitted. The
+    /// default diffs file by file; a backend can, and `GitCli` does, diff the whole working
+    /// tree at once, which matters on large repositories.
+    fn working_tree_changes(&self, base: Option<&CommitId>) -> Result<FileDiffs> {
         let mut changes = Vec::new();
         for path in self.files()? {
-            let hunks = self.changed_hunks(base, &path)?;
+            let hunks = self.file_diff(base, &path)?;
             if !hunks.is_empty() {
                 changes.push((path, hunks));
             }
         }
         Ok(changes)
+    }
+
+    /// The working tree versus the branch's base and versus HEAD. The default asks for each
+    /// part in turn; `GitCli` overrides it to ask git as little as possible.
+    fn branch_diff(&self) -> Result<BranchDiff> {
+        let head = self.head()?;
+        let uncommitted = self.working_tree_changes(head.as_ref())?;
+        let base = self.branch_base()?;
+        let changes = match &base {
+            Some(base) => self.working_tree_changes(Some(&base.commit))?,
+            None => uncommitted.clone(),
+        };
+        Ok(BranchDiff {
+            head,
+            base,
+            changes,
+            uncommitted,
+        })
     }
 
     /// Where the current branch split off the default branch, or `None` when HEAD *is* the
@@ -117,20 +149,76 @@ pub trait ChangeStore {
 }
 
 /// Parse a single-file unified diff (as from `git diff -U0 -- <path>`) into hunks with
-/// their removed lines' text. Each header announces how many `-` and `+` lines follow, so
+/// their removed lines' text.
+pub fn parse_diff_hunks(diff: &str) -> Vec<DiffHunk> {
+    let mut hunks = Vec::new();
+    parse_diff(diff, |line| match line {
+        DiffLine::Hunk(hunk) => hunks.push(DiffHunk {
+            hunk,
+            removed: Vec::new(),
+        }),
+        DiffLine::Removed(text) => push_removed(&mut hunks, text),
+        DiffLine::File(_) => {}
+    });
+    hunks
+}
+
+/// Split a multi-file unified diff (as from `git diff -U0`) into each file's hunks with
+/// their removed text, keyed by its new path. Deleted files are left out: there is nothing
+/// in the working tree to attribute or show.
+pub fn parse_file_diffs(diff: &str) -> Vec<(String, Vec<DiffHunk>)> {
+    let mut files: Vec<(String, Vec<DiffHunk>)> = Vec::new();
+    let mut deleted = false;
+    parse_diff(diff, |line| match line {
+        DiffLine::File(path) => {
+            deleted = path.is_none();
+            if let Some(path) = path {
+                files.push((path.to_owned(), Vec::new()));
+            }
+        }
+        _ if deleted => {}
+        DiffLine::Hunk(hunk) => {
+            if let Some((_, hunks)) = files.last_mut() {
+                hunks.push(DiffHunk {
+                    hunk,
+                    removed: Vec::new(),
+                });
+            }
+        }
+        DiffLine::Removed(text) => {
+            if let Some((_, hunks)) = files.last_mut() {
+                push_removed(hunks, text);
+            }
+        }
+    });
+    files.retain(|(_, hunks)| !hunks.is_empty());
+    files
+}
+
+fn push_removed(hunks: &mut [DiffHunk], text: &str) {
+    if let Some(h) = hunks.last_mut() {
+        h.removed.push(text.to_owned());
+    }
+}
+
+/// The parts of a unified diff we use.
+enum DiffLine<'a> {
+    /// A file's new path, or `None` when the file was deleted.
+    File(Option<&'a str>),
+    Hunk(Hunk),
+    Removed(&'a str),
+}
+
+/// Walk a unified diff. Each hunk header announces how many `-` and `+` lines follow, so
 /// exactly that many are consumed as content: a removed line that itself starts with
 /// `@@ ` or `--- ` is never mistaken for a header. A trailing `\r` (CRLF files) is dropped.
-pub fn parse_diff_hunks(diff: &str) -> Vec<DiffHunk> {
-    let mut hunks: Vec<DiffHunk> = Vec::new();
+fn parse_diff<'a>(diff: &'a str, mut emit: impl FnMut(DiffLine<'a>)) {
     let (mut old_left, mut new_left) = (0u32, 0u32);
     for line in diff.lines() {
         if old_left > 0 || new_left > 0 {
             if let Some(text) = line.strip_prefix('-') {
                 old_left = old_left.saturating_sub(1);
-                if let Some(h) = hunks.last_mut() {
-                    h.removed
-                        .push(text.strip_suffix('\r').unwrap_or(text).to_owned());
-                }
+                emit(DiffLine::Removed(text.strip_suffix('\r').unwrap_or(text)));
                 continue;
             }
             if line.starts_with('+') {
@@ -143,51 +231,23 @@ pub fn parse_diff_hunks(diff: &str) -> Vec<DiffHunk> {
             // Anything else means the counts were off; resynchronise on headers.
             (old_left, new_left) = (0, 0);
         }
-        if let Some(hunk) = parse_hunk_header(line) {
+        if let Some(path) = line.strip_prefix("+++ ") {
+            // Git ends a path that has spaces with a tab.
+            let path = path.strip_suffix('\t').unwrap_or(path);
+            emit(DiffLine::File(
+                (path != "/dev/null").then(|| path.strip_prefix("b/").unwrap_or(path)),
+            ));
+        } else if let Some(hunk) = parse_hunk_header(line) {
             (old_left, new_left) = (hunk.old_lines, hunk.new_lines);
-            hunks.push(DiffHunk {
-                hunk,
-                removed: Vec::new(),
-            });
+            emit(DiffLine::Hunk(hunk));
         }
     }
-    hunks
 }
 
 /// Parse the hunk headers of a unified diff (`@@ -a,b +c,d @@`). Counts default to 1
 /// when omitted, as in git's output.
 pub fn parse_hunk_headers(diff: &str) -> Vec<Hunk> {
     diff.lines().filter_map(parse_hunk_header).collect()
-}
-
-/// Split a multi-file unified diff (as from `git diff -U0`) into each file's new-side hunks,
-/// keyed by its new path. Files shown only as a deletion (`+++ /dev/null`) are left out —
-/// there are no new-side lines to attribute. A `+++ ` line only counts as a file header when
-/// it follows a `--- ` line, so a `-U0` content line that happens to begin with `++ ` isn't
-/// mistaken for one. Paths keep git's spelling (the unquoted form covers our C# sources).
-pub fn parse_file_hunks(diff: &str) -> Vec<(String, Vec<Hunk>)> {
-    let mut files: Vec<(String, Vec<Hunk>)> = Vec::new();
-    let mut current: Option<usize> = None;
-    let mut prev_was_old_header = false;
-    for line in diff.lines() {
-        if prev_was_old_header && line.starts_with("+++ ") {
-            let rest = &line["+++ ".len()..];
-            current = if rest == "/dev/null" {
-                None
-            } else {
-                let path = rest.strip_prefix("b/").unwrap_or(rest).to_owned();
-                files.push((path, Vec::new()));
-                Some(files.len() - 1)
-            };
-        } else if let (true, Some(i), Some(hunk)) =
-            (line.starts_with("@@ "), current, parse_hunk_header(line))
-        {
-            files[i].1.push(hunk);
-        }
-        prev_was_old_header = line.starts_with("--- ");
-    }
-    files.retain(|(_, hunks)| !hunks.is_empty());
-    files
 }
 
 fn parse_hunk_header(line: &str) -> Option<Hunk> {
@@ -282,21 +342,24 @@ index 3333333..4444444 100644
 +two
 +three
 ";
-        let files = parse_file_hunks(diff);
+        let files = parse_file_diffs(diff);
         assert_eq!(files.len(), 2);
         assert_eq!(files[0].0, "src/A.cs");
         assert_eq!(
             files[0].1,
-            vec![Hunk {
-                old_start: 5,
-                old_lines: 1,
-                new_start: 5,
-                new_lines: 1
+            vec![DiffHunk {
+                hunk: Hunk {
+                    old_start: 5,
+                    old_lines: 1,
+                    new_start: 5,
+                    new_lines: 1
+                },
+                removed: vec!["old".to_owned()],
             }]
         );
         assert_eq!(files[1].0, "src/B.cs");
         assert_eq!(
-            files[1].1[0].new_side(),
+            files[1].1[0].hunk.new_side(),
             crate::model::LineRange::new(1, 3).unwrap()
         );
     }
@@ -313,7 +376,35 @@ index 5555555..0000000
 -a
 -b
 ";
-        assert!(parse_file_hunks(diff).is_empty());
+        assert!(parse_file_diffs(diff).is_empty());
+    }
+
+    #[test]
+    fn deletions_between_files_spaces_and_header_like_content_stay_apart() {
+        // A deleted file's lines must not land on the file before it, git's tab after a
+        // path with spaces is dropped, and removed "-- x" reads as content.
+        let diff = "\
+--- a/first.cs
++++ b/first.cs
+@@ -1 +1 @@
+--- looks like a header
++++ also looks like one
+--- a/gone.cs
++++ /dev/null
+@@ -1 +0,0 @@
+-gone
+--- a/My File.cs\t
++++ b/My File.cs\t
+@@ -2 +2 @@
+-old
++new
+";
+        let files = parse_file_diffs(diff);
+        let names: Vec<&str> = files.iter().map(|(p, _)| p.as_str()).collect();
+        assert_eq!(names, vec!["first.cs", "My File.cs"]);
+        assert_eq!(files[0].1.len(), 1);
+        assert_eq!(files[0].1[0].removed, vec!["-- looks like a header"]);
+        assert_eq!(files[1].1[0].removed, vec!["old"]);
     }
 
     #[test]
@@ -327,7 +418,7 @@ diff --git a/x b/x
 @@ -0,0 +1,1 @@
 +++ b/not-a-file
 ";
-        let files = parse_file_hunks(diff);
+        let files = parse_file_diffs(diff);
         assert_eq!(files.len(), 1);
         assert_eq!(files[0].0, "x");
         assert_eq!(files[0].1.len(), 1);

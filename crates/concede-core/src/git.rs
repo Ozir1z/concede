@@ -8,7 +8,8 @@ use std::process::{Command, Output, Stdio};
 use std::sync::OnceLock;
 
 use crate::change_store::{
-    BranchBase, ChangeStore, DiffHunk, parse_diff_hunks, parse_file_hunks, parse_hunk_headers,
+    BranchBase, BranchDiff, ChangeStore, DiffHunk, FileDiffs, parse_diff_hunks, parse_file_diffs,
+    parse_hunk_headers,
 };
 use crate::error::{Error, Result};
 use crate::model::{BlobId, CommitId, Hunk, RepoPath};
@@ -79,6 +80,110 @@ impl GitCli {
         files.sort();
         files.dedup();
         Ok(files)
+    }
+
+    /// HEAD, the current branch and the default branch.
+    fn refs(&self) -> Result<Refs> {
+        let out = self.git([
+            "for-each-ref",
+            "--format=%(HEAD)%00%(refname)%00%(objectname)%00%(symref)",
+            "refs/heads",
+            "refs/remotes/origin",
+        ])?;
+        let (mut head, mut branch, mut origin_head) = (None, None, None);
+        let mut tips: BTreeMap<&str, &str> = BTreeMap::new();
+        for line in out.lines() {
+            let mut fields = line.split('\0');
+            let (Some(mark), Some(name), Some(id), Some(target)) =
+                (fields.next(), fields.next(), fields.next(), fields.next())
+            else {
+                continue;
+            };
+            if let (true, Some(short)) = (mark == "*", name.strip_prefix("refs/heads/")) {
+                head = Some(parse_object_id::<CommitId>(id)?);
+                branch = Some(short.to_owned());
+            }
+            if name == "refs/remotes/origin/HEAD" {
+                origin_head = target.strip_prefix("refs/remotes/");
+            }
+            tips.insert(name, id);
+        }
+        if head.is_none() {
+            head = self.head()?; // detached, or no commits yet
+        }
+        let candidates = origin_head
+            .into_iter()
+            .chain(["origin/main", "origin/master"])
+            .map(|short| (short, format!("refs/remotes/{short}")))
+            .chain(["main", "master"].map(|short| (short, format!("refs/heads/{short}"))));
+        let mut default = None;
+        for (short, full) in candidates {
+            if let Some(id) = tips.get(full.as_str()) {
+                default = Some((short.to_owned(), parse_object_id(id)?));
+                break;
+            }
+        }
+        Ok(Refs {
+            head,
+            branch,
+            default,
+        })
+    }
+
+    /// Where HEAD split off the default branch; see [`ChangeStore::branch_base`].
+    fn base_of(&self, refs: &Refs) -> Result<Option<BranchBase>> {
+        let (Some(head), Some((name, tip))) = (&refs.head, &refs.default) else {
+            return Ok(None);
+        };
+        if head == tip {
+            return Ok(None);
+        }
+        // No merge-base means unrelated histories: there is no branch to speak of.
+        let Some(base) = self.git_ok(["merge-base", head.as_str(), tip.as_str()])? else {
+            return Ok(None);
+        };
+        let commit: CommitId = parse_object_id(&base)?;
+        // HEAD is behind the default branch: nothing of its own.
+        if commit == *head {
+            return Ok(None);
+        }
+        Ok(Some(BranchBase {
+            branch: refs.branch.clone(),
+            base_name: name.clone(),
+            commit,
+        }))
+    }
+
+    /// Tracked files' changes (staged and unstaged) versus a commit, in one call. The
+    /// prefixes are spelled out because the user's config can change or drop them.
+    fn diff_tracked(&self, commit: &str) -> Result<FileDiffs> {
+        let out = self.git([
+            "diff",
+            "-U0",
+            "--no-color",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--src-prefix=a/",
+            "--dst-prefix=b/",
+            commit,
+            "--",
+        ])?;
+        Ok(parse_file_diffs(&out)
+            .into_iter()
+            .filter_map(|(path, hunks)| Some((RepoPath::new(path).ok()?, hunks)))
+            .collect())
+    }
+
+    /// Files as wholly added, counting lines with a plain read. Binary or unreadable files
+    /// are left out: they have no lines to attribute.
+    fn whole_files(&self, paths: Vec<RepoPath>) -> FileDiffs {
+        paths
+            .into_iter()
+            .filter_map(|path| {
+                let hunk = whole_file(&self.root.join(path.as_str()))?;
+                Some((path, vec![hunk]))
+            })
+            .collect()
     }
 
     fn empty_blob(&self) -> Result<BlobId> {
@@ -190,46 +295,7 @@ impl ChangeStore for GitCli {
     /// `main` is often stale; on a local `main` with unpushed commits the base is
     /// `origin/main`, so those commits count as the branch's work.
     fn branch_base(&self) -> Result<Option<BranchBase>> {
-        let Some(head) = self.head()? else {
-            return Ok(None);
-        };
-        let branch = self
-            .git_ok(["symbolic-ref", "--quiet", "--short", "HEAD"])?
-            .filter(|b| !b.is_empty());
-        let mut candidates: Vec<String> = Vec::new();
-        if let Some(target) = self.git_ok([
-            "symbolic-ref",
-            "--quiet",
-            "--short",
-            "refs/remotes/origin/HEAD",
-        ])? {
-            candidates.push(target);
-        }
-        candidates.extend(["origin/main", "origin/master", "main", "master"].map(String::from));
-        for name in candidates {
-            let spec = format!("{name}^{{commit}}");
-            if self
-                .git_ok(["rev-parse", "--verify", "--quiet", spec.as_str()])?
-                .is_none()
-            {
-                continue;
-            }
-            // No merge-base means unrelated histories: there is no branch to speak of.
-            let Some(base) = self.git_ok(["merge-base", "HEAD", name.as_str()])? else {
-                return Ok(None);
-            };
-            let commit: CommitId = parse_object_id(&base)?;
-            // HEAD is the default branch's tip or behind it: nothing of its own.
-            if commit == head {
-                return Ok(None);
-            }
-            return Ok(Some(BranchBase {
-                branch,
-                base_name: name,
-                commit,
-            }));
-        }
-        Ok(None)
+        self.base_of(&self.refs()?)
     }
 
     /// One `git diff -U0` for the file. An untracked file (or one missing from `base`)
@@ -258,75 +324,98 @@ impl ChangeStore for GitCli {
         if in_base {
             return Ok(hunks); // unchanged
         }
-        let Ok(content) = std::fs::read_to_string(self.root.join(path.as_str())) else {
-            return Ok(hunks);
-        };
-        let lines = content.lines().count() as u32;
-        Ok(if lines == 0 {
-            Vec::new()
-        } else {
-            vec![DiffHunk {
-                hunk: Hunk {
-                    old_start: 0,
-                    old_lines: 0,
-                    new_start: 1,
-                    new_lines: lines,
-                },
-                removed: Vec::new(),
-            }]
-        })
+        Ok(whole_file(&self.root.join(path.as_str()))
+            .into_iter()
+            .collect())
     }
 
     /// The whole working tree versus `base` in one `git diff`, plus untracked files read
-    /// directly — one or two processes total, instead of four or five per file. This is the
-    /// hot path when the app opens a repository (ADR 0021), so it must not scale with the
-    /// file count.
-    fn working_tree_changes(&self, base: Option<&CommitId>) -> Result<Vec<(RepoPath, Vec<Hunk>)>> {
+    /// directly: two processes total, however many files there are.
+    fn working_tree_changes(&self, base: Option<&CommitId>) -> Result<FileDiffs> {
         let Some(commit) = base else {
-            // No commits yet (rare): the single-diff trick needs a base, so fall back to the
-            // straightforward per-file path.
-            let mut changes = Vec::new();
-            for path in self.files()? {
-                let hunks = self.changed_hunks(None, &path)?;
-                if !hunks.is_empty() {
-                    changes.push((path, hunks));
-                }
-            }
-            return Ok(changes);
+            // No commits yet (rare): every file is new.
+            return Ok(self.whole_files(self.files()?));
         };
-        // Tracked changes (staged and unstaged) against HEAD, all in one call.
-        let out = self.git([
-            "diff",
-            "-U0",
-            "--no-color",
-            "--no-ext-diff",
-            "--no-textconv",
-            commit.as_str(),
-        ])?;
-        let mut by_path: BTreeMap<RepoPath, Vec<Hunk>> = BTreeMap::new();
-        for (path, hunks) in parse_file_hunks(&out) {
-            if let Ok(path) = RepoPath::new(path) {
-                by_path.entry(path).or_default().extend(hunks);
-            }
-        }
-        // Untracked files aren't in `git diff`: mark each wholly added, counting lines with a
-        // plain read (no git spawn, no blob written to the object store).
-        for path in self.untracked_files()? {
-            let Ok(content) = std::fs::read_to_string(self.root.join(path.as_str())) else {
-                continue; // binary or unreadable: nothing to attribute to the map
-            };
-            let lines = content.lines().count() as u32;
-            if lines > 0 {
-                by_path.entry(path).or_default().push(Hunk {
-                    old_start: 0,
-                    old_lines: 0,
-                    new_start: 1,
-                    new_lines: lines,
-                });
-            }
-        }
-        Ok(by_path.into_iter().collect())
+        let tracked = self.diff_tracked(commit.as_str())?;
+        Ok(merge_diffs(
+            tracked,
+            &self.whole_files(self.untracked_files()?),
+        ))
     }
+
+    /// Independent questions run side by side, and the untracked files, the same for both
+    /// layers, are listed once: five processes, where asking part by part took eleven.
+    fn branch_diff(&self) -> Result<BranchDiff> {
+        // Scoped threads may borrow `self`; they are all joined before the scope ends.
+        let (refs, tracked, untracked) = std::thread::scope(|scope| {
+            let refs = scope.spawn(|| self.refs());
+            let tracked = scope.spawn(|| self.diff_tracked("HEAD"));
+            let untracked = self.untracked_files().map(|f| self.whole_files(f));
+            (join(refs), join(tracked), untracked)
+        });
+        let refs = refs?;
+        if refs.head.is_none() {
+            // No commits yet, so there was no HEAD to diff against.
+            let uncommitted = self.working_tree_changes(None)?;
+            return Ok(BranchDiff {
+                head: None,
+                base: None,
+                changes: uncommitted.clone(),
+                uncommitted,
+            });
+        }
+        let untracked = untracked?;
+        let uncommitted = merge_diffs(tracked?, &untracked);
+        let base = self.base_of(&refs)?;
+        let changes = match &base {
+            Some(base) => merge_diffs(self.diff_tracked(base.commit.as_str())?, &untracked),
+            None => uncommitted.clone(),
+        };
+        Ok(BranchDiff {
+            head: refs.head,
+            base,
+            changes,
+            uncommitted,
+        })
+    }
+}
+
+/// A file as one added hunk; `None` when it is empty, binary or unreadable.
+fn whole_file(path: &Path) -> Option<DiffHunk> {
+    let lines = std::fs::read_to_string(path).ok()?.lines().count() as u32;
+    (lines > 0).then(|| DiffHunk {
+        hunk: Hunk {
+            old_start: 0,
+            old_lines: 0,
+            new_start: 1,
+            new_lines: lines,
+        },
+        removed: Vec::new(),
+    })
+}
+
+/// A scoped thread's result; a panic in it carries on in this thread.
+fn join<T>(handle: std::thread::ScopedJoinHandle<'_, T>) -> T {
+    handle
+        .join()
+        .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+}
+
+/// HEAD and the default branch, from one git call.
+struct Refs {
+    head: Option<CommitId>,
+    /// The current branch, or `None` when HEAD is detached.
+    branch: Option<String>,
+    /// The default branch's short name and tip, if one was found.
+    default: Option<(String, CommitId)>,
+}
+
+fn merge_diffs(tracked: FileDiffs, untracked: &FileDiffs) -> FileDiffs {
+    let mut by_path: BTreeMap<RepoPath, Vec<DiffHunk>> = BTreeMap::new();
+    for (path, hunks) in tracked.into_iter().chain(untracked.iter().cloned()) {
+        by_path.entry(path).or_default().extend(hunks);
+    }
+    by_path.into_iter().collect()
 }
 
 /// How to start git: the executable, and the `PATH` it needs if not ours.
@@ -618,14 +707,14 @@ pub(crate) mod tests {
 
         let a_hunks = find("src/A.cs").expect("A.cs changed");
         assert!(a_hunks.iter().any(|h| {
-            let r = h.new_side();
+            let r = h.hunk.new_side();
             r.start <= 4 && r.end >= 4
         }));
         // The untouched file is absent.
         assert!(find("src/B.cs").is_none());
         // The untracked file is wholly added.
         let new_hunks = find("src/New.cs").expect("New.cs is untracked");
-        assert_eq!(new_hunks[0].new_side(), LineRange::new(1, 3).unwrap());
+        assert_eq!(new_hunks[0].hunk.new_side(), LineRange::new(1, 3).unwrap());
     }
 
     #[test]
@@ -677,6 +766,81 @@ pub(crate) mod tests {
             .map(|(p, _)| p.to_string())
             .collect();
         assert_eq!(files, vec!["src/A.cs", "src/B.cs", "src/C.cs"]);
+    }
+
+    #[test]
+    fn branch_diff_agrees_with_asking_part_by_part() {
+        let repo = TestRepo::new();
+        let git = repo.store();
+        let parts = |git: &GitCli| {
+            let head = git.head().unwrap();
+            let base = git.branch_base().unwrap();
+            let uncommitted = git.working_tree_changes(head.as_ref()).unwrap();
+            let changes = match &base {
+                Some(b) => git.working_tree_changes(Some(&b.commit)).unwrap(),
+                None => uncommitted.clone(),
+            };
+            BranchDiff {
+                head,
+                base,
+                changes,
+                uncommitted,
+            }
+        };
+        repo.write("src/My File.cs", &lines(4));
+        let empty = git.branch_diff().unwrap();
+        assert_eq!(empty, parts(&git), "no commits yet");
+        assert_eq!(empty.changes.len(), 1);
+
+        repo.write("src/A.cs", &lines(6));
+        repo.commit_all("base");
+        // Prefixes the user may have configured must not leak into paths.
+        repo.git(&["config", "diff.mnemonicPrefix", "true"]);
+        assert_eq!(git.branch_diff().unwrap(), parts(&git), "on main, clean");
+
+        repo.git(&["checkout", "-q", "-b", "feature"]);
+        repo.write("src/A.cs", &lines(6).replace("line 2\n", "two\n"));
+        repo.commit_all("branch work");
+        repo.write("src/My File.cs", &lines(4).replace("line 3\n", "three\n"));
+        repo.write("src/New.cs", "new\n");
+        let diff = git.branch_diff().unwrap();
+        assert_eq!(diff, parts(&git));
+        let names = |files: &FileDiffs| -> Vec<String> {
+            files.iter().map(|(p, _)| p.to_string()).collect()
+        };
+        assert_eq!(
+            names(&diff.changes),
+            vec!["src/A.cs", "src/My File.cs", "src/New.cs"]
+        );
+        assert_eq!(
+            names(&diff.uncommitted),
+            vec!["src/My File.cs", "src/New.cs"]
+        );
+
+        // Detached: the same base, but no branch name.
+        repo.git(&["checkout", "-q", "--detach"]);
+        let detached = git.branch_diff().unwrap();
+        assert_eq!(detached.base.as_ref().unwrap().branch, None);
+        assert_eq!(detached.changes, diff.changes);
+    }
+
+    #[test]
+    fn the_default_branch_follows_origin_head() {
+        let repo = TestRepo::new();
+        repo.write("a.txt", "one\n");
+        let base = repo.commit_all("base");
+        repo.git(&["update-ref", "refs/remotes/origin/develop", base.as_str()]);
+        repo.git(&["update-ref", "refs/remotes/origin/main", base.as_str()]);
+        repo.git(&[
+            "symbolic-ref",
+            "refs/remotes/origin/HEAD",
+            "refs/remotes/origin/develop",
+        ]);
+        repo.write("a.txt", "two\n");
+        repo.commit_all("unpushed on main");
+        let found = repo.store().branch_base().unwrap().unwrap();
+        assert_eq!(found.base_name, "origin/develop");
+        assert_eq!(found.branch.as_deref(), Some("main"));
     }
 
     #[test]
