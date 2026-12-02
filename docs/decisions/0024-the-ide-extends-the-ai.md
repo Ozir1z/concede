@@ -26,6 +26,10 @@ the IDE is an extension of the AI. Today capture records edits only.
    bound: searches and shell commands can expose code without a read event, so the UI says
    "no recorded read" where precision matters.
 
+6. **Dependency lines are optional and off by default** (user, 2026-12-02). Projects sit in
+   groups; selecting one marks "uses" and "depends on". A toggle draws the lines. Undeclared
+   dependencies keep an always-on badge, so hiding lines never hides a problem.
+
 ## Alternatives rejected
 
 - **Plan or code as home.** The map was the most natural first screen; both are one step away.
@@ -34,5 +38,4 @@ the IDE is an extension of the AI. Today capture records edits only.
 
 ## Open
 
-- What counts as a big task. Whether lines on a 40-project map give way to groups plus
-  "uses / used by" on the selected project (in the round-two mockup, not decided).
+- What counts as a big task.
