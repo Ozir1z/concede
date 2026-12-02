@@ -342,7 +342,7 @@ impl FrameStats {
         Some(message)
     }
 
-    /// Record a frame's build time and print any resulting log line.
+    /// Record a frame's time and print any resulting log line.
     fn record(&mut self, elapsed: Duration) {
         if let Some(line) = self.record_at(elapsed, Instant::now()) {
             eprintln!("{line}");
@@ -896,6 +896,8 @@ struct ConcedeRoot {
     /// Snapshot tokens that need the change set (`changes`, `change=<n>`), held until it
     /// has been read.
     snapshot_changes: Option<snapshot::Snapshot>,
+    /// A change set read is running.
+    changes_loading: bool,
 }
 
 impl ConcedeRoot {
@@ -914,6 +916,7 @@ impl ConcedeRoot {
             loading_since: Instant::now(),
             pending_code: None,
             snapshot_changes: None,
+            changes_loading: false,
         }
     }
 
@@ -928,28 +931,7 @@ impl ConcedeRoot {
         self.ws.pending_changes = None;
         self.loading_since = Instant::now();
         let root = self.ws.root.clone();
-        // The change set reads in parallel and never holds up the map: heat fades in when
-        // it arrives (ADR 0022).
-        let changes_root = root.clone();
-        cx.spawn(async move |this, cx| {
-            let started = Instant::now();
-            let changes = cx
-                .background_executor()
-                .spawn(async move { map_view::load_changes(&changes_root) })
-                .await;
-            if std::env::var_os("CONCEDE_FRAME_TRACE").is_some() {
-                eprintln!(
-                    "concede: change set read in {:.1}ms",
-                    millis(started.elapsed())
-                );
-            }
-            let _ = this.update(cx, |this, cx| {
-                this.ws.pending_changes = changes;
-                this.project_heat();
-                cx.notify();
-            });
-        })
-        .detach();
+        self.start_changes_load(cx);
         cx.spawn(async move |this, cx| {
             let started = Instant::now();
             let map = cx
@@ -1001,6 +983,36 @@ impl ConcedeRoot {
         .detach();
     }
 
+    /// Read the change set in the background. It never holds up the map: heat fades in when
+    /// it arrives (ADR 0022). Also run again when a file turns out newer than it.
+    pub(crate) fn start_changes_load(&mut self, cx: &mut Context<Self>) {
+        if self.changes_loading {
+            return; // its result is moments away
+        }
+        self.changes_loading = true;
+        let root = self.ws.root.clone();
+        cx.spawn(async move |this, cx| {
+            let started = Instant::now();
+            let changes = cx
+                .background_executor()
+                .spawn(async move { map_view::load_changes(&root) })
+                .await;
+            if std::env::var_os("CONCEDE_FRAME_TRACE").is_some() {
+                eprintln!(
+                    "concede: change set read in {:.1}ms",
+                    millis(started.elapsed())
+                );
+            }
+            let _ = this.update(cx, |this, cx| {
+                this.changes_loading = false;
+                this.ws.pending_changes = changes;
+                this.project_heat();
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     /// Once both the map and the change set are read, project the change set onto the
     /// map's components (cheap) and apply any snapshot tokens that needed it.
     fn project_heat(&mut self) {
@@ -1013,6 +1025,10 @@ impl ConcedeRoot {
         let components = loaded.arch.as_ref().map(|a| &a.components);
         loaded.heat = Some(map_view::change_heat(changes, components));
         self.primed = false;
+        // The list may have changed length under the selection.
+        let count = self.visible_files().len();
+        self.ws.changes_selected = self.ws.changes_selected.min(count.saturating_sub(1));
+        self.refresh_code();
         if let Some(snap) = self.snapshot_changes.take() {
             if let Some(n) = snap.change {
                 self.toggle_changes();
@@ -1353,13 +1369,14 @@ fn code_scroll_pool(data: &AppData) -> Vec<ScrollHandle> {
 
 impl Render for ConcedeRoot {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        // Time the element-tree build; `frame_stats.record` (below) warns if it
-        // exceeds the 16 ms budget (ADR 0010).
+        // Time the frame; `frame_stats.record` (below) warns if it exceeds the 16 ms
+        // budget (ADR 0010).
         let build_start = Instant::now();
         // Draw once more after the first layout, when scroll geometry is known.
         if !self.primed {
             self.primed = true;
-            cx.notify();
+            // Not `cx.notify()` here: a notify during a draw doesn't schedule another one.
+            cx.on_next_frame(window, |_this, _window, cx| cx.notify());
         }
         // A Level 4 read queued by a key or click since the last frame starts now.
         self.start_code_load(cx);
@@ -1670,8 +1687,20 @@ impl Render for ConcedeRoot {
             .children(level_bar)
             .child(body);
 
-        self.frame_stats.record(build_start.elapsed());
-        root
+        // Laid out and painted last, so its paint sees the whole frame on this thread: the
+        // element tree, layout and paint. (Timing only the build missed most of it.)
+        let this = cx.weak_entity();
+        root.child(
+            gpui::canvas(
+                |_bounds, _window, _cx| {},
+                move |_bounds, (), _window, cx| {
+                    let elapsed = build_start.elapsed();
+                    let _ = this.update(cx, |this, _cx| this.frame_stats.record(elapsed));
+                },
+            )
+            .absolute()
+            .size_0(),
+        )
     }
 }
 

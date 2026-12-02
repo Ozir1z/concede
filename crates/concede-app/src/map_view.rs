@@ -10,9 +10,10 @@ use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use concede_core::{
-    ChangeBase, CodeMap, CommitId, Concede, Heat, MapNode, MapStep, NodeKind, RepoPath,
+    BranchDiffs, ChangeBase, CodeMap, Concede, Heat, MapNode, MapStep, NodeKind, RepoPath,
 };
 use gpui::{AnyElement, Context, ScrollHandle, canvas, div, point, prelude::*, px, rgb};
 
@@ -62,8 +63,8 @@ pub(crate) struct ChangeHeat {
     pub(crate) live_components: usize,
     /// What the change set is measured against (`None` if git couldn't say).
     pub(crate) base: Option<ChangeBase>,
-    /// HEAD: the uncommitted layer's base.
-    pub(crate) head: Option<CommitId>,
+    /// Both layers' hunks, so Level 4 opens a file without git.
+    pub(crate) diffs: Option<Arc<BranchDiffs>>,
     /// Every changed file, for the Changes list: grouped by component (in name order,
     /// files outside any component last), then by path.
     pub(crate) files: Vec<ChangedFile>,
@@ -214,7 +215,7 @@ pub(crate) fn change_heat(
         total_lines: files.iter().map(|f| f.lines).sum(),
         live_lines: live_by_file.values().sum(),
         base: Some(branch.base),
-        head: branch.head,
+        diffs: Some(branch.diffs),
         files,
     }
 }
@@ -228,6 +229,9 @@ const CARD_WIDTH: f32 = 290.0;
 /// as compact chips (semantic zoom), keeping a big map's frame inside the budget. A
 /// full card costs ~10 elements per member; a chip costs ~3 in all.
 const DETAIL_BUDGET: usize = 600;
+/// Above this many nodes in one namespace, even the selected one draws its types as chips
+/// and opens only the selected type.
+const SECTION_BUDGET: usize = 250;
 const ROW_HEIGHT: f32 = 22.0;
 
 // Kind colours: types get distinct hues so a region's make-up reads at a glance;
@@ -298,6 +302,15 @@ pub(crate) fn location_label(node: &MapNode) -> String {
         [only] => format!("{}:{}", only.path, only.lines),
         [first, rest @ ..] => format!("{}:{}  (+{} more)", first.path, first.lines, rest.len()),
     }
+}
+
+/// A namespace's types and their members.
+fn node_count(namespace: &MapNode) -> usize {
+    namespace
+        .children
+        .iter()
+        .map(|t| 1 + t.children.len())
+        .sum()
 }
 
 /// Whether `inner` is `outer` or inside it.
@@ -557,7 +570,9 @@ impl ConcedeRoot {
             .child(div().text_sm().text_color(rgb(FAINT)).child(summary))
             .when(selected, |d| d.child(painter.reveal_marker()));
 
-        let compact = painter.compact && !active;
+        // Away from the selection everything is a chip. So it is in a namespace too big to
+        // draw in full, except the type being looked at.
+        let crowded = painter.compact && node_count(node) > SECTION_BUDGET;
         let cards = node
             .children
             .iter()
@@ -565,7 +580,9 @@ impl ConcedeRoot {
             .map(|(i, child)| {
                 let mut child_path = path.clone();
                 child_path.push(i);
-                if compact {
+                let chip = painter.compact && !active
+                    || crowded && !is_within(painter.selected, &child_path);
+                if chip {
                     self.type_chip(child, child_path, painter, cx)
                 } else {
                     self.type_card(child, child_path, false, painter, cx)

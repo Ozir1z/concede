@@ -5,12 +5,14 @@
 //! it; j/k or arrows move, Enter opens the file at Level 4 with its diff, Esc closes. An
 //! overlay for now; step B moves it into the context panel.
 
-use gpui::{AnyElement, Context, div, point, prelude::*, px, rgb};
+use gpui::{AnyElement, Context, div, point, prelude::*, px, rgb, uniform_list};
 
 use crate::map_view::{ChangeHeat, ChangeLayer};
 use crate::{ConcedeRoot, DIVIDER, FAINT, MUTED, PANEL, ROW_HOVER, ROW_SELECTED, TEXT};
 
 const ROW: f32 = 26.0;
+/// The list scrolls beyond this height.
+const MAX_HEIGHT: f32 = 512.0;
 const AMBER: u32 = 0xe5b567;
 /// The quiet layer's text: committed branch work.
 const QUIET: u32 = 0x9a8a6a;
@@ -78,10 +80,101 @@ fn count(n: usize) -> String {
     format!("{n} file{}", if n == 1 { "" } else { "s" })
 }
 
+/// One row, drawn. `n` is its position in the list.
+fn change_row(
+    heat: &ChangeHeat,
+    n: usize,
+    row: Row,
+    selected_file: Option<usize>,
+    cx: &Context<ConcedeRoot>,
+) -> AnyElement {
+    match row {
+        Row::Section(title) => div()
+            .w_full()
+            .h(px(ROW))
+            .flex()
+            .items_end()
+            .px_3()
+            .pb_1()
+            .text_sm()
+            .text_color(rgb(TEXT))
+            .child(title)
+            .into_any_element(),
+        Row::Component(name) => div()
+            .w_full()
+            .h(px(ROW))
+            .flex()
+            .items_end()
+            .px_3()
+            .pb_1()
+            .text_xs()
+            .text_color(rgb(FAINT))
+            .child(name)
+            .into_any_element(),
+        Row::File { file, live } => {
+            let f = &heat.files[file];
+            let selected = Some(file) == selected_file;
+            let (dir, name) = match f.path.as_str().rsplit_once('/') {
+                Some((dir, name)) => (format!("{dir}/"), name.to_owned()),
+                None => (String::new(), f.path.to_string()),
+            };
+            let lines = if live { f.live_lines } else { f.lines };
+            div()
+                .id(("change", n))
+                .w_full()
+                .h(px(ROW))
+                .flex()
+                .items_center()
+                .gap_2()
+                .px_3()
+                .text_sm()
+                .cursor_pointer()
+                .when(selected, |d| d.bg(rgb(ROW_SELECTED)))
+                .when(!selected, |d| d.hover(|s| s.bg(rgb(ROW_HOVER))))
+                .on_click(cx.listener(move |this, _ev, _window, cx| {
+                    if let Some(pos) = this.visible_files().iter().position(|&x| x == file) {
+                        this.ws.changes_selected = pos;
+                        this.changes_open_selected();
+                    }
+                    cx.notify();
+                }))
+                // A slim mark: loud for work in progress, quiet for committed.
+                .child(div().flex_none().w(px(3.0)).h(px(14.0)).bg(rgb(if live {
+                    AMBER
+                } else {
+                    DIVIDER
+                })))
+                .child(
+                    div()
+                        .flex_none()
+                        .text_color(rgb(if live { TEXT } else { MUTED }))
+                        .child(name),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_xs()
+                        .text_color(rgb(FAINT))
+                        .child(dir),
+                )
+                .child(
+                    div()
+                        .flex_none()
+                        .text_xs()
+                        .text_color(rgb(if live { AMBER } else { QUIET }))
+                        .child(format!("{lines} line{}", if lines == 1 { "" } else { "s" })),
+                )
+                .into_any_element()
+        }
+    }
+}
+
 impl ConcedeRoot {
     /// The files in list order (indices into `ChangeHeat::files`); the selection is a
     /// position in this order.
-    fn visible_files(&self) -> Vec<usize> {
+    pub(crate) fn visible_files(&self) -> Vec<usize> {
         let Some(heat) = self.ws.heat() else {
             return Vec::new();
         };
@@ -145,6 +238,7 @@ impl ConcedeRoot {
             ChangeLayer::All => ChangeLayer::Uncommitted,
             ChangeLayer::Uncommitted => ChangeLayer::All,
         };
+        self.refresh_code();
         let count = self.visible_files().len();
         self.ws.changes_selected = self.ws.changes_selected.min(count.saturating_sub(1));
         self.primed = false;
@@ -183,89 +277,9 @@ impl ConcedeRoot {
             return div().into_any_element();
         };
         let selected_file = self.visible_files().get(self.ws.changes_selected).copied();
-        let rows = rows(heat, self.ws.change_layer);
-        let shown = rows
-            .iter()
-            .filter(|r| matches!(r, Row::File { .. }))
-            .count();
-        let list = rows.into_iter().enumerate().map(|(n, row)| match row {
-            Row::Section(title) => div()
-                .h(px(ROW))
-                .flex()
-                .items_end()
-                .px_3()
-                .pb_1()
-                .text_sm()
-                .text_color(rgb(TEXT))
-                .child(title)
-                .into_any_element(),
-            Row::Component(name) => div()
-                .h(px(ROW))
-                .flex()
-                .items_end()
-                .px_3()
-                .pb_1()
-                .text_xs()
-                .text_color(rgb(FAINT))
-                .child(name)
-                .into_any_element(),
-            Row::File { file, live } => {
-                let f = &heat.files[file];
-                let selected = Some(file) == selected_file;
-                let (dir, name) = match f.path.as_str().rsplit_once('/') {
-                    Some((dir, name)) => (format!("{dir}/"), name.to_owned()),
-                    None => (String::new(), f.path.to_string()),
-                };
-                let lines = if live { f.live_lines } else { f.lines };
-                div()
-                    .id(("change", n))
-                    .h(px(ROW))
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .px_3()
-                    .text_sm()
-                    .cursor_pointer()
-                    .when(selected, |d| d.bg(rgb(ROW_SELECTED)))
-                    .when(!selected, |d| d.hover(|s| s.bg(rgb(ROW_HOVER))))
-                    .on_click(cx.listener(move |this, _ev, _window, cx| {
-                        if let Some(pos) = this.visible_files().iter().position(|&x| x == file) {
-                            this.ws.changes_selected = pos;
-                            this.changes_open_selected();
-                        }
-                        cx.notify();
-                    }))
-                    // A slim mark: loud for work in progress, quiet for committed.
-                    .child(div().flex_none().w(px(3.0)).h(px(14.0)).bg(rgb(if live {
-                        AMBER
-                    } else {
-                        DIVIDER
-                    })))
-                    .child(
-                        div()
-                            .flex_none()
-                            .text_color(rgb(if live { TEXT } else { MUTED }))
-                            .child(name),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .text_xs()
-                            .text_color(rgb(FAINT))
-                            .child(dir),
-                    )
-                    .child(
-                        div()
-                            .flex_none()
-                            .text_xs()
-                            .text_color(rgb(if live { AMBER } else { QUIET }))
-                            .child(format!("{lines} line{}", if lines == 1 { "" } else { "s" })),
-                    )
-                    .into_any_element()
-            }
-        });
+        let all = rows(heat, self.ws.change_layer);
+        let shown = all.iter().filter(|r| matches!(r, Row::File { .. })).count();
+        let height = (all.len() as f32 * ROW).min(MAX_HEIGHT);
         let body = if shown == 0 {
             div()
                 .p_4()
@@ -274,17 +288,27 @@ impl ConcedeRoot {
                 .child("No changes.")
                 .into_any_element()
         } else {
-            div()
-                .id("changes-list")
-                .flex()
-                .flex_col()
-                .flex_1()
-                .min_h_0()
-                .pb_2()
-                .overflow_y_scroll()
-                .track_scroll(&self.ws.changes_scroll)
-                .children(list)
-                .into_any_element()
+            // Only the rows in view are built: a long branch has hundreds. `cx.processor`
+            // hands the list a closure that gets the view back when it draws.
+            uniform_list(
+                "changes-list",
+                all.len(),
+                cx.processor(move |this, range: std::ops::Range<usize>, _window, cx| {
+                    let Some(heat) = this.ws.heat() else {
+                        return Vec::new();
+                    };
+                    let mut rows = rows(heat, this.ws.change_layer);
+                    let end = range.end.min(rows.len());
+                    rows.drain(range.start.min(end)..end)
+                        .enumerate()
+                        .map(|(i, row)| change_row(heat, range.start + i, row, selected_file, cx))
+                        .collect()
+                }),
+            )
+            .h(px(height))
+            .mb_2()
+            .track_scroll(&self.ws.changes_list_scroll)
+            .into_any_element()
         };
         let keys = if heat.layered() {
             "⏎ open · u layer · esc"
@@ -296,7 +320,6 @@ impl ConcedeRoot {
             .top_3()
             .right_4()
             .w(px(560.0))
-            .max_h(px(560.0))
             .flex()
             .flex_col()
             .bg(rgb(PANEL))

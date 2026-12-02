@@ -3,22 +3,29 @@
 //! used to be — and the zoomed-into node's lines highlighted. Reached by zooming into a
 //! Level 3 node, or straight from the Changes list. Read-only until the editor (step C).
 //!
-//! The file and its diff are read on a background task (a `git diff` is tens of
-//! milliseconds on Windows). State transitions stay synchronous: `request_code` queues a
+//! The file is read on a background task; its diff comes from the change set already in
+//! memory ([`BranchDiffs`]), so opening runs no git. When the change set isn't there yet, or
+//! the file was modified after it was read, the text shows at once and the marks follow when
+//! a fresh change set arrives. State transitions stay synchronous: `request_code` queues a
 //! read and the next render — which every action triggers — starts it, so the many sync
 //! callers (keys, level bar, snapshots) don't all need a `Context`.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Instant;
 
-use concede_core::{ChangeBase, CodeMap, Concede, DiffHunk, RepoPath};
-use gpui::{AnyElement, Context, div, point, prelude::*, px, rgb};
+use concede_core::{BranchDiffs, CodeMap, DiffHunk, RepoPath};
+use gpui::{
+    AnyElement, Context, ListHorizontalSizingBehavior, div, point, prelude::*, px, rgb,
+    uniform_list,
+};
 
 use crate::map_view::ChangeLayer;
 use crate::workspace::ZoomLevel;
 use crate::{
     CODE_BG, CODE_HIGHLIGHT, ConcedeRoot, DIVIDER, FAINT, MONO_FONT, MUTED, TEXT, centered_message,
-    vertical_scrollbar,
+    horizontal_scrollbar, vertical_scrollbar,
 };
 
 /// One code row's height, so scrolling to a row is exact.
@@ -67,7 +74,12 @@ pub(crate) struct CodeView {
     pub(crate) title: String,
     /// The zoomed-into node's lines, if opened from a node.
     pub(crate) focus: Option<(u32, u32)>,
-    pub(crate) rows: Vec<CodeRow>,
+    /// Shared with the list's row closure, which must own what it draws.
+    pub(crate) rows: Arc<Vec<CodeRow>>,
+    /// The row with the longest text, which sets the scrollable width.
+    longest: usize,
+    /// Where the marks stand.
+    marks: Marks,
     /// The first row of each change, in order, for `n`/`p`.
     pub(crate) hunk_rows: Vec<usize>,
     /// What the diff is measured against, for the footer.
@@ -76,6 +88,28 @@ pub(crate) struct CodeView {
     pub(crate) live_changes: usize,
     /// Shown instead of the code when the file couldn't be read.
     pub(crate) problem: Option<String>,
+}
+
+/// Whether a view's change marks can be trusted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Marks {
+    Shown,
+    /// Waiting for the change set's first read.
+    Waiting,
+    /// The file is newer than the change set, which has to be read again.
+    Stale,
+}
+
+/// The row to put at the top after a view's rows were rebuilt, so what the reader was
+/// looking at stays put: the row with the same line number as the old top row, or the
+/// nearest numbered row below it (ghost rows come and go).
+fn same_place(old: &[CodeRow], top: usize, new: &[CodeRow]) -> usize {
+    let Some(line) = old.iter().skip(top).find_map(|r| r.number) else {
+        return new.len().saturating_sub(1);
+    };
+    new.iter()
+        .position(|r| r.number.is_some_and(|n| n >= line))
+        .unwrap_or(new.len().saturating_sub(1))
 }
 
 impl CodeView {
@@ -98,11 +132,13 @@ pub(crate) struct CodeRequest {
     pub(crate) path: RepoPath,
     pub(crate) title: String,
     pub(crate) focus: Option<(u32, u32)>,
-    pub(crate) base: Option<ChangeBase>,
-    /// The uncommitted layer's base (HEAD), to tell live rows from committed ones. `None`
-    /// when the two layers are the same (on the default branch, or "uncommitted only").
-    pub(crate) live_base: Option<ChangeBase>,
+    /// `None` while the change set is being read.
+    pub(crate) diffs: Option<Arc<BranchDiffs>>,
+    /// Only uncommitted changes, instead of both layers.
+    pub(crate) uncommitted_only: bool,
     pub(crate) base_label: String,
+    /// Rebuilding the file already shown: keep the reader's place.
+    pub(crate) keep_place: bool,
 }
 
 /// Lay out a file's rows with its diff: each hunk's removed lines go as ghost rows just
@@ -195,13 +231,16 @@ fn non_empty(text: &str) -> String {
     }
 }
 
-/// Read a file and its diff. Blocking: run on the background executor.
+/// Read a file and lay it out with the hunks in memory. Blocking (a file read): run on the
+/// background executor.
 fn load_code(root: &Path, request: CodeRequest) -> CodeView {
     let mut view = CodeView {
         path: request.path.to_string(),
         title: request.title,
         focus: request.focus,
-        rows: Vec::new(),
+        rows: Arc::default(),
+        longest: 0,
+        marks: Marks::Waiting,
         hunk_rows: Vec::new(),
         base_label: request.base_label,
         live_changes: 0,
@@ -214,24 +253,33 @@ fn load_code(root: &Path, request: CodeRequest) -> CodeView {
             return view;
         }
     };
-    // No diff (no base, or git failing) just means no change marks.
-    let concede = Concede::discover(root).ok();
-    let diff = |base: &ChangeBase| {
-        concede
-            .as_ref()
-            .and_then(|c| c.file_diff(base, &request.path).ok())
-    };
-    let hunks = request.base.as_ref().and_then(diff).unwrap_or_default();
-    let live = request
-        .live_base
-        .as_ref()
-        .map(|b| diff(b).unwrap_or_default());
-    (view.rows, view.hunk_rows) = build_rows(&content, &hunks, live.as_deref(), request.focus);
-    view.live_changes = view
-        .rows
+    let (mut hunks, mut live): (&[DiffHunk], Option<&[DiffHunk]>) = (&[], None);
+    if let Some(diffs) = &request.diffs {
+        // Checked after reading the text, so an edit in between is caught too. Marks that
+        // may not fit the text would point at the wrong lines: better none for a moment.
+        if diffs.is_stale(root, &request.path) {
+            view.marks = Marks::Stale;
+        } else {
+            view.marks = Marks::Shown;
+            let uncommitted = diffs.uncommitted(&request.path);
+            if request.uncommitted_only {
+                hunks = uncommitted;
+            } else {
+                hunks = diffs.changes(&request.path);
+                live = Some(uncommitted);
+            }
+        }
+    }
+    let (rows, hunk_rows) = build_rows(&content, hunks, live, request.focus);
+    view.live_changes = rows
         .iter()
         .filter(|r| r.change == RowChange::Added { live: true })
         .count();
+    view.longest = (0..rows.len())
+        .max_by_key(|&i| rows[i].text.len())
+        .unwrap_or(0);
+    view.rows = Arc::new(rows);
+    view.hunk_rows = hunk_rows;
     view
 }
 
@@ -258,6 +306,57 @@ pub(crate) fn node_request(
         title,
         (location.lines.start, location.lines.end),
     ))
+}
+
+/// One row: line number, change gutter, text.
+fn code_row(row: &CodeRow) -> AnyElement {
+    let (mark, bg) = match row.change {
+        RowChange::Added { live: true } => (Some(ADDED_MARK), Some(ADDED_BG)),
+        RowChange::Added { live: false } => (Some(COMMITTED_MARK), Some(COMMITTED_BG)),
+        RowChange::Removed => (Some(REMOVED_MARK), Some(REMOVED_BG)),
+        RowChange::None => (None, None),
+    };
+    let bg = if row.focus && row.change != RowChange::Removed {
+        Some(CODE_HIGHLIGHT)
+    } else {
+        bg
+    };
+    let text_color = match (row.change, row.focus) {
+        (RowChange::Removed, _) => REMOVED_TEXT,
+        (RowChange::Added { live: true }, _) | (_, true) => TEXT,
+        _ => MUTED,
+    };
+    div()
+        .flex()
+        .w_full()
+        .h(px(CODE_ROW))
+        .when_some(bg, |d, bg| d.bg(rgb(bg)))
+        .child(
+            div()
+                .w(px(52.0))
+                .flex_none()
+                .pr_2()
+                .text_right()
+                .text_color(rgb(FAINT))
+                .child(row.number.map(|n| n.to_string()).unwrap_or_default()),
+        )
+        // The change gutter: a slim bar in the change's colour.
+        .child(
+            div()
+                .w(px(3.0))
+                .flex_none()
+                .mr_3()
+                .when_some(mark, |d, mark| d.bg(rgb(mark))),
+        )
+        .child(
+            div()
+                .flex_none()
+                .pr_4()
+                .whitespace_nowrap()
+                .text_color(rgb(text_color))
+                .child(row.text.clone()),
+        )
+        .into_any_element()
 }
 
 impl ConcedeRoot {
@@ -292,35 +391,60 @@ impl ConcedeRoot {
 
     /// Switch to Level 4 and queue the read; `start_code_load` runs it at the next render.
     fn request_code(&mut self, path: RepoPath, title: String, focus: Option<(u32, u32)>) {
-        // Under "uncommitted only" (or on the default branch) the diff is against HEAD and
-        // every change is live; otherwise against the branch base, HEAD marking what's live.
-        let layer = self.ws.change_layer;
-        let (base, live_base, base_label) = match self.ws.heat() {
-            Some(heat) if heat.layered() && layer == ChangeLayer::All => (
-                heat.base.clone(),
-                Some(ChangeBase::Head(heat.head.clone())),
-                heat.base_label(),
-            ),
-            Some(heat) if heat.layered() => (
-                Some(ChangeBase::Head(heat.head.clone())),
-                None,
-                "uncommitted".to_owned(),
-            ),
-            Some(heat) => (heat.base.clone(), None, heat.base_label()),
-            None => (None, None, String::new()),
-        };
-        self.ws.code_generation += 1;
         self.ws.code_view = None;
         self.ws.code_hunk = 0;
+        self.queue_code(path, title, focus, false);
+        self.ws.zoom = ZoomLevel::Code;
+    }
+
+    /// The change set arrived, was read again, or shows other layers: redo the marks of the
+    /// file at Level 4, in place.
+    pub(crate) fn refresh_code(&mut self) {
+        if self.ws.zoom != ZoomLevel::Code {
+            return;
+        }
+        if let Some(request) = self.pending_code.take() {
+            // Not started yet: ask again with what is known now.
+            self.queue_code(
+                request.path,
+                request.title,
+                request.focus,
+                request.keep_place,
+            );
+        } else if let Some(view) = &self.ws.code_view
+            && let Ok(path) = RepoPath::new(view.path.clone())
+        {
+            let (title, focus) = (view.title.clone(), view.focus);
+            self.queue_code(path, title, focus, true);
+        }
+    }
+
+    fn queue_code(
+        &mut self,
+        path: RepoPath,
+        title: String,
+        focus: Option<(u32, u32)>,
+        keep_place: bool,
+    ) {
+        let layer = self.ws.change_layer;
+        let (diffs, uncommitted_only, base_label) = match self.ws.heat() {
+            Some(heat) if heat.layered() && layer == ChangeLayer::All => {
+                (heat.diffs.clone(), false, heat.base_label())
+            }
+            // On the default branch everything is uncommitted anyway.
+            Some(heat) => (heat.diffs.clone(), true, "uncommitted".to_owned()),
+            None => (None, false, String::new()),
+        };
+        self.ws.code_generation += 1;
         self.pending_code = Some(CodeRequest {
             path,
             title,
             focus,
-            base,
-            live_base,
+            diffs,
+            uncommitted_only,
             base_label,
+            keep_place,
         });
-        self.ws.zoom = ZoomLevel::Code;
         self.primed = false;
     }
 
@@ -329,8 +453,10 @@ impl ConcedeRoot {
         let Some(request) = self.pending_code.take() else {
             return;
         };
+        let started = Instant::now();
         let root: PathBuf = self.ws.root.clone();
         let generation = self.ws.code_generation;
+        let keep_place = request.keep_place;
         cx.spawn(async move |this, cx| {
             let view = cx
                 .background_executor()
@@ -341,21 +467,58 @@ impl ConcedeRoot {
                 if this.ws.code_generation != generation || this.ws.zoom != ZoomLevel::Code {
                     return; // a newer read started, or we left Level 4
                 }
-                let top = view.landing_row().saturating_sub(SCROLL_CONTEXT) as f32 * CODE_ROW;
-                this.ws.code_hunk = view
-                    .hunk_rows
-                    .iter()
-                    .position(|&r| r >= view.landing_row())
-                    .unwrap_or(0);
-                this.ws.code_view = Some(view);
-                this.ws
-                    .code_view_scroll
-                    .set_offset(point(px(0.0), px(-top)));
-                this.primed = false;
+                if std::env::var_os("CONCEDE_FRAME_TRACE").is_some() {
+                    eprintln!(
+                        "concede: code opened in {:.1}ms ({:?}, {} rows)",
+                        crate::millis(started.elapsed()),
+                        view.marks,
+                        view.rows.len()
+                    );
+                }
+                // A rebuild that found the file stale again waits for the next open, so a
+                // file that keeps changing can't keep git running.
+                let read_again = view.marks == Marks::Stale && !keep_place;
+                // The change set may have arrived while this was being read.
+                let missed = view.marks == Marks::Waiting && this.ws.heat().is_some();
+                this.show_code(view, keep_place);
+                if missed {
+                    this.refresh_code();
+                }
+                if read_again {
+                    this.start_changes_load(cx);
+                }
                 cx.notify();
             });
         })
         .detach();
+    }
+
+    /// Put a read view on screen: at its landing row, or where the reader was.
+    fn show_code(&mut self, view: CodeView, keep_place: bool) {
+        let handle = &self.ws.code_view_scroll;
+        let offset = handle.offset();
+        let old = self.ws.code_view.as_ref().filter(|_| keep_place);
+        let target = match old {
+            Some(old) => {
+                let scrolled = (-f32::from(offset.y)).max(0.0);
+                let top = (scrolled / CODE_ROW) as usize;
+                let place = same_place(&old.rows, top, &view.rows) as f32 * CODE_ROW;
+                point(offset.x, px(-(place + scrolled % CODE_ROW)))
+            }
+            None => {
+                let top = view.landing_row().saturating_sub(SCROLL_CONTEXT) as f32 * CODE_ROW;
+                point(px(0.0), px(-top))
+            }
+        };
+        handle.set_offset(target);
+        let from = if old.is_some() {
+            (-f32::from(target.y) / CODE_ROW) as usize
+        } else {
+            view.landing_row()
+        };
+        self.ws.code_hunk = view.hunk_rows.iter().position(|&r| r >= from).unwrap_or(0);
+        self.ws.code_view = Some(view);
+        self.primed = false;
     }
 
     /// Back from Level 4 to where it was opened from.
@@ -395,70 +558,35 @@ impl ConcedeRoot {
         if let Some(problem) = &view.problem {
             return centered_message(problem.clone());
         }
-        let rows = view.rows.iter().map(|row| {
-            let (mark, bg) = match row.change {
-                RowChange::Added { live: true } => (Some(ADDED_MARK), Some(ADDED_BG)),
-                RowChange::Added { live: false } => (Some(COMMITTED_MARK), Some(COMMITTED_BG)),
-                RowChange::Removed => (Some(REMOVED_MARK), Some(REMOVED_BG)),
-                RowChange::None => (None, None),
-            };
-            let bg = if row.focus && row.change != RowChange::Removed {
-                Some(CODE_HIGHLIGHT)
-            } else {
-                bg
-            };
-            let text_color = match (row.change, row.focus) {
-                (RowChange::Removed, _) => REMOVED_TEXT,
-                (RowChange::Added { live: true }, _) | (_, true) => TEXT,
-                _ => MUTED,
-            };
-            div()
-                .flex()
-                .h(px(CODE_ROW))
-                .when_some(bg, |d, bg| d.bg(rgb(bg)))
-                .child(
-                    div()
-                        .w(px(52.0))
-                        .flex_none()
-                        .pr_2()
-                        .text_right()
-                        .text_color(rgb(FAINT))
-                        .child(row.number.map(|n| n.to_string()).unwrap_or_default()),
-                )
-                // The change gutter: a slim bar in the change's colour.
-                .child(
-                    div()
-                        .w(px(3.0))
-                        .flex_none()
-                        .mr_3()
-                        .when_some(mark, |d, mark| d.bg(rgb(mark))),
-                )
-                .child(
-                    div()
-                        .whitespace_nowrap()
-                        .text_color(rgb(text_color))
-                        .child(row.text.clone()),
-                )
-        });
+        // Only the rows in view are built, so a long file costs no more than a short one.
+        let rows = view.rows.clone();
+        let code = uniform_list("code-view", rows.len(), move |range, _window, _cx| {
+            rows[range].iter().map(code_row).collect()
+        })
+        .with_width_from_item(Some(view.longest))
+        .with_horizontal_sizing_behavior(ListHorizontalSizingBehavior::Unconstrained)
+        .track_scroll(&self.ws.code_list_scroll)
+        .size_full()
+        .font_family(MONO_FONT)
+        .text_sm()
+        .bg(rgb(CODE_BG));
+        // The scrollbars are drawn by us, so redraw when the list scrolls.
         let code = div()
-            .id("code-view")
-            .flex()
-            .flex_col()
             .size_full()
-            .py_2()
-            .overflow_scroll()
-            .track_scroll(&self.ws.code_view_scroll)
             .on_scroll(cx.listener(|_this, _ev, _window, cx| cx.notify()))
-            .font_family(MONO_FONT)
-            .text_sm()
-            .bg(rgb(CODE_BG))
-            .children(rows);
+            .child(code);
         let changes = view.hunk_rows.len();
         let live_note = match view.live_changes {
             0 => String::new(),
             n => format!(" · {n} line{} uncommitted", if n == 1 { "" } else { "s" }),
         };
         let change_note = match changes {
+            _ if view.marks != Marks::Shown && self.changes_loading => {
+                "reading changes…".to_owned()
+            }
+            _ if view.marks == Marks::Stale => {
+                "file changed since the marks were read · reopen to see them".to_owned()
+            }
             0 if view.base_label.is_empty() => String::new(),
             0 => format!("no changes ({})", view.base_label),
             n => format!(
@@ -482,7 +610,8 @@ impl ConcedeRoot {
                     .flex_1()
                     .min_h_0()
                     .child(code)
-                    .children(vertical_scrollbar(&self.ws.code_view_scroll, cx)),
+                    .children(vertical_scrollbar(&self.ws.code_view_scroll, cx))
+                    .children(horizontal_scrollbar(&self.ws.code_view_scroll, cx)),
             )
             .child(
                 div()
@@ -576,6 +705,21 @@ mod tests {
             rows.iter().map(|r| r.focus).collect::<Vec<_>>(),
             vec![false, true, true, true]
         );
+    }
+
+    #[test]
+    fn rebuilding_rows_keeps_the_line_at_the_top() {
+        let content = "a\nB\nc\nd\n";
+        let (plain, _) = build_rows(content, &[], None, None);
+        let (marked, _) = build_rows(content, &[hunk(2, 2, 2, 1, &["b", "b2"])], None, None);
+        // Two ghost rows appear above line 2: line 3 moves from row 2 to row 4 and back.
+        assert_eq!(same_place(&plain, 2, &marked), 4);
+        assert_eq!(same_place(&marked, 4, &plain), 2);
+        // A ghost at the top gives its place to the line below it.
+        assert_eq!(same_place(&marked, 1, &plain), 1);
+        // A file that got shorter lands on its last row.
+        assert_eq!(same_place(&plain, 3, &plain[..2]), 1);
+        assert_eq!(same_place(&plain, 0, &[]), 0);
     }
 
     #[test]

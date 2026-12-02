@@ -13,7 +13,7 @@ use std::path::PathBuf;
 use std::rc::Rc;
 
 use concede_core::CodeMap;
-use gpui::ScrollHandle;
+use gpui::{ScrollHandle, UniformListScrollHandle};
 
 use crate::arch_view::ArchModel;
 use crate::code_level::CodeView;
@@ -85,6 +85,8 @@ pub(crate) struct Workspace {
     /// Level 4: the code being shown (`None` while it reads in the background).
     pub(crate) code_view: Option<CodeView>,
     pub(crate) code_view_scroll: ScrollHandle,
+    /// The code list's handle; `code_view_scroll` is its inner handle, for offsets.
+    pub(crate) code_list_scroll: UniformListScrollHandle,
     /// The level Level 4 returns to: Level 3 when zoomed in from a node, or wherever the
     /// Changes list was opened.
     pub(crate) code_from: ZoomLevel,
@@ -102,6 +104,8 @@ pub(crate) struct Workspace {
     pub(crate) changes_open: bool,
     pub(crate) changes_selected: usize,
     pub(crate) changes_scroll: ScrollHandle,
+    /// The Changes list's handle; `changes_scroll` is its inner handle, for offsets.
+    pub(crate) changes_list_scroll: UniformListScrollHandle,
 }
 
 impl Workspace {
@@ -114,6 +118,10 @@ impl Workspace {
                 || "repository".to_owned(),
                 |n| n.to_string_lossy().into_owned(),
             );
+        let changes_list_scroll = UniformListScrollHandle::new();
+        let changes_scroll = changes_list_scroll.0.borrow().base_handle.clone();
+        let code_list_scroll = UniformListScrollHandle::new();
+        let code_view_scroll = code_list_scroll.0.borrow().base_handle.clone();
         Self {
             display_name,
             root,
@@ -138,7 +146,8 @@ impl Workspace {
             example_stories: Vec::new(),
             zoomed_from: ZoomLevel::Architecture,
             code_view: None,
-            code_view_scroll: ScrollHandle::new(),
+            code_view_scroll,
+            code_list_scroll,
             code_from: ZoomLevel::Structure,
             code_hunk: 0,
             code_generation: 0,
@@ -146,7 +155,8 @@ impl Workspace {
             change_layer: map_view::ChangeLayer::All,
             changes_open: false,
             changes_selected: 0,
-            changes_scroll: ScrollHandle::new(),
+            changes_scroll,
+            changes_list_scroll,
         }
     }
 

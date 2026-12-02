@@ -21,13 +21,15 @@ use crate::map_view::{ChangeHeat, ChangeLayer};
 use crate::workspace::ZoomLevel;
 use crate::{
     ACCENT, ConcedeRoot, DIVIDER, FAINT, MUTED, PANEL, ROW_HOVER, TEXT, centered_message,
-    vertical_scrollbar,
+    horizontal_scrollbar, vertical_scrollbar,
 };
 
 const BOX_WIDTH: f32 = 196.0;
 const BOX_HEIGHT: f32 = 52.0;
 /// Space around the laid-out graph inside the scroll area.
 const PAD: f32 = 28.0;
+/// Space kept around a box scrolled into view.
+const REVEAL_GAP: f32 = 16.0;
 const ARROW_LENGTH: f32 = 9.0;
 const ARROW_HALF_WIDTH: f32 = 4.5;
 /// How far below a layer a sideways (same-layer) arrow dips.
@@ -603,6 +605,22 @@ fn paint_arrow(arrow: &Arrow, origin: Point<Pixels>, window: &mut gpui::Window) 
     }
 }
 
+/// How far to scroll so `span` is in view: as little as possible, within `0..=max`. A view
+/// that hasn't been laid out yet stays put.
+fn scroll_to_show(scrolled: f32, view: f32, max: f32, span: (f32, f32)) -> f32 {
+    let (start, end) = span;
+    if view <= 0.0 || (start >= scrolled && end <= scrolled + view) {
+        return scrolled;
+    }
+    // Too big to fit, or before the view: show its start. Otherwise its end.
+    let target = if start < scrolled || end - start > view {
+        start
+    } else {
+        end - view
+    };
+    target.clamp(0.0, max.max(0.0))
+}
+
 impl ConcedeRoot {
     /// Move the Level 1 selection by `delta` in reading order, and scroll it into view.
     /// With nothing selected, the first move selects the first (or last) box.
@@ -645,21 +663,21 @@ impl ConcedeRoot {
             return;
         };
         let handle = &self.ws.arch_scroll;
-        let view_height = f32::from(handle.bounds().size.height);
-        if view_height <= 0.0 {
-            return;
-        }
-        let scrolled = -f32::from(handle.offset().y);
-        let (top, bottom) = (PAD + placed.y - 16.0, PAD + placed.y + placed.height + 16.0);
-        let target = if top < scrolled {
-            top
-        } else if bottom > scrolled + view_height {
-            bottom - view_height
-        } else {
-            return;
+        let view = handle.bounds().size;
+        let (offset, max) = (handle.offset(), handle.max_offset());
+        let along = |start: f32, length: f32, offset, view, max| {
+            let (view, max) = (f32::from(view), f32::from(max));
+            px(-scroll_to_show(
+                -f32::from(offset),
+                view,
+                max,
+                (PAD + start - REVEAL_GAP, PAD + start + length + REVEAL_GAP),
+            ))
         };
-        let max = f32::from(handle.max_offset().y);
-        handle.set_offset(point(handle.offset().x, px(-target.clamp(0.0, max))));
+        handle.set_offset(point(
+            along(placed.x, placed.width, offset.x, view.width, max.x),
+            along(placed.y, placed.height, offset.y, view.height, max.y),
+        ));
     }
 
     /// Scroll the selected box into view (after a jump back to Level 1).
@@ -966,7 +984,8 @@ impl ConcedeRoot {
             .min_h_0()
             .min_w_0()
             .child(scroll)
-            .children(vertical_scrollbar(&self.ws.arch_scroll, cx));
+            .children(vertical_scrollbar(&self.ws.arch_scroll, cx))
+            .children(horizontal_scrollbar(&self.ws.arch_scroll, cx));
         let middle = div()
             .flex()
             .flex_1()
@@ -1258,6 +1277,18 @@ mod tests {
             status,
             implied: false,
         }
+    }
+
+    #[test]
+    fn scrolls_only_as_far_as_needed() {
+        // View of 100 scrolled to 50 (so 50..150), content 300 (max 200).
+        assert_eq!(scroll_to_show(50.0, 100.0, 200.0, (60.0, 90.0)), 50.0);
+        assert_eq!(scroll_to_show(50.0, 100.0, 200.0, (20.0, 60.0)), 20.0);
+        assert_eq!(scroll_to_show(50.0, 100.0, 200.0, (180.0, 220.0)), 120.0);
+        assert_eq!(scroll_to_show(50.0, 100.0, 200.0, (290.0, 320.0)), 200.0);
+        assert_eq!(scroll_to_show(50.0, 100.0, 200.0, (-10.0, 20.0)), 0.0);
+        // Not laid out yet.
+        assert_eq!(scroll_to_show(0.0, 0.0, 0.0, (500.0, 600.0)), 0.0);
     }
 
     #[test]
