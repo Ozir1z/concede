@@ -224,7 +224,8 @@ you can get to work." Order:
     no horizontal scroll, so the box with uncommitted work can sit off screen; opening code
     at Level 4 takes 1–2 s (must be instant); the change set still takes 2–6 s in-app on
     Windows; the look "isn't quite there yet". **Next: a performance pass + fit/scroll, then
-    rapid look-and-feel iteration, then D.**
+    rapid look-and-feel iteration (direction agreed: ADR 0024, map home with read/plan/change/
+    blind-spot marks), then D.**
 - **D.** Run an agent from a node: in-context prompt → Claude Code headless → live heat and
   decision-log capture (live presence v1).
 - **LLM-structured repos (ADR 0023):** after the fake agent, a one-off headless run proposes

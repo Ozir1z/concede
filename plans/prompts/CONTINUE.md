@@ -24,7 +24,7 @@ with GPUI. Read these first, in this order; they are the source of truth:
 2. `docs/VISION.md`: goals, principles, interaction model (zoom levels), the ten pillars,
    docs and whiteboard, mission control, extensions. **Amended 2026-11-30 (ADR 0021).**
 3. `docs/STATUS.md`: what's done per phase and the re-planned roadmap.
-4. `docs/decisions/`: ADRs 0001–0023 (**0022**: IDE you can work in; **0023**: LLM-structured repos). Most relevant now: **0021** (real-time agency: live
+4. `docs/decisions/`: ADRs 0001–0024 (**0024**: the IDE extends the AI; **0022**: IDE you can work in; **0023**: LLM-structured repos). Most relevant now: **0021** (real-time agency: live
    presence, Level 1 as a lens, the change set as the spine, AI without a mascot), **0015**
    (zoom levels, contract, findings, workspaces), **0016** (type-level edges), **0017**
    (extensions: facts on nodes, MCP-first), **0018** (conventions, docs, whiteboard),
@@ -137,6 +137,12 @@ Plan this first and get the user's OK (rule 1), then do it before step D:
 4. **Rapid look-and-feel iteration.** The user wants fast loops on how it looks ("not quite
    there yet"). Use `examples/snapshot.ps1` to screenshot after each tweak, show the user,
    adjust; keep tweaks small and committed separately.
+
+5. **Design direction agreed 2026-12-02 (ADR 0024):** Map is home, Plan and Code one switch
+   away with the same selection; show what the AI opened (quiet), what has to change, what
+   changed, and what's affected but never opened. Mockups linked in the ADR; round two (a
+   40-project repo) awaits the user's feedback. Step D must also capture reads, and the fake
+   agent should emit reads, a plan and edits.
 
 ## Then: "IDE you can work in" (ADR 0022)
 
