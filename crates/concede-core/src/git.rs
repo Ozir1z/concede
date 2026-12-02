@@ -1,7 +1,7 @@
 //! [`ChangeStore`] implemented by running the `git` binary (ADR 0006).
 
 use std::collections::BTreeMap;
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
@@ -329,12 +329,61 @@ impl ChangeStore for GitCli {
     }
 }
 
+/// How to start git: the executable, and the `PATH` it needs if not ours.
+struct GitProgram {
+    exe: PathBuf,
+    path: Option<OsString>,
+}
+
+/// The git to run, looked up once per process. On Windows the `git.exe` on `PATH` is
+/// usually Git for Windows' small wrapper, which starts the real one: two processes per
+/// call, about 100 ms each with antivirus. So look through the wrapper where we can.
+fn git_program() -> &'static GitProgram {
+    static PROGRAM: OnceLock<GitProgram> = OnceLock::new();
+    PROGRAM.get_or_init(|| {
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        let real = if cfg!(windows) { real_git(&path) } else { None };
+        real.unwrap_or_else(|| GitProgram {
+            exe: PathBuf::from("git"),
+            path: None,
+        })
+    })
+}
+
+/// The real git behind Git for Windows' wrapper, if the first git on `path` is that
+/// wrapper. The wrapper's other job is to put its own tools on `PATH` (filters such as
+/// git-lfs run through its shell), so that is done here too.
+fn real_git(path: &OsStr) -> Option<GitProgram> {
+    let wrapper_dir = std::env::split_paths(path)
+        .filter(|dir| dir.is_absolute())
+        .find(|dir| dir.join("git.exe").is_file())?;
+    let install = match wrapper_dir.file_name()?.to_str()? {
+        "cmd" | "bin" => wrapper_dir.parent()?,
+        _ => return None,
+    };
+    let tools = ["mingw64", "clangarm64", "mingw32"]
+        .iter()
+        .map(|arch| install.join(arch).join("bin"))
+        .find(|bin| bin.join("git.exe").is_file())?;
+    let dirs = [tools.clone(), install.join("usr").join("bin")]
+        .into_iter()
+        .chain(std::env::split_paths(path));
+    Some(GitProgram {
+        exe: tools.join("git.exe"),
+        path: Some(std::env::join_paths(dirs).ok()?),
+    })
+}
+
 fn run_git<I, S>(dir: &Path, args: I, stdin: Option<&[u8]>) -> Result<Output>
 where
     I: IntoIterator<Item = S>,
     S: AsRef<OsStr>,
 {
-    let mut command = Command::new("git");
+    let program = git_program();
+    let mut command = Command::new(&program.exe);
+    if let Some(path) = &program.path {
+        command.env("PATH", path);
+    }
     command
         .arg("-C")
         .arg(dir)
@@ -480,6 +529,33 @@ pub(crate) mod tests {
             git.root().canonicalize().unwrap(),
             repo.path().canonicalize().unwrap()
         );
+    }
+
+    #[test]
+    fn looks_through_the_windows_wrapper_only_where_the_real_git_exists() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = |parts: &str| {
+            let full = dir.path().join(parts);
+            fs::create_dir_all(full.parent().unwrap()).unwrap();
+            fs::write(full, "").unwrap();
+        };
+        file("Git/cmd/git.exe");
+        let cmd = dir.path().join("Git/cmd");
+        let path = std::env::join_paths([&cmd]).unwrap();
+        assert!(real_git(&path).is_none(), "no real git beside the wrapper");
+
+        file("Git/mingw64/bin/git.exe");
+        let found = real_git(&path).unwrap();
+        let tools = dir.path().join("Git").join("mingw64").join("bin");
+        assert_eq!(found.exe, tools.join("git.exe"));
+        let dirs: Vec<_> = std::env::split_paths(&found.path.unwrap()).collect();
+        assert_eq!(dirs[0], tools);
+        assert_eq!(dirs.last(), Some(&cmd), "the caller's PATH is kept");
+
+        // Some other git first on PATH wins, untouched.
+        file("other/git.exe");
+        let path = std::env::join_paths([&dir.path().join("other"), &cmd]).unwrap();
+        assert!(real_git(&path).is_none());
     }
 
     #[test]
