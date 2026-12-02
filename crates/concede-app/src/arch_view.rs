@@ -961,10 +961,20 @@ impl ConcedeRoot {
             .h(px(height))
             .child(lines)
             .children(boxes);
+        // Centres the graph. At least the size of the view and never smaller than the graph:
+        // the layout engine gives a too tall graph a negative top margin, out of reach of
+        // scrolling, if it's centred in the scroll area itself.
+        let centred = div()
+            .flex()
+            .flex_none()
+            .min_w_full()
+            .min_h_full()
+            .child(graph);
 
         let scroll = div()
             .id("arch-scroll")
             .flex()
+            .items_start()
             .size_full()
             .overflow_scroll()
             .track_scroll(&self.ws.arch_scroll)
@@ -976,7 +986,7 @@ impl ConcedeRoot {
                     cx.notify();
                 }
             }))
-            .child(graph);
+            .child(centred);
 
         let graph_area = div()
             .relative()

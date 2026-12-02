@@ -1645,6 +1645,10 @@ impl Render for ConcedeRoot {
                 let Some(drag) = this.drag.clone() else {
                     return;
                 };
+                if ev.pressed_button != Some(MouseButton::Left) {
+                    this.drag = None; // released where we didn't hear of it
+                    return;
+                }
                 let pos = if drag.vertical {
                     f32::from(ev.position.y)
                 } else {
@@ -1657,10 +1661,12 @@ impl Render for ConcedeRoot {
                 } else {
                     0.0
                 };
+                // The other axis stays where it is.
+                let at = drag.handle.offset();
                 let offset = if drag.vertical {
-                    point(px(0.0), px(-scrolled))
+                    point(at.x, px(-scrolled))
                 } else {
-                    point(px(-scrolled), px(0.0))
+                    point(px(-scrolled), at.y)
                 };
                 drag.handle.set_offset(offset);
                 cx.notify();
@@ -1672,6 +1678,10 @@ impl Render for ConcedeRoot {
                         cx.notify();
                     }
                 }),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|this, _ev: &MouseUpEvent, _window, _cx| this.drag = None),
             )
             // The mouse's back button steps up a level, like Esc.
             .on_mouse_down(
@@ -2195,6 +2205,8 @@ fn vertical_scrollbar(
         .on_mouse_down(
             MouseButton::Left,
             cx.listener(move |this, ev: &MouseDownEvent, _window, cx| {
+                // Not also a click on what's behind, which could clear its selection.
+                cx.stop_propagation();
                 this.drag = Some(Drag {
                     handle: handle.clone(),
                     vertical: true,
@@ -2254,6 +2266,8 @@ fn horizontal_scrollbar(
         .on_mouse_down(
             MouseButton::Left,
             cx.listener(move |this, ev: &MouseDownEvent, _window, cx| {
+                // Not also a click on what's behind, which could clear its selection.
+                cx.stop_propagation();
                 this.drag = Some(Drag {
                     handle: handle.clone(),
                     vertical: false,
