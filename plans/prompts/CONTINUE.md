@@ -5,9 +5,11 @@ committed, so after `git pull` on any machine you can paste everything below the
 Claude Code at the repo root and carry on. Older prompts in this folder are history.
 
 *Last updated: 2026-12-02. Done: the performance pass; the app can be driven with keys and
-the mouse from a script, and the three checks passed after fixes. **Next: the user's OK on
-the grouped map plan ("Next"), then build it.** Local `main` is ahead of `origin`: nothing
-since the performance commits is pushed (ask first).*
+the mouse from a script, and the three checks passed after fixes. **Next: build the grouped
+map, step 1 (groups in core).** Everything is pushed.*
+
+**When the user says "where are we at" or "let's go":** say in a few lines what's done, what's
+next and anything open, then start on the first step under "Next".
 
 ---
 
@@ -160,9 +162,29 @@ What to know before touching it:
   That last fix is by reading: the script can't see a drag that is still held.
 - Don't hand the user checks Claude can do itself.
 
-## Next: the grouped map (ADR 0024), plan first and get the user's OK
+## Next: the grouped map (ADR 0024)
 
-Level 1 as named groups of projects that wrap to the window (rule-based groups until the
+**Plan (2026-12-02).** The user answered "yeah" to it and didn't go into the questions, so the
+recommended answers stand; mention them when starting, in case they want otherwise: the
+grouped map *replaces* the layered one, and `.sln` solution folders are *not* read for now
+(one work repo has nine solution files). Commit each step; screenshot from step 2 on.
+
+1. **Groups in core**: a tested `groups` module puts each project in one named group, first
+   rule that matches wins: test projects → *Tests*; a shared top folder, one level deeper for
+   a generic one (`Tools/Sync/*` → *Sync*); a shared name prefix of two or more projects beyond
+   the common one; leftovers by position, *Apps* (nothing uses them) or *Shared*. Print them in
+   `concede components` so the rules can be judged on the work repos before any drawing.
+   `architecture.toml` (ADR 0023) later fills the same structure.
+2. **Wrapping layout**: group frames flow to the window width, vertical scroll only; `j`/`k`
+   keep reading order.
+3. **Selection marks**: "uses" / "depends on" on the other projects, a small label as well as
+   colour; a permanent badge for undeclared dependencies.
+4. **Lines as a toggle**, off by default (`d`), box to box (the layered routing only fits layers).
+5. **"Show only this task"** (`t`): dims all outside the selected story, else the change set.
+6. **Map / Plan / Code switch** in the header, same selection; Plan is an empty state until the
+   agent step. Fix the "across 0 components" wording here.
+
+Background: Level 1 as named groups of projects that wrap to the window (rule-based groups until the
 model proposes better, ADR 0023), "uses / depends on" marks on the selected project, lines
 as a toggle (off), an always-on badge for undeclared dependencies, "show only this task",
 and the Map / Plan / Code switch. Then rapid look iteration with the user

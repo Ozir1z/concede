@@ -232,7 +232,8 @@ you can get to work." Order:
   - **Scripted driving done 2026-12-02:** `keys=` snapshot token and posted mouse drags
     (`examples/snapshot.ps1 -Drag`). Found and fixed: the top row of a too tall map out of
     reach, scrollbar drags resetting the other axis and the selection, stuck drags.
-    **Next: the grouped map (ADR 0024), plan awaiting the user's OK.**
+    **Next: the grouped map (ADR 0024), step 1 of the plan in
+    `plans/prompts/CONTINUE.md`.**
 - **D.** Run an agent from a node: in-context prompt → Claude Code headless → live heat and
   decision-log capture (live presence v1).
 - **LLM-structured repos (ADR 0023):** after the fake agent, a one-off headless run proposes

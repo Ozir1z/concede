@@ -33,6 +33,8 @@ Use `/scratch/` (git-ignored) for throwaway repos and probes. Recreate test data
 
 **Handoff:** `plans/prompts/CONTINUE.md` is always the latest prompt to continue from.
 At the end of every step, update it and `docs/STATUS.md` and commit them.
+When the user says "where are we at" or "let's go", read it, give a short status and start on
+its "Next".
 
 Linux needs GPUI's system libraries (see `.github/workflows/ci.yml` for the apt list).
 
