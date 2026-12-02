@@ -8,10 +8,27 @@
 //! - `portfolio`: Level 0; `lens` or `lens=<n>`: the Level 2 story lens (on story n);
 //! - `code`: after `zoom`, walk into the first member and open its code (Level 4);
 //! - `changes`: open the Changes list; `change=<n>`: open the n-th changed file (from 0)
-//!   at Level 4 with its diff.
+//!   at Level 4 with its diff;
+//! - `keys=j,j,u,n`: once everything is read, press these keys in order, through the app's
+//!   own key dispatch (GPUI names: `enter`, `escape`, `ctrl-s`). Each waits for the reads
+//!   the last one started, and where the app is gets printed to stderr in between. Keys
+//!   that write (reviews, code mode) really write.
 //!
 //! `CONCEDE_WINDOW=<w>x<h>` sets the initial window size. Both are developer aids: they
 //! never change what the app shows unless set.
+
+use std::time::{Duration, Instant};
+
+use gpui::{App, Keystroke, WeakEntity, Window};
+
+use crate::ConcedeRoot;
+use crate::map_view::MapState;
+
+/// Time for a frame or two between keys, so one that depends on the last layout (scrolling
+/// to the selection) sees it.
+const SETTLE: Duration = Duration::from_millis(100);
+/// Give up waiting for a read after this long.
+const READ_LIMIT: Duration = Duration::from_secs(30);
 
 /// The state to open into.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -24,6 +41,7 @@ pub(crate) struct Snapshot {
     pub(crate) code: bool,
     pub(crate) changes: bool,
     pub(crate) change: Option<usize>,
+    pub(crate) keys: Vec<String>,
 }
 
 impl Snapshot {
@@ -46,10 +64,109 @@ impl Snapshot {
                 None if token == "code" => snap.code = true,
                 None if token == "changes" => snap.changes = true,
                 Some(("change", n)) if n.parse::<usize>().is_ok() => snap.change = n.parse().ok(),
+                Some(("keys", keys)) => snap.keys = keys.split(',').map(str::to_owned).collect(),
                 _ => eprintln!("concede: ignoring snapshot token {token:?}"),
             }
         }
         snap
+    }
+}
+
+/// Press the `keys=` keys, one after another, when the app is done reading.
+///
+/// Rust note: the task holds the view weakly and goes through the window for each key, as
+/// the platform does. Dispatching from inside a view update would panic: the key's own
+/// listener updates the view too.
+pub(crate) fn press_keys(view: WeakEntity<ConcedeRoot>, window: &mut Window, cx: &mut App) {
+    let keys = Snapshot::from_env().unwrap_or_default().keys;
+    if keys.is_empty() {
+        return;
+    }
+    window
+        .spawn(cx, async move |cx| {
+            // After the last key, go round once more to print where it led.
+            for key in keys.into_iter().map(Some).chain([None]) {
+                let started = Instant::now();
+                loop {
+                    cx.background_executor().timer(SETTLE).await;
+                    match view.read_with(cx, |view, _| view.is_reading()) {
+                        Ok(true) if started.elapsed() < READ_LIMIT => {}
+                        Ok(true) => {
+                            eprintln!("concede: snapshot: still reading, going on");
+                            break;
+                        }
+                        Ok(false) => break,
+                        Err(_) => return, // the window closed
+                    }
+                }
+                let Ok(state) = view.read_with(cx, |view, _| view.describe()) else {
+                    return;
+                };
+                eprintln!("concede: state {state}");
+                let Some(key) = key else { break };
+                let handled = cx.update(|window, cx| {
+                    let stroke = Keystroke::parse_with_os(&key, cx.platform_info().os);
+                    stroke.map(|stroke| window.dispatch_keystroke(stroke, cx))
+                });
+                match handled {
+                    Ok(Ok(true)) => eprintln!("concede: key {key}"),
+                    Ok(Ok(false)) => eprintln!("concede: key {key} did nothing"),
+                    Ok(Err(e)) => eprintln!("concede: {e}"),
+                    Err(_) => return,
+                }
+            }
+            eprintln!("concede: keys done");
+        })
+        .detach();
+}
+
+impl ConcedeRoot {
+    /// Whether a background read is running that will change what's on screen.
+    fn is_reading(&self) -> bool {
+        matches!(self.ws.map, MapState::Loading)
+            || self.changes_loading
+            || self.pending_code.is_some()
+            || (self.ws.zoom == crate::ZoomLevel::Code && self.ws.code_view.is_none())
+    }
+
+    /// Where the app is, in one line, for the key log.
+    fn describe(&self) -> String {
+        let ws = &self.ws;
+        let scroll = |handle: &gpui::ScrollHandle| {
+            let (at, max) = (handle.offset(), handle.max_offset());
+            format!(
+                "{:.0},{:.0} of {:.0},{:.0}",
+                -f32::from(at.x),
+                -f32::from(at.y),
+                f32::from(max.x),
+                f32::from(max.y)
+            )
+        };
+        let selected = ws.arch().and_then(|arch| {
+            let index = arch.at(ws.arch_selected?)?;
+            Some(arch.nodes[index].name.to_string())
+        });
+        let code = ws.code_view.as_ref().map(|code| {
+            format!(
+                "{} change {}/{} rows {} uncommitted {} scroll {}",
+                code.path,
+                ws.code_hunk + 1,
+                code.hunk_rows.len(),
+                code.rows.len(),
+                code.live_changes,
+                scroll(&ws.code_view_scroll)
+            )
+        });
+        format!(
+            "{:?} {:?} project {selected:?} node {:?} layer {:?} changes open {} \
+             | map scroll {} | code {code:?}",
+            ws.view,
+            ws.zoom,
+            ws.map_selected,
+            ws.change_layer,
+            ws.changes_open,
+            scroll(&ws.arch_scroll),
+        )
     }
 }
 
@@ -70,5 +187,11 @@ mod tests {
         assert_eq!(snap.select.as_deref(), Some("Web"));
         assert!(snap.zoom);
         assert!(!snap.stories);
+    }
+
+    #[test]
+    fn parses_keys_in_order() {
+        let snap = Snapshot::parse("change=0 keys=j,enter,ctrl-s");
+        assert_eq!(snap.keys, ["j", "enter", "ctrl-s"]);
     }
 }

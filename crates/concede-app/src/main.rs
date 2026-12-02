@@ -2413,12 +2413,14 @@ fn main() {
         // Failing to open the main window at startup is unrecoverable, so a panic with a
         // clear message is the right outcome here.
         let vim = key_config.vim;
-        cx.open_window(options, |_, cx| {
-            cx.new(|cx| {
+        cx.open_window(options, |window, cx| {
+            let view = cx.new(|cx| {
                 let mut view = ConcedeRoot::new(root, data, vim, cx);
                 view.start_map_load(cx);
                 view
-            })
+            });
+            snapshot::press_keys(view.downgrade(), window, cx);
+            view
         })
         .expect("failed to open the main window");
         cx.activate(true);
