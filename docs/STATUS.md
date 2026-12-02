@@ -223,7 +223,12 @@ you can get to work." Order:
   - Still open (user feedback, end of 2026-12-01): Level 1 doesn't fit 39 projects and has
     no horizontal scroll, so the box with uncommitted work can sit off screen; opening code
     at Level 4 takes 1–2 s (must be instant); the change set still takes 2–6 s in-app on
-    Windows; the look "isn't quite there yet". **Next: a performance pass + fit/scroll, then
+    Windows; the look "isn't quite there yet".
+  - **Performance pass done 2026-12-02:** code opens in ~2 ms (hunks kept in memory, only
+    visible rows drawn), change set 0.9–1.4 s, Changes list within budget, horizontal
+    scrollbar, frame timer covers layout and paint. Open: first Level 3 frame of a big
+    project is 17–23 ms in release; change set target under 1 s missed. Details in
+    `plans/prompts/CONTINUE.md`. **Next: the grouped map (ADR 0024),
     rapid look-and-feel iteration (direction agreed: ADR 0024, map home with read/plan/change/
     blind-spot marks), then D.**
 - **D.** Run an agent from a node: in-context prompt → Claude Code headless → live heat and

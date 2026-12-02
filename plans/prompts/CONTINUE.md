@@ -9,10 +9,9 @@ hands-on session on a real work solution. Verdict: "feels like an overview of co
 IDE yet." Re-planned (ADR 0022): the rest of 5b/5c is paused for an **"IDE you can work in"**
 phase. **Step A is built and tested on the user's real repos** (branch change set with two
 layers — uncommitted loud, branch quiet, `u` toggles; Changes list `g`; inline diff at
-Level 4 with `n`/`p`), plus a load-time fix (15 s → ~1.7 s). User's latest feedback: the
-initial overview doesn't fit and there's no horizontal scroll; opening code takes 1–2 s and
-must be instant; the look isn't there yet. **Next: a performance pass + fit/scroll, then
-rapid look-and-feel iteration with the user (screenshot loop), then D** (starting with the
+Level 4 with `n`/`p`), plus a load-time fix (15 s → ~1.7 s). The **performance
+pass is done** (2026-12-02, see below) and the design direction is agreed (ADR 0024).
+**Next: plan the grouped map with the user, rapid look-and-feel iteration with the user (screenshot loop), then D** (starting with the
 **fake agent**), C, B.*
 
 ---
@@ -116,35 +115,44 @@ by feeding that loop.
   code) with `target/debug` on PATH, then check `concede stories` / `concede inbox`. Ask
   the user how it went; fix capture problems first. Step 5 needs these stories.
 
-## Next up (user, 2026-12-01, end of session): performance pass + layout, then looks
+## Performance pass: done 2026-12-02 (awaits the user's hands-on check)
 
-Plan this first and get the user's OK (rule 1), then do it before step D:
+Timings on the three work repos, debug build, before and after:
 
-1. **Opening code at Level 4 must be instant** (now 1–2 s on Windows). Likely causes, measure
-   first with `CONCEDE_FRAME_TRACE=1`: `request_code` runs two `git diff -U0` spawns per open
-   (base + live layer; each spawn is 100–200 ms here before git even works, and a diff
-   against the merge-base is slower), plus an untracked check. Ideas: show the file from disk
-   immediately and paint the diff when it lands; get every file's hunks from the one
-   `git diff` the branch change set already runs (keep them in `BranchChanges`) so opening a
-   changed file needs no spawn; cache per path; prefetch the selected node's file.
-   **Measured 2026-12-02** (big work solution, read-only): `git` on PATH is Git for Windows'
-   `cmd\git.exe` wrapper, 216 ms per call; `mingw64\bin\git.exe` is 115 ms (`cmd /c exit`
-   alone is 107 ms). One-file `diff -U0` 240 ms, whole branch diff 370 ms (2.4 MB, 61k lines),
-   untracked listing 330 ms, reading a file 0-5 ms. Opening code spawns git 3+ times
-   (discover, base diff, live diff, sometimes a blob lookup); the change set about 11 times,
-   including `head` and the untracked listing twice. Plan proposed, awaiting the user's OK.
-2. **A general performance pass:** profile map load, change set (2–6 s in-app; fewer spawns —
-   batch into one `git diff` with `--numstat`/`-U0`, or gix later, ask before adding),
-   zoom transitions and frame times on the big solution; anything over 16 ms on the UI
-   thread is a bug.
-3. **Level 1 doesn't fit and has no horizontal scroll.** On a 39-project solution the box
-   holding the uncommitted work is off screen. Fit-to-window on open (scale down to fit,
-   with a readable minimum) and pan/scroll both axes beyond that.
-4. **Rapid look-and-feel iteration.** The user wants fast loops on how it looks ("not quite
-   there yet"). Use `examples/snapshot.ps1` to screenshot after each tweak, show the user,
-   adjust; keep tweaks small and committed separately.
+| | Before | After |
+|---|---|---|
+| Open code at Level 4 | 1-2 s (user's estimate) | 2 ms read, marks included (20k lines: 7 ms) |
+| Change set | 2.3-5.6 s | 0.9-1.4 s (target under 1 s **missed**) |
+| Map | 0.7-1.8 s | 0.4-1.6 s |
+| Worst frame, Changes list | 22 ms | 8 ms |
+| Worst frame, Level 3 with 417 types in one namespace | 127 ms | 27 ms (release 23 ms, **over 16**) |
 
-5. **Design direction agreed 2026-12-02 (ADR 0024):** Map is home, Plan and Code one switch
+What to know before touching it:
+
+- A git process start costs 120+ ms here and starts queue (std's lock around CreateProcess).
+  One that starts while the app reads every source stalls for seconds, so `let_git_start`
+  holds bulk reads (Windows only, at most 1 s) until pending starts are through. Cause not
+  proven (antivirus is the guess); holding the reads back took the 21-project repo's change set
+  from 3.4 s to 0.85 s. It costs the map up to ~0.5 s against not waiting.
+- `BranchDiffs` keeps both layers' hunks; `is_stale` (modified since, or other size/time)
+  triggers one fresh change set read when a file is opened. An edit while the file stays
+  open isn't noticed: that needs file watching (live presence). Neither is a commit or
+  branch switch until something triggers a read.
+- The frame log used to time only the element build; it now covers layout and paint.
+- Still over budget: the **first** Level 3 frame of a big project (release: 23 ms for 462
+  types, 17 ms for 335); later frames are 3-6 ms. Fix by drawing only the chips in view.
+- Not checked by hand: sideways reveal with j/k, the horizontal scrollbar drag, `u` at
+  Level 4 (it now redraws the open file's marks).
+
+## Next: the grouped map (ADR 0024), plan first and get the user's OK
+
+Level 1 as named groups of projects that wrap to the window (rule-based groups until the
+model proposes better, ADR 0023), "uses / depends on" marks on the selected project, lines
+as a toggle (off), an always-on badge for undeclared dependencies, "show only this task",
+and the Map / Plan / Code switch. Then rapid look iteration with the user
+(`examples/snapshot.ps1` after each tweak), then reads capture + the fake agent.
+
+**Design direction agreed 2026-12-02 (ADR 0024):** Map is home, Plan and Code one switch
    away with the same selection; show what the AI opened (quiet), what has to change, what
    changed, and what's affected but never opened. Mockups linked in the ADR; round two's grouped
    40-project map is approved; dependency lines become a toggle, off by default. Step D must also capture reads, and the fake
