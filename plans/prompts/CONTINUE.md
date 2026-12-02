@@ -127,6 +127,12 @@ Plan this first and get the user's OK (rule 1), then do it before step D:
    immediately and paint the diff when it lands; get every file's hunks from the one
    `git diff` the branch change set already runs (keep them in `BranchChanges`) so opening a
    changed file needs no spawn; cache per path; prefetch the selected node's file.
+   **Measured 2026-12-02** (big work solution, read-only): `git` on PATH is Git for Windows'
+   `cmd\git.exe` wrapper, 216 ms per call; `mingw64\bin\git.exe` is 115 ms (`cmd /c exit`
+   alone is 107 ms). One-file `diff -U0` 240 ms, whole branch diff 370 ms (2.4 MB, 61k lines),
+   untracked listing 330 ms, reading a file 0-5 ms. Opening code spawns git 3+ times
+   (discover, base diff, live diff, sometimes a blob lookup); the change set about 11 times,
+   including `head` and the untracked listing twice. Plan proposed, awaiting the user's OK.
 2. **A general performance pass:** profile map load, change set (2–6 s in-app; fewer spawns —
    batch into one `git diff` with `--numstat`/`-U0`, or gix later, ask before adding),
    zoom transitions and frame times on the big solution; anything over 16 ms on the UI
@@ -140,8 +146,8 @@ Plan this first and get the user's OK (rule 1), then do it before step D:
 
 5. **Design direction agreed 2026-12-02 (ADR 0024):** Map is home, Plan and Code one switch
    away with the same selection; show what the AI opened (quiet), what has to change, what
-   changed, and what's affected but never opened. Mockups linked in the ADR; round two (a
-   40-project repo) awaits the user's feedback. Step D must also capture reads, and the fake
+   changed, and what's affected but never opened. Mockups linked in the ADR; round two's grouped
+   40-project map is approved; dependency lines become a toggle, off by default. Step D must also capture reads, and the fake
    agent should emit reads, a plan and edits.
 
 ## Then: "IDE you can work in" (ADR 0022)
