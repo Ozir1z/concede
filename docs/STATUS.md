@@ -228,7 +228,8 @@ you can get to work." Order:
     visible rows drawn), change set 0.9–1.4 s, Changes list within budget, horizontal
     scrollbar, frame timer covers layout and paint. Open: first Level 3 frame of a big
     project is 17–23 ms in release; change set target under 1 s missed. Details in
-    `plans/prompts/CONTINUE.md`. **Next: the grouped map (ADR 0024),
+    `plans/prompts/CONTINUE.md`. **Next: a `keys=` snapshot
+    token so Claude can check keyboard behaviour itself, then the grouped map (ADR 0024),
     rapid look-and-feel iteration (direction agreed: ADR 0024, map home with read/plan/change/
     blind-spot marks), then D.**
 - **D.** Run an agent from a node: in-context prompt → Claude Code headless → live heat and

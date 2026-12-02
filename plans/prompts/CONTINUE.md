@@ -4,15 +4,11 @@ This file is the **current** handoff prompt. It is updated at the end of every s
 committed, so after `git pull` on any machine you can paste everything below the line into
 Claude Code at the repo root and carry on. Older prompts in this folder are history.
 
-*Last updated: 2026-12-01. Set up and verified on the user's Windows work laptop; first
-hands-on session on a real work solution. Verdict: "feels like an overview of code, not an
-IDE yet." Re-planned (ADR 0022): the rest of 5b/5c is paused for an **"IDE you can work in"**
-phase. **Step A is built and tested on the user's real repos** (branch change set with two
-layers — uncommitted loud, branch quiet, `u` toggles; Changes list `g`; inline diff at
-Level 4 with `n`/`p`), plus a load-time fix (15 s → ~1.7 s). The **performance
-pass is done** (2026-12-02, see below) and the design direction is agreed (ADR 0024).
-**Next: plan the grouped map with the user, rapid look-and-feel iteration with the user (screenshot loop), then D** (starting with the
-**fake agent**), C, B.*
+*Last updated: 2026-12-02. Done: the performance pass (code opens in ~2 ms). Agreed: the design
+direction (ADR 0024). **Next: (1) let Claude drive the app with keys and check three things
+itself (user said yes), (2) plan the grouped map and get the user's OK.** Both are described
+under "Next". Local `main` is ahead of `origin`: the performance commits and the docs after
+them are not pushed (ask first).*
 
 ---
 
@@ -132,8 +128,9 @@ What to know before touching it:
 - A git process start costs 120+ ms here and starts queue (std's lock around CreateProcess).
   One that starts while the app reads every source stalls for seconds, so `let_git_start`
   holds bulk reads (Windows only, at most 1 s) until pending starts are through. Cause not
-  proven (antivirus is the guess); holding the reads back took the 21-project repo's change set
-  from 3.4 s to 0.85 s. It costs the map up to ~0.5 s against not waiting.
+  proven (antivirus is the guess). It took the 21-project repo's change set from 3.3 s to
+  about 1.2 s (0.85 s in an experiment that held all reading back) and can delay the map
+  by up to ~0.5 s.
 - `BranchDiffs` keeps both layers' hunks; `is_stale` (modified since, or other size/time)
   triggers one fresh change set read when a file is opened. An edit while the file stays
   open isn't noticed: that needs file watching (live presence). Neither is a commit or
@@ -141,10 +138,27 @@ What to know before touching it:
 - The frame log used to time only the element build; it now covers layout and paint.
 - Still over budget: the **first** Level 3 frame of a big project (release: 23 ms for 462
   types, 17 ms for 335); later frames are 3-6 ms. Fix by drawing only the chips in view.
-- Not checked by hand: sideways reveal with j/k, the horizontal scrollbar drag, `u` at
-  Level 4 (it now redraws the open file's marks).
+- Getting the change set under 1 s probably means reading git in-process (`gix`): a new
+  dependency, so ask first.
+- Level 3 now draws crowded namespaces as chips; the user hasn't given a verdict on the look.
+- Small wording bug: the Level 1 bar says "37 files uncommitted ... across 0 components" when
+  no changed file belongs to a project.
 
-## Next: the grouped map (ADR 0024), plan first and get the user's OK
+## Next 1: drive the app with keys (user's yes, 2026-12-02; not started)
+
+Claude told the user it couldn't press keys; wrong, it just had no tool for it. Agreed:
+
+- Add a `keys=j,j,u,n` token to snapshot mode (`snapshot.rs`): feed the keys through the
+  app's own key dispatch, in the order given, before the screenshot. Doesn't take focus and
+  can be repeated after every look change. It skips the OS input layer.
+- For the mouse (scrollbar drag), try posting input to the Concede window only, from
+  `examples/snapshot.ps1`. If GPUI ignores posted input, the fallback is simulated input to
+  the focused window: warn the user first, it would collide with their typing.
+- Then check and fix: `j`/`k` scroll the map sideways to the selection; dragging the
+  horizontal scrollbar; `u` with a file open redraws its marks.
+- Don't hand the user checks Claude can do itself.
+
+## Next 2: the grouped map (ADR 0024), plan first and get the user's OK
 
 Level 1 as named groups of projects that wrap to the window (rule-based groups until the
 model proposes better, ADR 0023), "uses / depends on" marks on the selected project, lines
@@ -153,10 +167,11 @@ and the Map / Plan / Code switch. Then rapid look iteration with the user
 (`examples/snapshot.ps1` after each tweak), then reads capture + the fake agent.
 
 **Design direction agreed 2026-12-02 (ADR 0024):** Map is home, Plan and Code one switch
-   away with the same selection; show what the AI opened (quiet), what has to change, what
-   changed, and what's affected but never opened. Mockups linked in the ADR; round two's grouped
-   40-project map is approved; dependency lines become a toggle, off by default. Step D must also capture reads, and the fake
-   agent should emit reads, a plan and edits.
+away with the same selection; show what the AI opened (quiet), what has to change, what
+changed, and what's affected but never opened. Mockups are linked in the ADR; the grouped
+40-project map is approved. The AI waits at the plan only for big tasks or critical code.
+Step D must also capture reads, and the fake agent should emit reads, a plan, edits and one
+blind spot.
 
 ## Then: "IDE you can work in" (ADR 0022)
 
@@ -239,6 +254,8 @@ expanding the Tests box, Level 3 restyle to match Level 1, keyboard spatial navi
 - **Toolchain:** rustup, pinned by `rust-toolchain.toml`. If the Bash tool can't find
   `cargo`, prefix commands with `export PATH=$HOME/.cargo/bin:$PATH` (it runs a non-login
   shell).
+- **Windows shell:** the Bash tool needs `export PATH="$USERPROFILE/.cargo/bin:$PATH"`. Long
+  heredocs fail there: write a script to `scratch/` and run it.
 - **Windows:** Visual Studio (or Build Tools) with the "Desktop development with C++"
   workload (MSVC + Windows SDK), then `winget install Rustlang.Rustup`. In PowerShell set env
   vars with `$env:CONCEDE_FIXTURES=1; cargo run ...`. First build ~10 min.
@@ -248,7 +265,7 @@ expanding the Tests box, Level 3 restyle to match Level 1, keyboard spatial navi
   - `examples/setup-eshop.sh`: eShopOnWeb (MIT) in `scratch/eshop`, pinned commit, hook +
     MCP config. The reference codebase.
   - `examples/try-it.sh`: the small C# sample in `scratch/sample`.
-- **Run:** `cargo run -p concede-app -- <repo>`; `CONCEDE_FRAME_TRACE=1` logs frame build
+- **Run:** `cargo run -p concede-app -- <repo>`; `CONCEDE_FRAME_TRACE=1` logs whole-frame
   times and the map / change-set read times.
 - **Screenshots on Windows:** `./examples/snapshot.ps1 <repo> scratch/shot.png "<tokens>"`
   (captures only the Concede window; tokens as `snapshot.rs`, plus `changes`, `change=<n>`).
@@ -264,6 +281,9 @@ expanding the Tests box, Level 3 restyle to match Level 1, keyboard spatial navi
 - Scrollable elements need `.id(...)` before `overflow_*_scroll`.
 - Scroll geometry is known only after a layout (`ScrollHandle` reads the previous frame);
   the view draws one extra "primed" frame. Use `on_scroll` + `cx.notify()`.
+  A `cx.notify()` during a draw is dropped: use `cx.on_next_frame`.
+- `uniform_list` draws only the rows in view; its rows need `w_full()` or they shrink to
+  their text.
 - Don't recreate a `ScrollHandle` under the same element id; reuse it and `set_offset`.
 - Keyboard = `actions!` + `KeyBinding` under a key context, `on_action` on a
   `track_focus`'d root. Code mode switches the context to `ConcedeCode` (ADR 0009).
