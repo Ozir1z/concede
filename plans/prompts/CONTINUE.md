@@ -4,11 +4,10 @@ This file is the **current** handoff prompt. It is updated at the end of every s
 committed, so after `git pull` on any machine you can paste everything below the line into
 Claude Code at the repo root and carry on. Older prompts in this folder are history.
 
-*Last updated: 2026-12-02. Done: the performance pass (code opens in ~2 ms). Agreed: the design
-direction (ADR 0024). **Next: (1) let Claude drive the app with keys and check three things
-itself (user said yes), (2) plan the grouped map and get the user's OK.** Both are described
-under "Next". Local `main` is ahead of `origin`: the performance commits and the docs after
-them are not pushed (ask first).*
+*Last updated: 2026-12-02. Done: the performance pass; the app can be driven with keys and
+the mouse from a script, and the three checks passed after fixes. **Next: the user's OK on
+the grouped map plan ("Next"), then build it.** Local `main` is ahead of `origin`: nothing
+since the performance commits is pushed (ask first).*
 
 ---
 
@@ -144,21 +143,24 @@ What to know before touching it:
 - Small wording bug: the Level 1 bar says "37 files uncommitted ... across 0 components" when
   no changed file belongs to a project.
 
-## Next 1: drive the app with keys (user's yes, 2026-12-02; not started)
+## Driving the app from a script: done 2026-12-02
 
-Claude told the user it couldn't press keys; wrong, it just had no tool for it. Agreed:
-
-- Add a `keys=j,j,u,n` token to snapshot mode (`snapshot.rs`): feed the keys through the
-  app's own key dispatch, in the order given, before the screenshot. Doesn't take focus and
-  can be repeated after every look change. It skips the OS input layer.
-- For the mouse (scrollbar drag), try posting input to the Concede window only, from
-  `examples/snapshot.ps1`. If GPUI ignores posted input, the fallback is simulated input to
-  the focused window: warn the user first, it would collide with their typing.
-- Then check and fix: `j`/`k` scroll the map sideways to the selection; dragging the
-  horizontal scrollbar; `u` with a file open redraws its marks.
+- `keys=j,j,u,n` in the snapshot tokens presses keys through the app's own dispatch, waits for
+  reads in between and prints the state (selection, scroll, layer, change n/m) to stderr. The
+  review and code mode keys really write, so use them on scratch clones only.
+- `examples/snapshot.ps1 ... -Drag x1,y1,x2,y2` posts mouse messages to the Concede window
+  only (GPUI accepts them; no focus or pointer needed). Screenshot pixels. Run several
+  arguments through `pwsh -Command`, not `-File` (which can't pass the array).
+- Test repo with both layers in one file: `scratch/work` (clone of a .NET repo, remote
+  removed, branch `work`: committed lines 300-301, uncommitted line 1200 in one file).
+- Checked: `j`/`k` scroll the 43-project map sideways and `u` redraws a file's marks in place;
+  both already worked. Fixed: a map taller than the window hid its top row (negative auto
+  margin on the cross axis; hence the `centred` wrapper); dragging a scrollbar reset the other
+  axis and cleared the Level 1 selection; a drag released outside the window stayed stuck.
+  That last fix is by reading: the script can't see a drag that is still held.
 - Don't hand the user checks Claude can do itself.
 
-## Next 2: the grouped map (ADR 0024), plan first and get the user's OK
+## Next: the grouped map (ADR 0024), plan first and get the user's OK
 
 Level 1 as named groups of projects that wrap to the window (rule-based groups until the
 model proposes better, ADR 0023), "uses / depends on" marks on the selected project, lines
