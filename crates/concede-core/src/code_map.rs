@@ -204,6 +204,7 @@ impl CodeMap {
             .clamp(1, 16)
             .min(mapped.len().max(1));
         let next = AtomicUsize::new(0);
+        crate::git::let_git_start();
         let mut read: Vec<(usize, FileRead)> = std::thread::scope(|scope| {
             let handles: Vec<_> = (0..workers)
                 .map(|_| {

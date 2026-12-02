@@ -5,7 +5,8 @@ use std::ffi::{OsStr, OsString};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
-use std::sync::OnceLock;
+use std::sync::{Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::time::Duration;
 
 use crate::change_store::{
     BranchBase, BranchDiff, ChangeStore, DiffHunk, FileDiffs, parse_diff_hunks, parse_file_diffs,
@@ -38,6 +39,19 @@ impl GitCli {
         let root = PathBuf::from(stdout_line(&output));
         Ok(Self {
             root,
+            empty_blob: OnceLock::new(),
+        })
+    }
+
+    /// Open the repository at `dir`. When `dir` has a `.git` (a folder, or a file in a linked
+    /// worktree) it is the root already and git isn't asked; otherwise as [`Self::discover`].
+    pub fn open(dir: impl AsRef<Path>) -> Result<Self> {
+        let dir = dir.as_ref();
+        if !dir.join(".git").exists() {
+            return Self::discover(dir);
+        }
+        Ok(Self {
+            root: dir.to_path_buf(),
             empty_blob: OnceLock::new(),
         })
     }
@@ -154,10 +168,10 @@ impl GitCli {
         }))
     }
 
-    /// Tracked files' changes (staged and unstaged) versus a commit, in one call. The
-    /// prefixes are spelled out because the user's config can change or drop them.
-    fn diff_tracked(&self, commit: &str) -> Result<FileDiffs> {
-        let out = self.git([
+    /// Tracked files' changes (staged and unstaged) versus a commit (or the merge-base with
+    /// one, after `--merge-base`), in one call. The prefixes are spelled out because the user's config can change or drop them.
+    fn diff_tracked(&self, against: &[&str]) -> Result<FileDiffs> {
+        let mut args = vec![
             "diff",
             "-U0",
             "--no-color",
@@ -165,9 +179,10 @@ impl GitCli {
             "--no-textconv",
             "--src-prefix=a/",
             "--dst-prefix=b/",
-            commit,
-            "--",
-        ])?;
+        ];
+        args.extend(against);
+        args.push("--");
+        let out = self.git(args)?;
         Ok(parse_file_diffs(&out)
             .into_iter()
             .filter_map(|(path, hunks)| Some((RepoPath::new(path).ok()?, hunks)))
@@ -336,26 +351,20 @@ impl ChangeStore for GitCli {
             // No commits yet (rare): every file is new.
             return Ok(self.whole_files(self.files()?));
         };
-        let tracked = self.diff_tracked(commit.as_str())?;
+        let tracked = self.diff_tracked(&[commit.as_str()])?;
         Ok(merge_diffs(
             tracked,
             &self.whole_files(self.untracked_files()?),
         ))
     }
 
-    /// Independent questions run side by side, and the untracked files, the same for both
-    /// layers, are listed once: five processes, where asking part by part took eleven.
+    /// Five processes, where asking part by part took eleven: refs first, then everything
+    /// else at once. Starting them early matters as much as their number. On Windows a
+    /// process started while the app reads every source file was measured to stall for
+    /// seconds, so nothing here waits for a call that could have been made sooner.
     fn branch_diff(&self) -> Result<BranchDiff> {
-        // Scoped threads may borrow `self`; they are all joined before the scope ends.
-        let (refs, tracked, untracked) = std::thread::scope(|scope| {
-            let refs = scope.spawn(|| self.refs());
-            let tracked = scope.spawn(|| self.diff_tracked("HEAD"));
-            let untracked = self.untracked_files().map(|f| self.whole_files(f));
-            (join(refs), join(tracked), untracked)
-        });
-        let refs = refs?;
-        if refs.head.is_none() {
-            // No commits yet, so there was no HEAD to diff against.
+        let refs = self.refs()?;
+        let Some(head) = refs.head.clone() else {
             let uncommitted = self.working_tree_changes(None)?;
             return Ok(BranchDiff {
                 head: None,
@@ -363,16 +372,38 @@ impl ChangeStore for GitCli {
                 changes: uncommitted.clone(),
                 uncommitted,
             });
-        }
+        };
+        let tip = match &refs.default {
+            Some((_, tip)) if *tip != head => Some(tip.as_str()),
+            _ => None,
+        };
+        // Scoped threads may borrow `self`; they are all joined before the scope ends.
+        let (tracked, untracked, base, since_base) = std::thread::scope(|scope| {
+            let tracked = scope.spawn(|| self.diff_tracked(&[head.as_str()]));
+            let untracked = scope.spawn(|| Ok(self.whole_files(self.untracked_files()?)));
+            let since_base =
+                tip.map(|tip| scope.spawn(move || self.diff_tracked(&["--merge-base", tip])));
+            let base = self.base_of(&refs);
+            (join(tracked), join(untracked), base, since_base.map(join))
+        });
+        let untracked: Result<FileDiffs> = untracked;
         let untracked = untracked?;
         let uncommitted = merge_diffs(tracked?, &untracked);
-        let base = self.base_of(&refs)?;
+        let base = base?;
         let changes = match &base {
-            Some(base) => merge_diffs(self.diff_tracked(base.commit.as_str())?, &untracked),
+            Some(base) => {
+                // `--merge-base` needs git 2.30 and a single merge-base; otherwise diff
+                // against the one we found.
+                let tracked = match since_base {
+                    Some(Ok(files)) => files,
+                    _ => self.diff_tracked(&[base.commit.as_str()])?,
+                };
+                merge_diffs(tracked, &untracked)
+            }
             None => uncommitted.clone(),
         };
         Ok(BranchDiff {
-            head: refs.head,
+            head: Some(head),
             base,
             changes,
             uncommitted,
@@ -463,6 +494,56 @@ fn real_git(path: &OsStr) -> Option<GitProgram> {
     })
 }
 
+/// Git processes asked for but not started yet. Process starts queue behind each other on
+/// Windows (the standard library holds a lock), and reading many files at the same time
+/// was measured to stall them for seconds, so bulk reads let the queue empty first.
+struct Starts {
+    pending: Mutex<usize>,
+    changed: Condvar,
+}
+
+static STARTS: Starts = Starts {
+    pending: Mutex::new(0),
+    changed: Condvar::new(),
+};
+
+impl Starts {
+    /// Counts a start as pending until the guard drops.
+    fn begin(&self) -> StartGuard<'_> {
+        *self.lock() += 1;
+        StartGuard(self)
+    }
+
+    fn wait(&self, limit: Duration) {
+        let pending = self.lock();
+        // A timeout or a poisoned lock only means reading now: this is an optimisation.
+        let _ = self
+            .changed
+            .wait_timeout_while(pending, limit, |pending| *pending > 0);
+    }
+
+    fn lock(&self) -> MutexGuard<'_, usize> {
+        self.pending.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+struct StartGuard<'a>(&'a Starts);
+
+impl Drop for StartGuard<'_> {
+    fn drop(&mut self) {
+        *self.0.lock() -= 1;
+        self.0.changed.notify_all();
+    }
+}
+
+/// Before reading many files: wait, briefly, until git processes already asked for have
+/// started. Only Windows needs it.
+pub(crate) fn let_git_start() {
+    if cfg!(windows) {
+        STARTS.wait(Duration::from_secs(1));
+    }
+}
+
 fn run_git<I, S>(dir: &Path, args: I, stdin: Option<&[u8]>) -> Result<Output>
 where
     I: IntoIterator<Item = S>,
@@ -504,7 +585,9 @@ where
             }
         }
     };
+    let starting = STARTS.begin();
     let mut child = command.spawn().map_err(spawn_error)?;
+    drop(starting);
     if let (Some(input), Some(mut pipe)) = (stdin, child.stdin.take()) {
         pipe.write_all(input).map_err(spawn_error)?;
         // Dropping the pipe closes it, so git sees end of input.
@@ -618,6 +701,34 @@ pub(crate) mod tests {
             git.root().canonicalize().unwrap(),
             repo.path().canonicalize().unwrap()
         );
+    }
+
+    #[test]
+    fn open_works_at_the_root_and_below_it() {
+        let repo = TestRepo::new();
+        repo.write("src/A.cs", "a\n");
+        let commit = repo.commit_all("base");
+        for dir in [repo.path().to_path_buf(), repo.path().join("src")] {
+            let git = GitCli::open(&dir).unwrap();
+            assert!(git.root().join("src/A.cs").is_file());
+            assert_eq!(git.head().unwrap(), Some(commit.clone()));
+        }
+    }
+
+    #[test]
+    fn waiting_for_starts_ends_when_they_have_started_or_time_is_up() {
+        let starts = Starts {
+            pending: Mutex::new(0),
+            changed: Condvar::new(),
+        };
+        starts.wait(Duration::from_secs(60)); // nothing pending: returns at once
+        let guard = starts.begin();
+        starts.wait(Duration::from_millis(1)); // still pending: gives up
+        std::thread::scope(|scope| {
+            scope.spawn(|| starts.wait(Duration::from_secs(60)));
+            drop(guard); // releases the waiter
+        });
+        assert_eq!(*starts.lock(), 0);
     }
 
     #[test]

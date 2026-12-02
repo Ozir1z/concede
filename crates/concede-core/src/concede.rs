@@ -135,6 +135,11 @@ impl Concede<GitCli> {
     pub fn discover(dir: impl AsRef<Path>) -> Result<Self> {
         Ok(Self::new(GitCli::discover(dir)?))
     }
+
+    /// As [`Self::discover`], without asking git when `dir` is the repository's root.
+    pub fn open(dir: impl AsRef<Path>) -> Result<Self> {
+        Ok(Self::new(GitCli::open(dir)?))
+    }
 }
 
 impl<C: ChangeStore> Concede<C> {

@@ -138,7 +138,7 @@ impl ChangeHeat {
 /// then rolled up into components and laid out. Blocking (file I/O, parsing, layout):
 /// run it on the background executor, never on the UI thread.
 pub(crate) fn load_map(root: &Path) -> MapState {
-    let concede = match Concede::discover(root) {
+    let concede = match Concede::open(root) {
         Ok(concede) => concede,
         Err(error) => return MapState::Failed(format!("Couldn't open the repository: {error}")),
     };
@@ -161,9 +161,7 @@ pub(crate) fn load_map(root: &Path) -> MapState {
 /// to start a process. Blocking: run on the background executor. `None` when git fails —
 /// that just means no heat.
 pub(crate) fn load_changes(root: &Path) -> Option<concede_core::BranchChanges> {
-    Concede::discover(root)
-        .and_then(|c| c.branch_change_set())
-        .ok()
+    Concede::open(root).and_then(|c| c.branch_change_set()).ok()
 }
 
 /// Lines per file in a change set.

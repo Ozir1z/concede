@@ -634,7 +634,7 @@ struct CodeMode {
 /// detail. Any failure, or an empty/absent log, becomes a `message` rather than a
 /// panic, so a plain folder just shows an explained state.
 fn load_app(root: &Path) -> AppData {
-    let concede = match Concede::discover(root) {
+    let concede = match Concede::open(root) {
         Ok(concede) => concede,
         Err(error) => {
             return AppData {
@@ -1189,7 +1189,7 @@ impl ConcedeRoot {
 
     /// Apply `status` to each id, then reload the inbox and clamp the selection.
     fn review_ids(&mut self, ids: &[String], status: ReviewStatus) {
-        if let Ok(concede) = Concede::discover(&self.ws.root) {
+        if let Ok(concede) = Concede::open(&self.ws.root) {
             for id in ids {
                 let _ = concede.review(id, status, None, None);
             }
