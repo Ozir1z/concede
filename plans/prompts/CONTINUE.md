@@ -227,8 +227,8 @@ blind spot.
 
 Order A → D → C → B (user may swap C ahead of D). See ADR 0022 for each step.
 
-- **A. Branch change set + inline diff + Changes list — done and tested** (b8f764c,
-  6969206, 3c87888 two layers, 08097fc load time). Open questions for the user: should
+- **A. Branch change set + inline diff + Changes list — done and tested** (43dbefd,
+  c85ddff, df59d9e two layers, 1105472 load time). Open questions for the user: should
   non-code files (`plans/*.md`) be grouped separately or hidden in the Changes list? Default heat = merge-base with the
   default branch (`origin/HEAD`, else `main`/`master`) to the working tree, one `git diff`;
   fallback uncommitted-vs-HEAD on the default branch. Level 4 shows added/changed lines in
