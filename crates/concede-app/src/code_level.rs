@@ -248,6 +248,10 @@ fn load_code(root: &Path, request: CodeRequest) -> CodeView {
     };
     let content = match std::fs::read_to_string(root.join(request.path.as_str())) {
         Ok(content) => content,
+        Err(error) if error.kind() == std::io::ErrorKind::InvalidData => {
+            view.problem = Some(format!("{} isn't a text file.", view.path));
+            return view;
+        }
         Err(error) => {
             view.problem = Some(format!("Couldn't read {}: {error}", view.path));
             return view;
@@ -374,9 +378,9 @@ impl ConcedeRoot {
         true
     }
 
-    /// Open a changed file at Level 4 (from the Changes list), returning to the level it
-    /// was opened from.
-    pub(crate) fn open_changed_file(&mut self, path: RepoPath) {
+    /// Open a file at Level 4 (from the Changes list or the tree), returning to the level
+    /// it was opened from, and select its project there.
+    pub(crate) fn open_file(&mut self, path: RepoPath) {
         if self.ws.zoom != ZoomLevel::Code {
             self.ws.code_from = self.ws.zoom;
         }
@@ -386,13 +390,58 @@ impl ConcedeRoot {
             .next()
             .unwrap_or(path.as_str())
             .to_owned();
+        self.select_owner(&path);
         self.request_code(path, title, None);
+    }
+
+    /// Select the project that owns `path` on the map, and its first type on Level 3 when
+    /// zoomed in there, so zooming out lands where the file is. A file outside any project
+    /// leaves the selection alone.
+    fn select_owner(&mut self, path: &RepoPath) {
+        if let Some(arch) = self.ws.arch() {
+            let Some(owner) = arch.components.owner_of(path.as_str()) else {
+                return;
+            };
+            let owns = |i: &usize| {
+                arch.nodes[*i]
+                    .members
+                    .iter()
+                    .any(|&m| arch.components.components[m].id == owner.id)
+            };
+            let Some(pos) = arch.order.iter().position(owns) else {
+                return;
+            };
+            let node = arch.order[pos];
+            self.ws.arch_selected = Some(pos);
+            if self.ws.component.is_none() {
+                return;
+            }
+            self.ws.component = Some(node);
+        }
+        let Some(map) = self.ws.structure() else {
+            return;
+        };
+        self.ws.map_selected = match map.first_type_in(path) {
+            Some(found) => found,
+            None if map.roots.is_empty() => Vec::new(),
+            None => vec![0],
+        };
+    }
+
+    /// The path of the file at Level 4, from the moment it is asked for.
+    pub(crate) fn code_path(&self) -> Option<String> {
+        match &self.pending_code {
+            Some(request) => Some(request.path.to_string()),
+            None => self.ws.code_view.as_ref().map(|v| v.path.clone()),
+        }
     }
 
     /// Switch to Level 4 and queue the read; `start_code_load` runs it at the next render.
     fn request_code(&mut self, path: RepoPath, title: String, focus: Option<(u32, u32)>) {
         self.ws.code_view = None;
+        self.ws.code_empty = false;
         self.ws.code_hunk = 0;
+        self.tree_follow(&path);
         self.queue_code(path, title, focus, false);
         self.ws.zoom = ZoomLevel::Code;
     }
@@ -526,7 +575,12 @@ impl ConcedeRoot {
         self.ws.code_view = None;
         self.pending_code = None;
         self.ws.code_generation += 1;
+        self.ws.tree.focused = false;
+        self.ws.code_empty = false;
         self.ws.zoom = self.ws.code_from;
+        if self.ws.zoom == ZoomLevel::Architecture {
+            self.arch_reveal_selected();
+        }
         if self.ws.zoom == ZoomLevel::Structure {
             self.ws.map_reveal.set(true);
         }
@@ -550,10 +604,40 @@ impl ConcedeRoot {
             .set_offset(point(px(0.0), px(-top)));
     }
 
-    /// Level 4: the code with its diff, read-only.
-    pub(crate) fn code_view_pane(&self, cx: &mut Context<Self>) -> AnyElement {
+    /// Level 4: the solution tree, and the code beside it.
+    pub(crate) fn code_level_pane(&self, cx: &mut Context<Self>) -> AnyElement {
+        div()
+            .flex()
+            .flex_1()
+            .min_h_0()
+            .min_w_0()
+            .children(self.tree_panel(cx))
+            .child(
+                div()
+                    .id("code-area")
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_h_0()
+                    .min_w_0()
+                    .on_click(cx.listener(|this, _: &gpui::ClickEvent, _window, cx| {
+                        this.ws.tree.focused = false;
+                        cx.notify();
+                    }))
+                    .child(self.code_view_pane(cx)),
+            )
+            .into_any_element()
+    }
+
+    /// The code with its diff, read-only.
+    fn code_view_pane(&self, cx: &mut Context<Self>) -> AnyElement {
         let Some(view) = &self.ws.code_view else {
-            return centered_message("Reading…".to_owned());
+            let message = match self.ws.code_empty {
+                true if self.ws.tree.shown => "Pick a file in the tree.",
+                true => "No file open. ctrl-b shows the tree.",
+                false => "Reading…",
+            };
+            return centered_message(message.to_owned());
         };
         if let Some(problem) = &view.problem {
             return centered_message(problem.clone());

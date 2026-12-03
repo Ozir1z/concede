@@ -376,6 +376,24 @@ impl CodeMap {
         Some(node)
     }
 
+    /// The path of the first type declared in `file`.
+    pub fn first_type_in(&self, file: &RepoPath) -> Option<Vec<usize>> {
+        fn search(nodes: &[MapNode], file: &RepoPath) -> Option<Vec<usize>> {
+            nodes.iter().enumerate().find_map(|(i, node)| {
+                if !node.locations.iter().any(|l| l.path == *file) {
+                    return None;
+                }
+                if !node.kind.is_namespace() {
+                    return Some(vec![i]);
+                }
+                let mut path = search(&node.children, file)?;
+                path.insert(0, i);
+                Some(path)
+            })
+        }
+        search(&self.roots, file)
+    }
+
     /// The nodes from the root down to `path`, inclusive (empty if `path` is invalid).
     pub fn ancestry(&self, path: &[usize]) -> Vec<&MapNode> {
         (1..=path.len())
@@ -1465,6 +1483,20 @@ namespace Shop.Orders
         let orders = find(&map, "Shop.Orders");
         let types: Vec<_> = orders.children.iter().map(|c| c.name.as_str()).collect();
         assert_eq!(types, vec!["Order", "OrderStatus", "Refund"]);
+    }
+
+    #[test]
+    fn the_first_type_in_a_file() {
+        let map = map(&[
+            ("a.cs", "namespace Shop { class A {} }"),
+            (
+                "b.cs",
+                "namespace Shop { class B { void M() {} } class C {} }",
+            ),
+        ]);
+        let path = map.first_type_in(&p("b.cs")).unwrap();
+        assert_eq!(map.node(&path).unwrap().id, "Shop.B");
+        assert_eq!(map.first_type_in(&p("gone.cs")), None);
     }
 
     #[test]

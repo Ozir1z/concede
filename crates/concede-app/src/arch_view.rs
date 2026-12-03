@@ -1,14 +1,14 @@
 //! The architecture level (Level 1, ADR 0015, ADR 0019): the repository's components as
 //! boxes with their dependency arrows — the home view when a repository has projects.
 //!
-//! Everything geometric comes from core: `concede_core::layout` places the boxes and
-//! `route_edges` attaches the arrows. This module only turns those coordinates into
-//! elements: boxes positioned absolutely, and every arrow painted in one `canvas`
-//! underneath them from the same coordinates (no element-bounds round-trip).
+//! Projects sit in named groups (ADR 0024). The groups come from core
+//! (`ComponentMap::groups`) and so does their geometry: `concede_core::flow` wraps the group
+//! frames to the width of the view. This module only turns those coordinates into elements:
+//! frames and boxes positioned absolutely and, when switched on, the dependency lines
+//! painted in one `canvas` between them.
 
 use concede_core::{
-    CodeMap, ComponentMap, DepStatus, Heat, Layout, LayoutNode, LayoutOptions, Route, layout_with,
-    redundant_edges, route_edges,
+    CodeMap, ComponentMap, DepStatus, Flow, FlowOptions, FlowRect, Heat, flow, redundant_edges,
 };
 use gpui::{
     AnyElement, Bounds, Context, Hsla, PathBuilder, Pixels, Point, canvas, div, point, prelude::*,
@@ -20,25 +20,30 @@ use crate::levels::{LENS, LENS_BG, LensStory, RIPPLE};
 use crate::map_view::{ChangeHeat, ChangeLayer};
 use crate::workspace::ZoomLevel;
 use crate::{
-    ACCENT, ConcedeRoot, DIVIDER, FAINT, MUTED, PANEL, ROW_HOVER, TEXT, centered_message,
-    horizontal_scrollbar, vertical_scrollbar,
+    ACCENT, ConcedeRoot, DIVIDER, FAINT, MUTED, PANEL, ROW_HOVER, ROW_SELECTED, TEXT,
+    centered_message, horizontal_scrollbar, vertical_scrollbar,
 };
 
-const BOX_WIDTH: f32 = 196.0;
-const BOX_HEIGHT: f32 = 52.0;
-/// Space around the laid-out graph inside the scroll area.
-const PAD: f32 = 28.0;
+/// The width the map is laid out for before the view has been measured.
+const FALLBACK_WIDTH: f32 = 1200.0;
+const FLOW: FlowOptions = FlowOptions {
+    min_frame_width: 230.0,
+    box_height: 44.0,
+    box_gap: 5.0,
+    frame_pad: 12.0,
+    title_height: 30.0,
+    frame_gap: 14.0,
+};
+/// Space around the laid-out groups inside the scroll area.
+const PAD: f32 = 18.0;
+/// The details panel beside the map.
+const DETAILS_WIDTH: f32 = 320.0;
 /// Space kept around a box scrolled into view.
 const REVEAL_GAP: f32 = 16.0;
 const ARROW_LENGTH: f32 = 9.0;
 const ARROW_HALF_WIDTH: f32 = 4.5;
-/// How far below a layer a sideways (same-layer) arrow dips.
-const U_DEPTH: f32 = 36.0;
-/// How far apart the two arrows of a two-way dependency attach.
-const TWO_WAY_GAP: f32 = 8.0;
-/// The id of the node that holds every test project. The layout breaks ties by id, and
-/// `~` sorts after letters, so the group ends up last in its layer.
-const TESTS_ID: &str = "~tests";
+/// How far apart the two arrows of a two-way dependency run.
+const TWO_WAY_GAP: f32 = 5.0;
 
 // Arrow colours by dependency status, and for the selection's own edges.
 const EDGE_DECLARED: u32 = 0x737885;
@@ -47,13 +52,13 @@ const EDGE_UNUSED: u32 = 0x5a5a64;
 const EDGE_UNDECLARED: u32 = 0xe06c75;
 const EDGE_DIMMED: u32 = 0x34343b;
 const EDGE_INCOMING: u32 = 0x6fd3b8;
-const BOX_ACTIVE: u32 = 0x2c2f3a;
-const GROUP_BG: u32 = 0x222226;
+const ROW_BG: u32 = 0x2a2a30;
+const ROW_BORDER: u32 = 0x3d3d46;
+/// Secondary text that must stay readable: uninvolved projects, tags, headings.
+const QUIET_TEXT: u32 = 0xb4b4bc;
 
 /// One box on Level 1: a project, or a group of projects (all the tests).
 pub(crate) struct ArchNode {
-    /// Stable id: the component id, or [`TESTS_ID`] for the group.
-    pub(crate) id: String,
     /// Full display name (`Infrastructure.Persistence`, or `Tests`).
     pub(crate) name: String,
     /// The component indices this box stands for.
@@ -66,17 +71,6 @@ impl ArchNode {
     /// How many types the box holds.
     pub(crate) fn types(&self) -> u32 {
         self.types
-    }
-
-    /// The name split for a two-line label: the dotted prefix (`Infrastructure.`), shown
-    /// small, and the last segment (`Persistence`), shown large.
-    fn label(&self) -> (Option<&str>, &str) {
-        match self.name.rfind('.') {
-            Some(dot) if !self.group && dot > 0 && dot + 1 < self.name.len() => {
-                (Some(&self.name[..=dot]), &self.name[dot + 1..])
-            }
-            _ => (None, &self.name),
-        }
     }
 }
 
@@ -95,9 +89,14 @@ struct ArchEdge {
 }
 
 impl ArchEdge {
-    /// Declared references are the structure: they decide the layers.
+    /// Declared references are the structure.
     fn structural(&self) -> bool {
         matches!(self.status, DepStatus::Declared | DepStatus::DeclaredUnused)
+    }
+
+    /// A use the project file doesn't declare. Tests may use anything.
+    fn is_problem(&self) -> bool {
+        self.status == DepStatus::Undeclared && !self.from_group
     }
 
     /// Drawn in the plain overview: the declared skeleton, and every undeclared use.
@@ -113,23 +112,31 @@ pub(crate) struct Lens {
     pub(crate) ripple: Vec<bool>,
 }
 
+/// A named group of boxes, drawn as one frame.
+struct ArchGroup {
+    title: String,
+    /// Node indices.
+    nodes: Vec<usize>,
+    /// How many of its nodes "show only this task" hides.
+    hidden: usize,
+}
+
 /// Level 1, ready to draw: computed once on the background task with the map.
 pub(crate) struct ArchModel {
     pub(crate) components: ComponentMap,
     pub(crate) nodes: Vec<ArchNode>,
     edges: Vec<ArchEdge>,
-    layout: Layout,
-    /// Routes of the overview's edges (the selection's are routed on demand).
-    routes: Vec<Route>,
-    /// Node indices in reading order (layer by layer, left to right): the order `j`/`k`
-    /// walk.
+    groups: Vec<ArchGroup>,
+    /// Per node, the name its row shows (core's `short_names`).
+    labels: Vec<String>,
+    /// Node indices in reading order (group by group): the order `j`/`k` walk.
     pub(crate) order: Vec<usize>,
     /// Each node's Level 3 slice, by node index (zooming in costs nothing).
     pub(crate) structures: Vec<CodeMap>,
 }
 
 impl ArchModel {
-    /// Group the components into boxes, lay them out and precompute each box's structure.
+    /// Group the components into boxes and frames, and precompute each box's structure.
     /// `None` when there are no components (Level 3 is home then).
     pub(crate) fn build(code: &CodeMap, components: ComponentMap) -> Option<Self> {
         if components.components.is_empty() {
@@ -139,50 +146,39 @@ impl ArchModel {
         let mut edges = roll_up_edges(&components, &node_of);
         mark_group_edges(&mut edges, &nodes);
 
-        let ids = |e: &ArchEdge| (nodes[e.from].id.clone(), nodes[e.to].id.clone());
-        let layout_nodes: Vec<LayoutNode> = nodes
+        let core_groups = components.groups();
+        let short = components.short_names(&core_groups);
+        let labels = nodes
             .iter()
-            .map(|n| LayoutNode {
-                id: n.id.clone(),
-                width: BOX_WIDTH,
-                height: BOX_HEIGHT,
+            .map(|n| match (n.group, n.members.len()) {
+                // The card already says "Tests".
+                (true, 1) => "1 project".to_owned(),
+                (true, count) => format!("{count} projects"),
+                (false, _) => short
+                    .get(&components.components[n.members[0]].id)
+                    .unwrap_or(&n.name)
+                    .clone(),
             })
             .collect();
-        let all: Vec<(String, String)> = edges.iter().map(ids).collect();
-        let skeleton: Vec<(String, String)> = edges
+        let groups: Vec<ArchGroup> = core_groups
             .iter()
-            .filter(|e| e.structural() && !e.implied && !e.from_group)
-            .map(ids)
-            .collect();
-        let overview: Vec<(String, String)> =
-            edges.iter().filter(|e| e.in_overview()).map(ids).collect();
-        let opts = layout_options();
-        let mut layout = layout_with(&layout_nodes, &all, &skeleton, opts);
-        // A group sits in a row of its own above everything: lay out once without it,
-        // then again with it pointing at the top row (which keeps the rest unchanged).
-        if let Some(group) = nodes.iter().find(|n| n.group) {
-            let mut lifted = skeleton.clone();
-            lifted.extend(
-                layout
-                    .nodes
+            .map(|g| {
+                let mut members: Vec<usize> = g
+                    .members
                     .iter()
-                    .filter(|p| p.layer == 0 && p.id != group.id)
-                    .map(|p| (group.id.clone(), p.id.clone())),
-            );
-            layout = layout_with(&layout_nodes, &all, &lifted, opts);
-        }
-        let routes = route_edges(&layout, &overview, opts.orientation);
-
-        let mut order: Vec<usize> = (0..nodes.len()).collect();
-        let key = |i: usize| {
-            layout
-                .get(&nodes[i].id)
-                .map_or((usize::MAX, 0.0), |p| (p.layer, p.x))
-        };
-        order.sort_by(|&a, &b| {
-            let (ka, kb) = (key(a), key(b));
-            ka.0.cmp(&kb.0).then(ka.1.total_cmp(&kb.1))
-        });
+                    .filter_map(|id| components.components.iter().position(|c| c.id == *id))
+                    .map(|c| node_of[c])
+                    .collect();
+                // The tests all stand for one box.
+                members.dedup();
+                ArchGroup {
+                    title: g.name.clone(),
+                    nodes: members,
+                    hidden: 0,
+                }
+            })
+            .collect();
+        let order = groups.iter().flat_map(|g| g.nodes.clone()).collect();
 
         let structures = nodes
             .iter()
@@ -201,8 +197,8 @@ impl ArchModel {
             components,
             nodes,
             edges,
-            layout,
-            routes,
+            groups,
+            labels,
             order,
             structures,
         })
@@ -213,76 +209,71 @@ impl ArchModel {
         self.order.get(pos).copied()
     }
 
-    /// The total drawing size, padding included (with room below the last layer for
-    /// sideways arrows).
-    fn canvas_size(&self) -> (f32, f32) {
-        (
-            self.layout.width + 2.0 * PAD,
-            self.layout.height + 2.0 * PAD + U_DEPTH,
-        )
+    /// The groups with only the nodes that are `shown`; groups left empty drop out.
+    fn shown_groups(&self, shown: &[bool]) -> Vec<ArchGroup> {
+        self.groups
+            .iter()
+            .map(|g| {
+                let nodes: Vec<usize> = g.nodes.iter().copied().filter(|&n| shown[n]).collect();
+                ArchGroup {
+                    title: g.title.clone(),
+                    hidden: g.nodes.len() - nodes.len(),
+                    nodes,
+                }
+            })
+            .filter(|g| !g.nodes.is_empty())
+            .collect()
     }
 
-    /// A small picture of the architecture for the portfolio card: the boxes as blocks
-    /// and the skeleton's arrows as lines, scaled to fit.
+    /// The frames and boxes of `groups`, wrapped to `width`.
+    fn flow(groups: &[ArchGroup], width: f32) -> Flow {
+        let sizes: Vec<usize> = groups.iter().map(|g| g.nodes.len()).collect();
+        flow(&sizes, width, FLOW)
+    }
+
+    /// Each node's box in the `flow` of `groups`, by node index; `None` when not shown.
+    fn rects(&self, groups: &[ArchGroup], flow: &Flow) -> Vec<Option<FlowRect>> {
+        let mut rects = vec![None; self.nodes.len()];
+        for (group, boxes) in groups.iter().zip(&flow.boxes) {
+            for (&node, rect) in group.nodes.iter().zip(boxes) {
+                rects[node] = Some(*rect);
+            }
+        }
+        rects
+    }
+
+    /// A small picture of the map for the portfolio card, scaled to fit.
     pub(crate) fn thumbnail(&self) -> AnyElement {
         const W: f32 = 306.0;
         const H: f32 = 120.0;
-        let scale = (W / self.layout.width.max(1.0))
-            .min(H / self.layout.height.max(1.0))
+        let flow = Self::flow(&self.groups, FALLBACK_WIDTH);
+        let scale = (W / flow.width.max(1.0))
+            .min(H / flow.height.max(1.0))
             .min(0.5);
         let (dx, dy) = (
-            (W - self.layout.width * scale) / 2.0,
-            (H - self.layout.height * scale) / 2.0,
+            (W - flow.width * scale) / 2.0,
+            (H - flow.height * scale) / 2.0,
         );
-        let at = |x: f32, y: f32| (dx + x * scale, dy + y * scale);
-        let blocks: Vec<(f32, f32, f32, f32, bool)> = self
-            .layout
-            .nodes
+        // Frames first, so their boxes land on top.
+        let blocks: Vec<(FlowRect, u32)> = flow
+            .frames
             .iter()
-            .map(|p| {
-                let (x, y) = at(p.x, p.y);
-                let group = self.nodes.iter().any(|n| n.id == p.id && n.group);
-                (x, y, p.width * scale, p.height * scale, group)
-            })
-            .collect();
-        let lines: Vec<((f32, f32), (f32, f32))> = self
-            .routes
-            .iter()
-            .map(|r| {
-                let centre = |id: &str, y: f32| {
-                    let x = self.layout.get(id).map_or(0.0, |p| p.x + p.width / 2.0);
-                    at(x, y)
-                };
-                (centre(&r.from, r.start.1), centre(&r.to, r.end.1))
-            })
+            .map(|r| (*r, PANEL))
+            .chain(flow.boxes.iter().flatten().map(|r| (*r, ROW_BORDER)))
             .collect();
         canvas(
             |_, _, _| {},
             move |bounds: Bounds<Pixels>, _, window, _| {
-                let o = bounds.origin;
-                for &((x0, y0), (x1, y1)) in &lines {
-                    let mut line = PathBuilder::stroke(px(1.0));
-                    line.move_to(point(o.x + px(x0), o.y + px(y0)));
-                    let mid = (y0 + y1) / 2.0;
-                    line.cubic_bezier_to(
-                        point(o.x + px(x1), o.y + px(y1)),
-                        point(o.x + px(x0), o.y + px(mid)),
-                        point(o.x + px(x1), o.y + px(mid)),
+                for (r, color) in &blocks {
+                    let at = Bounds::new(
+                        point(
+                            bounds.origin.x + px(dx + r.x * scale),
+                            bounds.origin.y + px(dy + r.y * scale),
+                        ),
+                        gpui::size(px(r.width * scale), px(r.height * scale)),
                     );
-                    if let Ok(path) = line.build() {
-                        window.paint_path(path, Hsla::from(rgb(EDGE_DECLARED)));
-                    }
-                }
-                for &(x, y, w, h, group) in &blocks {
-                    window.paint_quad(gpui::fill(
-                        Bounds::new(point(o.x + px(x), o.y + px(y)), gpui::size(px(w), px(h))),
-                        rgb(if group { GROUP_BG } else { BOX_ACTIVE }),
-                    ));
-                    window.paint_quad(gpui::outline(
-                        Bounds::new(point(o.x + px(x), o.y + px(y)), gpui::size(px(w), px(h))),
-                        rgb(DIVIDER),
-                        gpui::BorderStyle::Solid,
-                    ));
+                    window.paint_quad(gpui::fill(at, rgb(*color)));
+                    window.paint_quad(gpui::outline(at, rgb(DIVIDER), gpui::BorderStyle::Solid));
                 }
             },
         )
@@ -304,7 +295,8 @@ impl ArchModel {
     }
 
     /// The story lens over these boxes: how many of `files` each box owns, and which
-    /// boxes depend (directly or through others) on a touched one — the ripple.
+    /// boxes depend (directly or through others) on a touched one: the ripple. Undeclared
+    /// uses don't carry it; they are often just two types with one name.
     pub(crate) fn lens(&self, files: &[String]) -> Lens {
         let mut touched = vec![0u32; self.nodes.len()];
         for file in files {
@@ -326,7 +318,7 @@ impl ArchModel {
         let mut ripple = vec![false; self.nodes.len()];
         let mut stack: Vec<usize> = (0..touched.len()).filter(|&i| touched[i] > 0).collect();
         while let Some(at) = stack.pop() {
-            for e in self.into(at) {
+            for e in self.into(at).filter(|e| !e.is_problem()) {
                 if touched[e.from] == 0 && !ripple[e.from] {
                     ripple[e.from] = true;
                     stack.push(e.from);
@@ -364,6 +356,42 @@ impl ArchModel {
         acc
     }
 
+    /// Per node, how it relates to `selected` ([`RowRelation::None`] without one).
+    fn relations(&self, selected: Option<usize>) -> Vec<RowRelation> {
+        let mut out = vec![RowRelation::None; self.nodes.len()];
+        let Some(selected) = selected else {
+            return out;
+        };
+        // Undeclared first, so any real dependency overwrites it.
+        for e in self.out_of(selected).filter(|e| e.is_problem()) {
+            out[e.to] = RowRelation::Undeclared;
+        }
+        for e in self.into(selected).filter(|e| e.is_problem()) {
+            out[e.from] = RowRelation::Undeclared;
+        }
+        for e in self.out_of(selected).filter(|e| !e.is_problem()) {
+            out[e.to] = RowRelation::UsedByIt;
+        }
+        for e in self.into(selected).filter(|e| !e.is_problem()) {
+            out[e.from] = match out[e.from] {
+                RowRelation::UsedByIt => RowRelation::Both,
+                _ => RowRelation::DependsOnIt,
+            };
+        }
+        out
+    }
+
+    /// Per node, how many projects it uses without declaring them.
+    fn undeclared(&self) -> Vec<usize> {
+        let mut out = vec![0; self.nodes.len()];
+        for e in &self.edges {
+            if e.is_problem() {
+                out[e.from] += 1;
+            }
+        }
+        out
+    }
+
     /// Edges out of node `i`.
     fn out_of(&self, i: usize) -> impl Iterator<Item = &ArchEdge> {
         self.edges.iter().filter(move |e| e.from == i)
@@ -372,15 +400,6 @@ impl ArchModel {
     /// Edges into node `i`.
     fn into(&self, i: usize) -> impl Iterator<Item = &ArchEdge> {
         self.edges.iter().filter(move |e| e.to == i)
-    }
-}
-
-fn layout_options() -> LayoutOptions {
-    LayoutOptions {
-        layer_gap: 60.0,
-        node_gap: 28.0,
-        sink_sources: true,
-        ..LayoutOptions::default()
     }
 }
 
@@ -397,7 +416,6 @@ fn group_nodes(components: &ComponentMap) -> (Vec<ArchNode>, Vec<usize>) {
         }
         node_of[i] = nodes.len();
         nodes.push(ArchNode {
-            id: c.id.clone(),
             name: c.name.clone(),
             members: vec![i],
             group: false,
@@ -409,7 +427,6 @@ fn group_nodes(components: &ComponentMap) -> (Vec<ArchNode>, Vec<usize>) {
             node_of[i] = nodes.len();
         }
         nodes.push(ArchNode {
-            id: TESTS_ID.to_owned(),
             name: "Tests".to_owned(),
             types: tests
                 .iter()
@@ -533,72 +550,83 @@ enum Relation {
     Unrelated,
 }
 
-/// One arrow to paint: its route (in canvas coordinates) and style.
-struct Arrow {
-    start: (f32, f32),
-    /// The lane through intermediate layers (pairs of band entry/exit points).
-    waypoints: Vec<(f32, f32)>,
-    end: (f32, f32),
-    forward: bool,
-    style: ArrowStyle,
+/// How a row relates to the selected project.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RowRelation {
+    None,
+    UsedByIt,
+    DependsOnIt,
+    Both,
+    /// Only undeclared uses, either way: often just two types with one name.
+    Undeclared,
 }
 
-impl Arrow {
-    /// Both ends on one layer: drawn as a U below it.
-    fn sideways(&self) -> bool {
-        !self.forward && self.waypoints.is_empty() && (self.start.1 - self.end.1).abs() < 0.5
+impl RowRelation {
+    /// The row's tag and its colour.
+    fn tag(self) -> Option<(&'static str, u32)> {
+        match self {
+            RowRelation::None => None,
+            RowRelation::UsedByIt => Some(("used by it", EDGE_INCOMING)),
+            RowRelation::DependsOnIt => Some(("depends on it", EDGE_INCOMING)),
+            RowRelation::Both => Some(("both ways", EDGE_INCOMING)),
+            RowRelation::Undeclared => Some(("undeclared", EDGE_UNDECLARED)),
+        }
     }
 }
 
-/// The points an arrow's line passes through: its start, its lane, and the base of its
-/// head (just short of the target, which the head's tip touches).
-fn arrow_points(arrow: &Arrow) -> Vec<(f32, f32)> {
-    // Forward arrows enter their target from above, backward ones from below.
-    let dir = if arrow.forward { 1.0 } else { -1.0 };
-    let base = (arrow.end.0, arrow.end.1 - dir * ARROW_LENGTH);
-    std::iter::once(arrow.start)
-        .chain(arrow.waypoints.iter().copied())
-        .chain(std::iter::once(base))
-        .collect()
+/// One arrow to paint, in canvas coordinates.
+struct Arrow {
+    start: (f32, f32),
+    end: (f32, f32),
+    style: ArrowStyle,
 }
 
-/// Paint one arrow: straight through each lane band, S-curves between, and a filled
-/// head whose tip touches the target box. `origin` is the canvas's window position.
+/// The line from box `a` to box `b`: along the line through their centres (moved aside by
+/// `nudge`), from edge to edge. `None` when they coincide.
+fn line_between(a: &FlowRect, b: &FlowRect, nudge: f32) -> Option<((f32, f32), (f32, f32))> {
+    let centre = |r: &FlowRect| (r.x + r.width / 2.0, r.y + r.height / 2.0);
+    let ((ax, ay), (bx, by)) = (centre(a), centre(b));
+    let (dx, dy) = (bx - ax, by - ay);
+    let length = dx.hypot(dy);
+    if length < 1.0 {
+        return None;
+    }
+    // How far along the line (0..1) a box's edge is, from its centre.
+    let edge = |r: &FlowRect| {
+        let along = |half: f32, d: f32| if d == 0.0 { f32::MAX } else { half / d.abs() };
+        along(r.width / 2.0, dx).min(along(r.height / 2.0, dy))
+    };
+    let (from, to) = (edge(a), 1.0 - edge(b));
+    let (nx, ny) = (-dy / length * nudge, dx / length * nudge);
+    let at = |t: f32| (ax + dx * t + nx, ay + dy * t + ny);
+    Some((at(from), at(to)))
+}
+
+/// Paint one straight arrow whose tip touches the target box. `origin` is the canvas's
+/// window position.
 fn paint_arrow(arrow: &Arrow, origin: Point<Pixels>, window: &mut gpui::Window) {
     let at = |(x, y): (f32, f32)| point(origin.x + px(x), origin.y + px(y));
-    let points = arrow_points(arrow);
-    let (ex, ey) = arrow.end;
-    let base_y = points.last().map_or(ey, |p| p.1);
+    let ((sx, sy), (ex, ey)) = (arrow.start, arrow.end);
+    let length = (ex - sx).hypot(ey - sy).max(1.0);
+    let (ux, uy) = ((ex - sx) / length, (ey - sy) / length);
+    let (bx, by) = (ex - ux * ARROW_LENGTH, ey - uy * ARROW_LENGTH);
 
     let mut line = PathBuilder::stroke(px(arrow.style.width));
     if arrow.style.dashed {
         line = line.dash_array(&[px(4.0), px(4.0)]);
     }
-    line.move_to(at(points[0]));
-    if arrow.sideways() {
-        let ((sx, sy), (bx, by)) = (points[0], points[1]);
-        line.cubic_bezier_to(at((bx, by)), at((sx, sy + U_DEPTH)), at((bx, by + U_DEPTH)));
-    } else {
-        for pair in points.windows(2) {
-            let ((px0, py0), (px1, py1)) = (pair[0], pair[1]);
-            if (px0 - px1).abs() < 0.5 {
-                line.line_to(at((px1, py1)));
-            } else {
-                // Vertical tangents at both ends, so lines leave and enter boxes squarely.
-                let half = (py1 - py0) / 2.0;
-                line.cubic_bezier_to(at((px1, py1)), at((px0, py0 + half)), at((px1, py1 - half)));
-            }
-        }
-    }
+    line.move_to(at((sx, sy)));
+    line.line_to(at((bx, by)));
     let color = Hsla::from(rgb(arrow.style.color));
     if let Ok(path) = line.build() {
         window.paint_path(path, color);
     }
 
+    let (wx, wy) = (-uy * ARROW_HALF_WIDTH, ux * ARROW_HALF_WIDTH);
     let mut head = PathBuilder::fill();
     head.move_to(at((ex, ey)));
-    head.line_to(at((ex - ARROW_HALF_WIDTH, base_y)));
-    head.line_to(at((ex + ARROW_HALF_WIDTH, base_y)));
+    head.line_to(at((bx + wx, by + wy)));
+    head.line_to(at((bx - wx, by - wy)));
     head.close();
     if let Ok(path) = head.build() {
         window.paint_path(path, color);
@@ -626,14 +654,96 @@ impl ConcedeRoot {
     /// With nothing selected, the first move selects the first (or last) box.
     pub(crate) fn arch_step(&mut self, delta: isize) {
         let Some(arch) = self.ws.arch() else { return };
-        let last = arch.order.len().saturating_sub(1);
-        let next = match self.ws.arch_selected {
-            None if delta < 0 => last,
-            None => 0,
-            Some(pos) => pos.saturating_add_signed(delta).min(last),
+        let shown = self.arch_shown(arch);
+        let positions = || (0..arch.order.len()).filter(|&pos| shown[arch.order[pos]]);
+        let next = match (self.ws.arch_selected, delta < 0) {
+            (Some(at), false) => positions().find(|&pos| pos > at),
+            (Some(at), true) => positions().rfind(|&pos| pos < at),
+            (None, false) => positions().next(),
+            (None, true) => positions().next_back(),
         };
-        self.ws.arch_selected = Some(next);
+        // Already on the first or last: stay.
+        if next.is_none() {
+            return;
+        }
+        self.ws.arch_selected = next;
         self.arch_reveal();
+    }
+
+    /// Which nodes the map shows: all, or under "show only this task" the ones the story
+    /// touches or may affect (Level 2), else the changed ones (Level 1). What isn't known
+    /// yet hides nothing.
+    fn arch_shown(&self, arch: &ArchModel) -> Vec<bool> {
+        let all = vec![true; arch.nodes.len()];
+        if !self.ws.task_only {
+            return all;
+        }
+        if self.ws.zoom == ZoomLevel::Story {
+            return self.lens_story().map_or(all, |story| {
+                let lens = arch.lens(&story.files);
+                (0..arch.nodes.len())
+                    .map(|i| lens.touched[i] > 0 || lens.ripple[i])
+                    .collect()
+            });
+        }
+        self.ws.heat().map_or(all, |heat| {
+            (0..arch.nodes.len())
+                .map(|i| arch.box_heat(i, heat, self.ws.change_layer).is_some())
+                .collect()
+        })
+    }
+
+    /// `t`: show only what the task involves, or every project again.
+    pub(crate) fn toggle_task(&mut self) {
+        if !matches!(self.ws.zoom, ZoomLevel::Architecture | ZoomLevel::Story) {
+            return;
+        }
+        self.ws.task_only = !self.ws.task_only;
+        self.ws.arch_scroll.set_offset(point(px(0.0), px(0.0)));
+        self.arch_reveal();
+        self.primed = false;
+    }
+
+    /// The button for [`Self::toggle_task`], in the level bar of the levels it works on.
+    pub(crate) fn task_button(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let arch = self.ws.arch()?;
+        let label = match (self.ws.zoom, self.ws.task_only) {
+            (ZoomLevel::Architecture | ZoomLevel::Story, true) => {
+                format!("Show all {} projects", arch.components.components.len())
+            }
+            (ZoomLevel::Architecture, false) => "Show only changed".to_owned(),
+            (ZoomLevel::Story, false) => "Show only this story".to_owned(),
+            _ => return None,
+        };
+        Some(
+            div()
+                .id("task-only")
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap_2()
+                .px_3()
+                .py_0p5()
+                .rounded_md()
+                .border_1()
+                .border_color(rgb(if self.ws.task_only {
+                    ACCENT
+                } else {
+                    ROW_BORDER
+                }))
+                .when(self.ws.task_only, |d| d.bg(rgb(ROW_SELECTED)))
+                .text_sm()
+                .text_color(rgb(TEXT))
+                .cursor_pointer()
+                .hover(|s| s.border_color(rgb(ACCENT)))
+                .on_click(cx.listener(|this, _: &gpui::ClickEvent, _window, cx| {
+                    this.toggle_task();
+                    cx.notify();
+                }))
+                .child(label)
+                .child(div().text_xs().text_color(rgb(QUIET_TEXT)).child("t"))
+                .into_any_element(),
+        )
     }
 
     /// Select the box at reading-order position `pos` (a click).
@@ -652,14 +762,23 @@ impl ConcedeRoot {
         self.ws.arch()?.at(pos)
     }
 
+    /// The width to lay the map out for: the view's, as measured in the last frame.
+    fn arch_width(&self) -> f32 {
+        let view = f32::from(self.ws.arch_scroll.bounds().size.width);
+        let view = if view > 0.0 { view } else { FALLBACK_WIDTH };
+        view - 2.0 * PAD
+    }
+
     /// Scroll so the selected box is fully visible, using the layout's coordinates and
     /// the viewport measured in the last frame.
     fn arch_reveal(&self) {
         let Some(arch) = self.ws.arch() else { return };
-        let Some(node) = self.arch_selected_index().map(|i| &arch.nodes[i]) else {
+        let Some(index) = self.arch_selected_index() else {
             return;
         };
-        let Some(placed) = arch.layout.get(&node.id) else {
+        let groups = arch.shown_groups(&self.arch_shown(arch));
+        let flow = ArchModel::flow(&groups, self.arch_width());
+        let Some(placed) = arch.rects(&groups, &flow)[index] else {
             return;
         };
         let handle = &self.ws.arch_scroll;
@@ -734,105 +853,134 @@ impl ConcedeRoot {
                 .is_some_and(|l| l.ripple[e.from] && (l.touched[e.to] > 0 || l.ripple[e.to]))
         };
 
-        // The overview draws the skeleton; a selection adds all of its own edges, which
-        // are routed on demand (a handful of edges: microseconds).
-        let relation = |e: &ArchEdge| match selected {
-            Some(i) if i == e.from => Relation::Outgoing,
-            Some(i) if i == e.to => Relation::Incoming,
-            _ => Relation::Unrelated,
-        };
-        let shown: Vec<&ArchEdge> = arch
-            .edges
-            .iter()
-            .filter(|e| {
-                e.in_overview()
-                    || relation(e) != Relation::Unrelated
-                    // The lens adds direct, non-implied arrows into what the story touched
-                    // (a test project's, say); the skeleton already carries the rest.
-                    || (in_ripple(e)
-                        && !e.implied
-                        && lens.as_ref().is_some_and(|l| l.touched[e.to] > 0))
-            })
-            .collect();
-        let routed;
-        let routes: &[Route] = if selected.is_some() || lens.is_some() {
-            let pairs: Vec<(String, String)> = shown
-                .iter()
-                .map(|e| (arch.nodes[e.from].id.clone(), arch.nodes[e.to].id.clone()))
-                .collect();
-            routed = route_edges(&arch.layout, &pairs, layout_options().orientation);
-            &routed
-        } else {
-            &arch.routes
-        };
-        let id_of = |i: usize| arch.nodes[i].id.as_str();
-        let mut arrows: Vec<Arrow> = routes
-            .iter()
-            .filter_map(|route| {
-                let edge = shown
-                    .iter()
-                    .find(|e| id_of(e.from) == route.from && id_of(e.to) == route.to)?;
-                let shift = |(x, y): (f32, f32)| (x + PAD, y + PAD);
-                // Lines meet at the middle of each box side, so a box has one entry and one
-                // exit point instead of a row of arrowheads.
-                // When both directions are drawn (a cycle), the pair splits apart a little.
-                let two_way = shown
-                    .iter()
-                    .any(|e| id_of(e.from) == route.to && id_of(e.to) == route.from);
-                let nudge = match (two_way, route.forward) {
-                    (false, _) => 0.0,
-                    (true, true) => -TWO_WAY_GAP,
-                    (true, false) => TWO_WAY_GAP,
-                };
-                let centre = |id: &str, (x, y): (f32, f32)| {
-                    arch.layout
-                        .get(id)
-                        .map_or((x, y), |p| (p.x + p.width / 2.0 + nudge, y))
-                };
-                Some(Arrow {
-                    start: shift(centre(&route.from, route.start)),
-                    waypoints: route.waypoints.iter().copied().map(shift).collect(),
-                    end: shift(centre(&route.to, route.end)),
-                    forward: route.forward,
-                    style: match &lens {
-                        None => arrow_style(edge.status, edge.count, relation(edge)),
-                        Some(l) => {
-                            let mut style =
-                                arrow_style(edge.status, edge.count, Relation::Unrelated);
-                            if in_ripple(edge) {
-                                style.color = if l.touched[edge.to] > 0 { LENS } else { RIPPLE };
-                            }
-                            style
-                        }
-                    },
-                })
-            })
-            .collect();
-        // Selected edges paint last, on top of the faded ones.
-        arrows.sort_by_key(|a| a.style.color != EDGE_DIMMED);
-
-        let (width, height) = arch.canvas_size();
-        let lines = canvas(
-            |_bounds, _window, _cx| {},
-            move |bounds: Bounds<Pixels>, _, window, _cx| {
-                for arrow in &arrows {
-                    paint_arrow(arrow, bounds.origin, window);
+        // Laid out here because it follows the view's width; pure arithmetic, microseconds.
+        let width = self.arch_width();
+        let groups = arch.shown_groups(&self.arch_shown(arch));
+        let flow = ArchModel::flow(&groups, width);
+        let rects = arch.rects(&groups, &flow);
+        let nothing_shown = groups.is_empty().then(|| {
+            div()
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full()
+                .flex()
+                .child(centered_message(
+                    "No project is involved. Press t to show all of them.".to_owned(),
+                ))
+        });
+        // The layout uses the last frame's width: draw again when this one differs.
+        let entity = cx.entity();
+        let measure = canvas(
+            move |bounds: Bounds<Pixels>, window, _cx| {
+                if (f32::from(bounds.size.width) - 2.0 * PAD - width).abs() > 0.5 {
+                    window.on_next_frame(move |window, cx| {
+                        entity.update(cx, |_, cx| cx.notify());
+                        // And once more: the scrollbar draws from the last frame's content.
+                        window.on_next_frame(move |_, cx| entity.update(cx, |_, cx| cx.notify()));
+                    });
                 }
             },
+            |_, _, _, _| {},
         )
         .absolute()
         .top_0()
         .left_0()
         .size_full();
 
-        let neighbours: Vec<usize> = selected
-            .map(|i| {
-                arch.out_of(i)
-                    .map(|e| e.to)
-                    .chain(arch.into(i).map(|e| e.from))
-                    .collect()
-            })
-            .unwrap_or_default();
+        // The overview draws the skeleton; a selection adds all of its own edges.
+        let relation = |e: &ArchEdge| match selected {
+            Some(i) if i == e.from => Relation::Outgoing,
+            Some(i) if i == e.to => Relation::Incoming,
+            _ => Relation::Unrelated,
+        };
+        let lines = self.ws.arch_lines.then(|| {
+            let mut arrows: Vec<Arrow> = arch
+                .edges
+                .iter()
+                .filter(|e| {
+                    e.in_overview()
+                        || relation(e) != Relation::Unrelated
+                        // The lens adds direct, non-implied arrows into what the story
+                        // touched (a test project's, say).
+                        || (in_ripple(e)
+                            && !e.implied
+                            && lens.as_ref().is_some_and(|l| l.touched[e.to] > 0))
+                })
+                .filter_map(|e| {
+                    // The two arrows of a cycle run side by side: each is nudged to its
+                    // own right, so they end up on opposite sides.
+                    let two_way = arch.edges.iter().any(|b| b.from == e.to && b.to == e.from);
+                    let nudge = if two_way { TWO_WAY_GAP } else { 0.0 };
+                    let (start, end) = line_between(&rects[e.from]?, &rects[e.to]?, nudge)?;
+                    let mut style = arrow_style(e.status, e.count, relation(e));
+                    if let Some(l) = lens.as_ref().filter(|_| in_ripple(e)) {
+                        style.color = if l.touched[e.to] > 0 { LENS } else { RIPPLE };
+                    }
+                    Some(Arrow {
+                        start: (start.0 + PAD, start.1 + PAD),
+                        end: (end.0 + PAD, end.1 + PAD),
+                        style,
+                    })
+                })
+                .collect();
+            // Selected edges paint last, on top of the faded ones.
+            arrows.sort_by_key(|a| a.style.color != EDGE_DIMMED);
+            canvas(
+                |_bounds, _window, _cx| {},
+                move |bounds: Bounds<Pixels>, _, window, _cx| {
+                    for arrow in &arrows {
+                        paint_arrow(arrow, bounds.origin, window);
+                    }
+                },
+            )
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+        });
+
+        let frames = groups.iter().zip(&flow.frames).map(|(group, frame)| {
+            div()
+                .absolute()
+                .left(px(PAD + frame.x))
+                .top(px(PAD + frame.y))
+                .w(px(frame.width))
+                .h(px(frame.height))
+                .rounded(px(10.0))
+                .bg(rgb(PANEL))
+                .px(px(FLOW.frame_pad))
+                .pt(px(FLOW.frame_pad - 2.0))
+                .text_size(px(15.0))
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .text_color(rgb(TEXT))
+                .child(
+                    div()
+                        .flex()
+                        .items_baseline()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .child(group.title.clone()),
+                        )
+                        .when(group.hidden > 0, |d| {
+                            d.child(
+                                div()
+                                    .flex_none()
+                                    .text_xs()
+                                    .font_weight(gpui::FontWeight::NORMAL)
+                                    .text_color(rgb(QUIET_TEXT))
+                                    .child(format!("{} not involved", group.hidden)),
+                            )
+                        }),
+                )
+        });
+        // Marked always, so hiding the lines never hides a problem (ADR 0024).
+        let undeclared = arch.undeclared();
+        let relations = arch.relations(selected);
 
         // Change heat tints the boxes when no story lens is active (the lens owns the
         // colour then). Uncommitted work is loud, the branch's commits quiet (ADR 0022);
@@ -840,137 +988,111 @@ impl ConcedeRoot {
         let heat = lens.is_none().then(|| self.ws.heat()).flatten();
         let layer = self.ws.change_layer;
         let boxes = arch.order.iter().enumerate().filter_map(|(pos, &index)| {
-            let node = &arch.nodes[index];
-            let placed = arch.layout.get(&node.id)?;
+            let placed = rects[index]?;
             let is_selected = selected == Some(index);
-            let related = neighbours.contains(&index);
+            let relation = relations[index].tag();
             let touched = lens.as_ref().map_or(0, |l| l.touched[index]);
             let ripple = lens.as_ref().is_some_and(|l| l.ripple[index]);
             let hot = heat.and_then(|h| arch.box_heat(index, h, layer));
-            let lit = match &lens {
-                Some(_) => touched > 0 || ripple,
-                None => selected.is_none() || is_selected || related,
-            };
-            let (prefix, leaf) = node.label();
-            let detail = if touched > 0 {
-                format!(
-                    "{touched} file{} changed",
-                    if touched == 1 { "" } else { "s" }
-                )
+            let involved =
+                is_selected || relation.is_some() || touched > 0 || ripple || hot.is_some();
+            // One tag: the lens's when it is on, then the relation to the selection, then
+            // what changed.
+            let (tag, tag_color) = if touched > 0 {
+                let s = if touched == 1 { "" } else { "s" };
+                (format!("{touched} file{s} changed"), LENS)
             } else if ripple {
-                "may be affected".to_owned()
-            } else if node.group {
-                format!("{} projects · {} types", node.members.len(), node.types)
+                ("may be affected".to_owned(), QUIET_TEXT)
+            } else if let Some((relation, color)) = relation {
+                (relation.to_owned(), color)
             } else {
-                format!("{} types", node.types)
+                match hot {
+                    Some((h, true)) => ("changed".to_owned(), heat::heat_color(h)),
+                    Some((_, false)) => ("on branch".to_owned(), QUIET_TEXT),
+                    None => (String::new(), QUIET_TEXT),
+                }
             };
-            // Small line: the name's dotted prefix and the size; big line: the name.
-            let small = div()
+            let loud = touched > 0 || matches!(hot, Some((_, true)));
+            let border = if touched > 0 {
+                LENS
+            } else if ripple {
+                RIPPLE
+            } else {
+                match hot {
+                    Some((h, true)) => heat::heat_color(h),
+                    _ if is_selected => ACCENT,
+                    Some((h, false)) => heat::quiet_border(h),
+                    None => ROW_BORDER,
+                }
+            };
+            let background = if is_selected {
+                ROW_SELECTED
+            } else if touched > 0 {
+                LENS_BG
+            } else {
+                match hot {
+                    Some((h, true)) => heat::heat_bg(ROW_BG, h),
+                    Some((h, false)) => heat::quiet_bg(ROW_BG, h),
+                    None => ROW_BG,
+                }
+            };
+            let row = div()
+                .id(("arch-box", index))
+                .absolute()
+                .left(px(PAD + placed.x))
+                .top(px(PAD + placed.y))
+                .w(px(placed.width))
+                .h(px(placed.height))
                 .flex()
-                .justify_between()
+                .items_center()
                 .gap_2()
-                .text_xs()
-                // Plain faint grey vanishes on a loud tint; lift it there.
-                .text_color(rgb(match hot {
-                    Some((h, true)) => heat::faint_on(h, FAINT, TEXT),
-                    _ => FAINT,
-                }))
-                .child(div().truncate().child(prefix.unwrap_or("").to_owned()))
+                .px(px(10.0))
+                .rounded(px(6.0))
+                .bg(rgb(background))
+                .border_color(rgb(border))
+                .text_size(px(14.0))
+                .text_color(rgb(if involved { TEXT } else { QUIET_TEXT }))
+                .cursor_pointer()
+                .when(!loud, |d| d.border_1())
+                .when(loud, |d| d.border_2())
+                .when(!is_selected, |d| d.hover(|s| s.bg(rgb(ROW_HOVER))))
+                .on_click(
+                    cx.listener(move |this, ev: &gpui::ClickEvent, _window, cx| {
+                        // The canvas behind clears the selection; this click is the row's.
+                        cx.stop_propagation();
+                        this.arch_select(pos);
+                        if ev.click_count() >= 2 {
+                            this.zoom_in();
+                        }
+                        cx.notify();
+                    }),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .child(arch.labels[index].clone()),
+                )
+                .when(undeclared[index] > 0, |d| d.child(undeclared_dot()))
                 .child(
                     div()
                         .flex_none()
-                        .when(touched > 0, |d| d.text_color(rgb(LENS)))
-                        .when(ripple, |d| d.text_color(rgb(RIPPLE)))
-                        .child(detail),
+                        .text_xs()
+                        .text_color(rgb(if is_selected { TEXT } else { tag_color }))
+                        .child(tag),
                 );
-            let title = div()
-                .truncate()
-                .text_color(rgb(if node.group && !is_selected && lens.is_none() {
-                    MUTED
-                } else if lit {
-                    TEXT
-                } else {
-                    MUTED
-                }))
-                .child(leaf.to_owned());
-            Some(
-                div()
-                    .id(("arch-box", index))
-                    .absolute()
-                    .left(px(PAD + placed.x))
-                    .top(px(PAD + placed.y))
-                    .w(px(placed.width))
-                    .h(px(placed.height))
-                    .flex()
-                    .flex_col()
-                    .justify_center()
-                    .px_3()
-                    .rounded_md()
-                    .bg(rgb({
-                        let base = if is_selected || related {
-                            BOX_ACTIVE
-                        } else if node.group {
-                            GROUP_BG
-                        } else {
-                            PANEL
-                        };
-                        match hot {
-                            _ if touched > 0 => LENS_BG,
-                            Some((h, true)) => heat::heat_bg(base, h),
-                            Some((h, false)) => heat::quiet_bg(base, h),
-                            None => base,
-                        }
-                    }))
-                    .border_1()
-                    .border_color(rgb(if touched > 0 {
-                        LENS
-                    } else if ripple {
-                        RIPPLE
-                    } else if is_selected {
-                        ACCENT
-                    } else {
-                        match hot {
-                            Some((h, true)) => heat::heat_border(h),
-                            Some((h, false)) => heat::quiet_border(h),
-                            None => DIVIDER,
-                        }
-                    }))
-                    .cursor_pointer()
-                    .when(!is_selected, |d| d.hover(|s| s.bg(rgb(ROW_HOVER))))
-                    .on_click(
-                        cx.listener(move |this, ev: &gpui::ClickEvent, _window, cx| {
-                            // The canvas behind clears the selection; this click is the box's.
-                            cx.stop_propagation();
-                            this.arch_select(pos);
-                            if ev.click_count() >= 2 {
-                                this.zoom_in();
-                            }
-                            cx.notify();
-                        }),
-                    )
-                    .child(small)
-                    .child(title),
-            )
+            Some(row)
         });
 
         let graph = div()
             .relative()
             .flex_none()
-            .m_auto()
-            .w(px(width))
-            .h(px(height))
-            .child(lines)
+            .w(px(flow.width + 2.0 * PAD))
+            .h(px(flow.height + 2.0 * PAD))
+            .children(frames)
+            .children(lines)
             .children(boxes);
-        // Centres the graph. At least the size of the view and never smaller than the graph:
-        // the layout engine gives a too tall graph a negative top margin, out of reach of
-        // scrolling, if it's centred in the scroll area itself.
-        let centred = div()
-            .flex()
-            .flex_none()
-            .min_w_full()
-            .min_h_full()
-            .child(graph);
-
         let scroll = div()
             .id("arch-scroll")
             .flex()
@@ -986,14 +1108,16 @@ impl ConcedeRoot {
                     cx.notify();
                 }
             }))
-            .child(centred);
+            .child(graph);
 
         let graph_area = div()
             .relative()
             .flex_1()
             .min_h_0()
             .min_w_0()
+            .child(measure)
             .child(scroll)
+            .children(nothing_shown)
             .children(vertical_scrollbar(&self.ws.arch_scroll, cx))
             .children(horizontal_scrollbar(&self.ws.arch_scroll, cx));
         let middle = div()
@@ -1003,10 +1127,13 @@ impl ConcedeRoot {
             .when(lens.is_some() || self.ws.zoom == ZoomLevel::Story, |row| {
                 row.child(self.story_list(cx))
             })
-            .child(graph_area);
+            .child(graph_area)
+            .when(self.ws.zoom == ZoomLevel::Architecture, |row| {
+                row.child(self.arch_details(arch, selected, cx))
+            });
         let bar = match (&lens, self.lens_story()) {
             (Some(l), Some(story)) if self.ws.zoom == ZoomLevel::Story => lens_bar(arch, l, &story),
-            _ => self.arch_bar(arch, selected, cx),
+            _ => self.arch_bar(arch, cx),
         };
         div()
             .flex()
@@ -1018,77 +1145,234 @@ impl ConcedeRoot {
             .into_any_element()
     }
 
-    /// The bottom bar: the selected box, what it depends on and what uses it, and the
-    /// arrow legend.
-    fn arch_bar(
+    /// The panel beside the map: what the selected project is, and what it uses and is
+    /// used by.
+    fn arch_details(
         &self,
         arch: &ArchModel,
         selected: Option<usize>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let list = |names: Vec<&str>| {
-            if names.is_empty() {
-                "nothing".to_owned()
-            } else {
-                names.join(", ")
-            }
+        let panel = div()
+            .id("arch-details")
+            .flex()
+            .flex_col()
+            .flex_none()
+            .w(px(DETAILS_WIDTH))
+            .min_h_0()
+            .p(px(20.0))
+            .gap(px(14.0))
+            .bg(rgb(PANEL))
+            .border_l_1()
+            .border_color(rgb(DIVIDER))
+            .text_size(px(14.0))
+            .overflow_y_scroll();
+        let title = |text: String| {
+            div()
+                .flex_none()
+                .text_size(px(18.0))
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .text_color(rgb(TEXT))
+                .child(text)
         };
-        // The selection's details shrink and clip; the legend keeps its width.
-        let mut details = div()
+        let Some(index) = selected else {
+            return panel
+                .child(title("Nothing selected".to_owned()))
+                .child(
+                    div().text_color(rgb(QUIET_TEXT)).child(
+                        "Click a project, or press j, to see what it uses and what uses it.",
+                    ),
+                )
+                .into_any_element();
+        };
+        let node = &arch.nodes[index];
+
+        let hot = self
+            .ws
+            .heat()
+            .and_then(|h| arch.box_heat(index, h, self.ws.change_layer));
+        let (state, state_color) = match hot {
+            Some((h, loud)) => (
+                format!(
+                    "{} line{} {}",
+                    h.changed_lines,
+                    if h.changed_lines == 1 { "" } else { "s" },
+                    if loud {
+                        "changed, uncommitted"
+                    } else {
+                        "changed on this branch"
+                    },
+                ),
+                if loud {
+                    heat::heat_color(h)
+                } else {
+                    QUIET_TEXT
+                },
+            ),
+            None => ("not changed".to_owned(), QUIET_TEXT),
+        };
+        let place = match (node.group, node.members.len()) {
+            (true, 1) => "1 test project".to_owned(),
+            (true, n) => format!("{n} test projects"),
+            (false, _) => arch.components.components[node.members[0]].dir.clone(),
+        };
+
+        // Undeclared uses get their own list below.
+        let (problems, uses): (Vec<&ArchEdge>, Vec<&ArchEdge>) =
+            arch.out_of(index).partition(|e| e.is_problem());
+        let (problem_users, users): (Vec<&ArchEdge>, Vec<&ArchEdge>) =
+            arch.into(index).partition(|e| e.is_problem());
+        let to = |edges: Vec<&ArchEdge>| edges.iter().map(|e| e.to).collect::<Vec<usize>>();
+        let from = |edges: Vec<&ArchEdge>| edges.iter().map(|e| e.from).collect::<Vec<usize>>();
+
+        let section = |id: &'static str, heading: AnyElement, list: Vec<usize>| {
+            let mut rows: Vec<AnyElement> = Vec::new();
+            for n in list {
+                let Some(pos) = arch.order.iter().position(|&o| o == n) else {
+                    continue;
+                };
+                rows.push(
+                    div()
+                        .id((id, n))
+                        .truncate()
+                        .text_color(rgb(TEXT))
+                        .cursor_pointer()
+                        .hover(|s| s.text_color(rgb(ACCENT)))
+                        .on_click(cx.listener(move |this, _: &gpui::ClickEvent, _window, cx| {
+                            this.arch_select(pos);
+                            this.arch_reveal();
+                            cx.notify();
+                        }))
+                        .child(arch.nodes[n].name.clone())
+                        .into_any_element(),
+                );
+            }
+            let none = rows.is_empty().then(|| div().child("nothing"));
+            div()
+                .flex()
+                .flex_col()
+                .flex_none()
+                .gap_1()
+                .text_color(rgb(QUIET_TEXT))
+                .child(heading)
+                .children(none)
+                .children(rows)
+        };
+        let uses = section("uses", div().child("Uses").into_any_element(), to(uses));
+        let used_by = section(
+            "used-by",
+            div().child("Used by").into_any_element(),
+            from(users),
+        );
+        let problem = |id, heading: &'static str, list: Vec<usize>| {
+            (!list.is_empty()).then(|| {
+                let heading = div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(undeclared_dot())
+                    .child(heading)
+                    .into_any_element();
+                section(id, heading, list)
+            })
+        };
+        let undeclared = problem("undeclared", "Uses, undeclared", to(problems));
+        let undeclared_users = problem("undeclared-by", "Used by, undeclared", from(problem_users));
+        let note = (undeclared.is_some() || undeclared_users.is_some()).then(|| {
+            div()
+                .flex_none()
+                .text_xs()
+                .text_color(rgb(QUIET_TEXT))
+                .child("Undeclared uses are matched by type name, so they can be two types with one name.")
+        });
+        let members: Vec<AnyElement> = node
+            .members
+            .iter()
+            .filter(|_| node.group)
+            .map(|&m| {
+                div()
+                    .truncate()
+                    .text_color(rgb(TEXT))
+                    .child(arch.components.components[m].name.clone())
+                    .into_any_element()
+            })
+            .collect();
+
+        panel
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_none()
+                    .gap_1()
+                    .child(title(node.name.clone()))
+                    .child(div().text_color(rgb(QUIET_TEXT)).child(format!(
+                        "{place}, {} type{}",
+                        node.types,
+                        if node.types == 1 { "" } else { "s" }
+                    ))),
+            )
+            .child(div().flex_none().text_color(rgb(state_color)).child(state))
+            .when(!members.is_empty(), |d| {
+                d.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .flex_none()
+                        .gap_1()
+                        .children(members),
+                )
+            })
+            .child(uses)
+            .child(used_by)
+            .children(undeclared)
+            .children(undeclared_users)
+            .children(note)
+            .into_any_element()
+    }
+
+    /// The bottom bar: what is on the map, and the arrow legend when lines are on.
+    fn arch_bar(&self, arch: &ArchModel, cx: &mut Context<Self>) -> AnyElement {
+        let plural = |n: usize| if n == 1 { "" } else { "s" };
+        let projects = arch.components.components.len();
+        let groups = arch.groups.len();
+        let undeclared = arch.undeclared().iter().filter(|&&n| n > 0).count();
+        let summary = format!(
+            "{projects} project{}, {groups} group{}{}",
+            plural(projects),
+            plural(groups),
+            match arch.components.ungrouped_types {
+                0 => String::new(),
+                n => format!(", {n} types outside any project"),
+            }
+        );
+        let details = div()
             .flex()
             .items_center()
-            .gap_3()
+            .gap(px(22.0))
             .flex_1()
             .min_w_0()
             .overflow_hidden()
-            .whitespace_nowrap();
-        if let Some(i) = selected {
-            let node = &arch.nodes[i];
-            let uses = list(
-                arch.out_of(i)
-                    .map(|e| arch.nodes[e.to].name.as_str())
-                    .collect(),
-            );
-            let used_by = list(
-                arch.into(i)
-                    .map(|e| arch.nodes[e.from].name.as_str())
-                    .collect(),
-            );
-            let place = if node.group {
-                node.members
-                    .iter()
-                    .map(|&m| arch.components.components[m].name.as_str())
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            } else {
-                arch.components.components[node.members[0]].dir.clone()
-            };
-            details = details
-                .child(div().text_color(rgb(TEXT)).child(node.name.clone()))
-                .child(div().text_color(rgb(FAINT)).child(place))
-                .child(div().text_color(rgb(ACCENT)).child(format!("uses {uses}")))
-                .child(
+            .whitespace_nowrap()
+            .text_color(rgb(QUIET_TEXT))
+            .child(summary)
+            .when(undeclared > 0, |d| {
+                d.child(
                     div()
-                        .text_color(rgb(EDGE_INCOMING))
-                        .child(format!("used by {used_by}")),
-                );
-        } else {
-            let projects = arch.components.components.len();
-            let hidden = arch.edges.iter().filter(|e| !e.in_overview()).count();
-            let summary = format!(
-                "{projects} projects · {} dependencies{}{}",
-                arch.edges.len(),
-                match hidden {
-                    0 => String::new(),
-                    n => format!(" ({n} implied or from tests: select a box to see them)"),
-                },
-                match arch.components.ungrouped_types {
-                    0 => String::new(),
-                    n => format!(" · {n} types outside any project"),
-                }
-            );
-            details = details.child(div().text_color(rgb(MUTED)).child(summary));
-        }
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(undeclared_dot())
+                        .child(format!(
+                            "{undeclared} project{} with undeclared uses",
+                            plural(undeclared)
+                        )),
+                )
+            })
+            .child(div().text_color(rgb(FAINT)).child(format!(
+                "d: {} lines",
+                if self.ws.arch_lines { "hide" } else { "show" }
+            )));
         let legend = div()
             .flex()
             .flex_none()
@@ -1106,7 +1390,7 @@ impl ConcedeRoot {
             .py_2()
             .text_sm()
             .child(details)
-            .when(selected.is_none(), |bar| bar.child(legend));
+            .when(self.ws.arch_lines, |bar| bar.child(legend));
         // The change spine gets its own slim line above the structural summary, only shown
         // when there is change. It says the uncommitted work first, then the branch
         // (ADR 0022), and opens the Changes list on click.
@@ -1237,6 +1521,16 @@ fn lens_bar(arch: &ArchModel, lens: &Lens, story: &LensStory) -> AnyElement {
         .into_any_element()
 }
 
+/// Marks a project with undeclared uses; the bottom bar and the details panel name it.
+fn undeclared_dot() -> gpui::Div {
+    div()
+        .flex_none()
+        .w(px(7.0))
+        .h(px(7.0))
+        .rounded_full()
+        .bg(rgb(EDGE_UNDECLARED))
+}
+
 /// One legend entry: a short line sample and its label.
 fn legend_item(label: &'static str, color: u32, dashed: bool) -> AnyElement {
     let sample = if dashed {
@@ -1276,6 +1570,7 @@ mod tests {
             declared_refs: refs.iter().map(|r| r.to_string()).collect(),
             type_count: 1,
             is_test,
+            is_runnable: false,
         }
     }
 
@@ -1348,6 +1643,95 @@ mod tests {
     }
 
     #[test]
+    fn boxes_follow_the_groups_in_reading_order() {
+        let map = ComponentMap {
+            components: vec![
+                component("Core", &[], false),
+                component("UnitTests", &[], true),
+                component("Web", &["Core"], false),
+            ],
+            edges: vec![edge("Web", "Core", DepStatus::Declared)],
+            ungrouped_types: 0,
+        };
+        let arch = ArchModel::build(&CodeMap::default(), map).unwrap();
+        let titles: Vec<_> = arch.groups.iter().map(|g| g.title.as_str()).collect();
+        assert_eq!(titles, ["Apps", "Shared", "Tests"]);
+        let names: Vec<_> = arch
+            .order
+            .iter()
+            .map(|&i| arch.nodes[i].name.as_str())
+            .collect();
+        assert_eq!(names, ["Web", "Core", "Tests"]);
+        let rects = |shown: &[bool]| {
+            let groups = arch.shown_groups(shown);
+            arch.rects(&groups, &ArchModel::flow(&groups, 800.0))
+        };
+        assert!(rects(&[true; 3]).iter().all(Option::is_some));
+        // Hiding all but one node leaves one group.
+        let only = arch.order[1];
+        let shown: Vec<bool> = (0..3).map(|i| i == only).collect();
+        assert_eq!(arch.shown_groups(&shown).len(), 1);
+        assert_eq!(rects(&shown).iter().flatten().count(), 1);
+    }
+
+    #[test]
+    fn rows_say_how_they_relate_to_the_selection() {
+        use DepStatus::*;
+        let map = ComponentMap {
+            components: vec![
+                component("Core", &[], false),
+                component("Infra", &[], false),
+                component("Tool", &[], false),
+                component("Web", &[], false),
+            ],
+            edges: vec![
+                edge("Infra", "Core", Declared),
+                edge("Web", "Infra", Declared),
+                // Undeclared never makes a relation read "both ways".
+                edge("Core", "Infra", Undeclared),
+                edge("Core", "Tool", Undeclared),
+            ],
+            ungrouped_types: 0,
+        };
+        let arch = ArchModel::build(&CodeMap::default(), map).unwrap();
+        let at = |name: &str| arch.nodes.iter().position(|n| n.name == name).unwrap();
+        let relations = arch.relations(Some(at("Infra")));
+        assert_eq!(relations[at("Core")], RowRelation::UsedByIt);
+        assert_eq!(relations[at("Web")], RowRelation::DependsOnIt);
+        assert_eq!(relations[at("Tool")], RowRelation::None);
+        assert_eq!(
+            arch.relations(Some(at("Web")))[at("Infra")],
+            RowRelation::UsedByIt
+        );
+        assert_eq!(
+            arch.relations(Some(at("Tool")))[at("Core")],
+            RowRelation::Undeclared
+        );
+        assert_eq!(arch.undeclared()[at("Core")], 2);
+    }
+
+    #[test]
+    fn lines_run_between_box_edges() {
+        let at = |x, y| FlowRect {
+            x,
+            y,
+            width: 100.0,
+            height: 50.0,
+        };
+        // Side by side: from the right edge to the left edge.
+        assert_eq!(
+            line_between(&at(0.0, 0.0), &at(200.0, 0.0), 0.0),
+            Some(((100.0, 25.0), (200.0, 25.0)))
+        );
+        // Stacked: from the bottom edge to the top edge.
+        assert_eq!(
+            line_between(&at(0.0, 0.0), &at(0.0, 100.0), 0.0),
+            Some(((50.0, 50.0), (50.0, 100.0)))
+        );
+        assert_eq!(line_between(&at(0.0, 0.0), &at(0.0, 0.0), 0.0), None);
+    }
+
+    #[test]
     fn the_lens_counts_touched_files_and_ripples_to_dependents() {
         use DepStatus::*;
         let map = ComponentMap {
@@ -1360,6 +1744,7 @@ mod tests {
             edges: vec![
                 edge("Infra", "Core", Declared),
                 edge("Web", "Infra", Declared),
+                edge("Tool", "Core", Undeclared),
             ],
             ungrouped_types: 0,
         };

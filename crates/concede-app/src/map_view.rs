@@ -13,7 +13,8 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use concede_core::{
-    BranchDiffs, ChangeBase, CodeMap, Concede, Heat, MapNode, MapStep, NodeKind, RepoPath,
+    BranchDiffs, ChangeBase, CodeMap, Concede, FileTree, Heat, MapNode, MapStep, NodeKind,
+    RepoPath, TreeMark,
 };
 use gpui::{AnyElement, Context, ScrollHandle, canvas, div, point, prelude::*, px, rgb};
 
@@ -38,6 +39,10 @@ pub(crate) struct Loaded {
     /// Components, their layout and per-component structure (Level 1). `None` when the
     /// repository has no project files.
     pub(crate) arch: Option<ArchModel>,
+    /// The solution tree beside the code, and how each of its nodes changed (empty until
+    /// the change set has been read).
+    pub(crate) tree: FileTree,
+    pub(crate) tree_marks: Vec<Option<TreeMark>>,
     /// The branch's change heat, projected onto components. `None` until the change set
     /// has been read (it arrives after the map; see [`load_changes`]).
     pub(crate) heat: Option<ChangeHeat>,
@@ -143,8 +148,8 @@ pub(crate) fn load_map(root: &Path) -> MapState {
         Ok(concede) => concede,
         Err(error) => return MapState::Failed(format!("Couldn't open the repository: {error}")),
     };
-    let (code, components) = match concede.code_and_components() {
-        Ok(pair) => pair,
+    let (code, components, tree) = match concede.code_and_components() {
+        Ok(read) => read,
         Err(error) => {
             return MapState::Failed(format!("Couldn't read the code structure: {error}"));
         }
@@ -153,6 +158,8 @@ pub(crate) fn load_map(root: &Path) -> MapState {
     MapState::Ready(Box::new(Loaded {
         code,
         arch,
+        tree,
+        tree_marks: Vec::new(),
         heat: None,
     }))
 }

@@ -4,8 +4,8 @@
 //! change colour in proportion to how much changed, so the map *glows* where work is
 //! happening without adding new boxes.
 //!
-//! Two signals, deliberately split: the **border** marks that a node changed at all (a
-//! fixed, readable blend), while the **background** intensity says *how much* (sublinear
+//! Two signals, deliberately split: the **border** marks that a node changed at all
+//! (the plain change colour), while the **background** intensity says *how much* (sublinear
 //! in the line count, capped, so one large edit doesn't wash the whole map out). Amber
 //! reads as unreviewed — the working tree's edits, all unreviewed today; reviewed change
 //! will read cool once story-attributed heat lands (commit 3). Committed branch work is a
@@ -24,9 +24,6 @@ const COOL: u32 = 0x6fd3b8;
 
 /// Most a change tint shifts a node's background, so even a hot node stays subtle.
 const MAX_BG_BLEND: f32 = 0.33;
-/// How far a changed node's border moves from the divider toward the change colour: fixed,
-/// so "this changed" reads even for a one-line edit.
-const BORDER_BLEND: f32 = 0.5;
 /// Line count at which the background tint saturates (`sqrt` of this ≈ the divisor).
 const SATURATION_LINES: f32 = 144.0;
 /// The quiet layer (ADR 0022): change the branch already committed, drawn behind the
@@ -55,12 +52,6 @@ pub(crate) fn heat_bg(base: u32, heat: Heat) -> u32 {
     )
 }
 
-/// A changed node's border: a fixed blend from the divider toward the change colour, so the
-/// mere fact of a change is legible regardless of size.
-pub(crate) fn heat_border(heat: Heat) -> u32 {
-    blend(DIVIDER, heat_color(heat), BORDER_BLEND)
-}
-
 /// The quiet layer's background: a faint, fixed-cap tint (committed branch work).
 pub(crate) fn quiet_bg(base: u32, heat: Heat) -> u32 {
     blend(
@@ -73,12 +64,6 @@ pub(crate) fn quiet_bg(base: u32, heat: Heat) -> u32 {
 /// The quiet layer's border.
 pub(crate) fn quiet_border(heat: Heat) -> u32 {
     blend(DIVIDER, heat_color(heat), QUIET_BORDER_BLEND)
-}
-
-/// Secondary text on a tinted box: the plain faint grey disappears on amber, so lift it
-/// toward the text colour in proportion to the tint.
-pub(crate) fn faint_on(heat: Heat, faint: u32, text: u32) -> u32 {
-    blend(faint, text, 0.25 + 0.35 * intensity(heat.changed_lines))
 }
 
 /// Linearly blend two `0xRRGGBB` colours, `t` in `0.0..=1.0` (0 = `base`, 1 = `target`).

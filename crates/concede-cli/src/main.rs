@@ -87,7 +87,7 @@ fn run(cli: Cli) -> Result<()> {
         Command::Components { json } => {
             let arch = concede.component_map()?;
             if json {
-                output::print_json(&arch)
+                output::print_json(&output::components_json(&arch)?)
             } else {
                 output::print_components(&arch);
                 Ok(())

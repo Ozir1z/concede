@@ -29,6 +29,7 @@ mod heat;
 mod levels;
 mod map_view;
 mod snapshot;
+mod tree_panel;
 mod workspace;
 
 use std::collections::BTreeSet;
@@ -71,7 +72,12 @@ actions!(
         ToggleChanges,
         NextChange,
         PrevChange,
-        ToggleLayer
+        ToggleLayer,
+        ToggleLines,
+        ToggleTree,
+        ToggleTask,
+        SwitchTreeFocus,
+        StepOut
     ]
 );
 
@@ -157,7 +163,7 @@ fn key_bindings(config: &KeyConfig) -> Vec<KeyBinding> {
             KeyBinding::new("up", SelectPrev, CONTEXT),
             KeyBinding::new("l", FocusDetail, CONTEXT),
             KeyBinding::new("enter", Open, CONTEXT),
-            KeyBinding::new("h", FocusList, CONTEXT),
+            KeyBinding::new("h", StepOut, CONTEXT),
             KeyBinding::new("escape", FocusList, CONTEXT),
             KeyBinding::new("a", Approve, CONTEXT),
             KeyBinding::new("r", Reject, CONTEXT),
@@ -167,7 +173,7 @@ fn key_bindings(config: &KeyConfig) -> Vec<KeyBinding> {
             KeyBinding::new("v", ToggleView, CONTEXT),
             KeyBinding::new("s", StoryLens, CONTEXT),
             KeyBinding::new("right", FocusDetail, CONTEXT),
-            KeyBinding::new("left", FocusList, CONTEXT),
+            KeyBinding::new("left", StepOut, CONTEXT),
         ]
     } else {
         vec![
@@ -186,7 +192,7 @@ fn key_bindings(config: &KeyConfig) -> Vec<KeyBinding> {
             KeyBinding::new("v", ToggleView, CONTEXT),
             KeyBinding::new("s", StoryLens, CONTEXT),
             KeyBinding::new("right", FocusDetail, CONTEXT),
-            KeyBinding::new("left", FocusList, CONTEXT),
+            KeyBinding::new("left", StepOut, CONTEXT),
         ]
     };
 
@@ -200,6 +206,12 @@ fn key_bindings(config: &KeyConfig) -> Vec<KeyBinding> {
         KeyBinding::new("n", NextChange, CONTEXT),
         KeyBinding::new("p", PrevChange, CONTEXT),
         KeyBinding::new("u", ToggleLayer, CONTEXT),
+        KeyBinding::new("d", ToggleLines, CONTEXT),
+        KeyBinding::new("t", ToggleTask, CONTEXT),
+        // The solution tree at Level 4.
+        KeyBinding::new("ctrl-b", ToggleTree, CONTEXT),
+        KeyBinding::new("cmd-b", ToggleTree, CONTEXT),
+        KeyBinding::new("tab", SwitchTreeFocus, CONTEXT),
     ]);
 
     const CODE: Option<&str> = Some("ConcedeCode");
@@ -231,6 +243,11 @@ fn key_bindings(config: &KeyConfig) -> Vec<KeyBinding> {
             "next_change" => KeyBinding::new(key, NextChange, CONTEXT),
             "prev_change" => KeyBinding::new(key, PrevChange, CONTEXT),
             "change_layer" => KeyBinding::new(key, ToggleLayer, CONTEXT),
+            "only_task" => KeyBinding::new(key, ToggleTask, CONTEXT),
+            "tree" => KeyBinding::new(key, ToggleTree, CONTEXT),
+            "tree_focus" => KeyBinding::new(key, SwitchTreeFocus, CONTEXT),
+            "step_out" => KeyBinding::new(key, StepOut, CONTEXT),
+            "dependency_lines" => KeyBinding::new(key, ToggleLines, CONTEXT),
             _ => continue,
         };
         binds.push(bind);
@@ -956,6 +973,9 @@ impl ConcedeRoot {
             }
             let _ = this.update(cx, |this, cx| {
                 this.ws.map = map;
+                if let map_view::MapState::Ready(loaded) = &this.ws.map {
+                    this.ws.tree.reset(&loaded.tree);
+                }
                 // Home is Level 1 when the repo has projects, else the structure.
                 this.ws.component = None;
                 this.ws.zoom = if this.ws.arch().is_some() {
@@ -1023,7 +1043,9 @@ impl ConcedeRoot {
             return;
         };
         let components = loaded.arch.as_ref().map(|a| &a.components);
-        loaded.heat = Some(map_view::change_heat(changes, components));
+        let heat = map_view::change_heat(changes, components);
+        loaded.tree_marks = tree_panel::tree_marks(&loaded.tree, &heat);
+        loaded.heat = Some(heat);
         self.primed = false;
         // The list may have changed length under the selection.
         let count = self.visible_files().len();
@@ -1055,6 +1077,7 @@ impl ConcedeRoot {
                     self.open_code();
                 }
             }
+            (View::Map, ZoomLevel::Code) if self.in_tree() => self.tree_in(open),
             (View::Map, ZoomLevel::Code) => {}
             (View::Stories, _) => self.ws.focus_area = FocusArea::Detail,
         }
@@ -1393,12 +1416,16 @@ impl Render for ConcedeRoot {
         } else if self.ws.view == View::Map && self.ws.zoom == ZoomLevel::Story {
             "j/k story · enter or double-click: its main project · s/esc lens off"
         } else if self.ws.view == View::Map && self.ws.zoom == ZoomLevel::Code {
-            "j/k scroll · n/p next/prev change · g changes · esc back"
+            if self.in_tree() {
+                "j/k move · ←/→ fold · enter open · tab or esc: code · ctrl-b hide"
+            } else {
+                "j/k scroll · n/p next/prev change · g changes · tab tree · ctrl-b show/hide · esc back"
+            }
         } else if self.ws.view == View::Map && self.ws.zoom == ZoomLevel::Architecture {
             if self.vim {
-                "j/k project · l or double-click zoom in · s story lens · h up"
+                "j/k project · l or double-click zoom in · ctrl-b files · s story lens · h up"
             } else {
-                "j/k project · enter or double-click zoom in · s story lens · esc up"
+                "j/k project · enter or double-click zoom in · ctrl-b files · s story lens · esc up"
             }
         } else if self.ws.view == View::Map {
             if self.vim {
@@ -1450,7 +1477,7 @@ impl Render for ConcedeRoot {
                 ZoomLevel::Portfolio => self.portfolio_pane(cx),
                 ZoomLevel::Architecture | ZoomLevel::Story => self.arch_pane(cx),
                 ZoomLevel::Structure => self.map_pane(cx),
-                ZoomLevel::Code => self.code_view_pane(cx),
+                ZoomLevel::Code => self.code_level_pane(cx),
             }
         } else if let Some(message) = &self.ws.data.message {
             centered_message(message.clone())
@@ -1506,6 +1533,7 @@ impl Render for ConcedeRoot {
                     (View::Map, ZoomLevel::Structure) => {
                         this.map_step(MapStep::Next);
                     }
+                    (View::Map, ZoomLevel::Code) if this.in_tree() => this.tree_step(1),
                     (View::Map, ZoomLevel::Code) => this.scroll_code(1),
                     (View::Map, ZoomLevel::Portfolio) => {}
                     (View::Stories, _) => this.select_next(),
@@ -1524,6 +1552,7 @@ impl Render for ConcedeRoot {
                     (View::Map, ZoomLevel::Structure) => {
                         this.map_step(MapStep::Prev);
                     }
+                    (View::Map, ZoomLevel::Code) if this.in_tree() => this.tree_step(-1),
                     (View::Map, ZoomLevel::Code) => this.scroll_code(-1),
                     (View::Map, ZoomLevel::Portfolio) => {}
                     (View::Stories, _) => this.select_prev(),
@@ -1556,6 +1585,13 @@ impl Render for ConcedeRoot {
                     cx.notify();
                 }
             }))
+            .on_action(cx.listener(|this, _: &ToggleLines, _window, cx| {
+                let on_map = matches!(this.ws.zoom, ZoomLevel::Architecture | ZoomLevel::Story);
+                if this.ws.view == View::Map && on_map {
+                    this.ws.arch_lines = !this.ws.arch_lines;
+                    cx.notify();
+                }
+            }))
             .on_action(cx.listener(|this, _: &NextChange, _window, cx| {
                 if this.ws.view == View::Map && this.ws.zoom == ZoomLevel::Code {
                     this.code_change_step(1);
@@ -1574,6 +1610,36 @@ impl Render for ConcedeRoot {
                     View::Stories => this.ws.focus_area = FocusArea::List,
                 }
                 cx.notify();
+            }))
+            // Left (`h`): like Esc, except in the tree, where it folds.
+            .on_action(cx.listener(|this, _: &StepOut, _window, cx| {
+                match this.ws.view {
+                    View::Map if this.in_tree() && !this.ws.changes_open => this.tree_out(),
+                    View::Map => this.go_back(),
+                    View::Stories => this.ws.focus_area = FocusArea::List,
+                }
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &ToggleTree, _window, cx| {
+                if this.ws.view == View::Map && !this.ws.changes_open {
+                    match this.ws.zoom {
+                        ZoomLevel::Code => this.toggle_tree(),
+                        _ => this.open_tree(),
+                    }
+                    cx.notify();
+                }
+            }))
+            .on_action(cx.listener(|this, _: &ToggleTask, _window, cx| {
+                if this.ws.view == View::Map {
+                    this.toggle_task();
+                    cx.notify();
+                }
+            }))
+            .on_action(cx.listener(|this, _: &SwitchTreeFocus, _window, cx| {
+                if this.ws.view == View::Map && this.ws.zoom == ZoomLevel::Code {
+                    this.switch_tree_focus();
+                    cx.notify();
+                }
             }))
             .on_action(cx.listener(|this, _: &StoryLens, _window, cx| {
                 if this.ws.view == View::Map {

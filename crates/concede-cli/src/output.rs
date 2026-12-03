@@ -5,8 +5,9 @@ use std::collections::BTreeSet;
 use anyhow::Result;
 use chrono::{DateTime, Local, Utc};
 use concede_core::{
-    Capture, CodeMap, ComponentMap, Decision, DecisionState, DepStatus, Edge, LinkOutcome, Log,
-    MapNode, MappedHunk, Mapping, ReviewStatus, Story, StoryKey, StoryStatus, Why, WhyRecord,
+    Capture, CodeMap, ComponentMap, Decision, DecisionState, DepStatus, Edge, GroupRule,
+    LinkOutcome, Log, MapNode, MappedHunk, Mapping, ReviewStatus, Story, StoryKey, StoryStatus,
+    Why, WhyRecord,
 };
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -474,6 +475,13 @@ fn dep_tag(status: DepStatus) -> &'static str {
     }
 }
 
+/// The component map plus its groups, in one object.
+pub fn components_json(arch: &ComponentMap) -> Result<Value> {
+    let mut value = serde_json::to_value(arch)?;
+    value["groups"] = serde_json::to_value(arch.groups())?;
+    Ok(value)
+}
+
 pub fn print_components(arch: &ComponentMap) {
     if arch.components.is_empty() {
         println!("No .csproj projects found here.");
@@ -491,6 +499,21 @@ pub fn print_components(arch: &ComponentMap) {
             String::new()
         },
     );
+    println!();
+    println!("Groups");
+    for group in arch.groups() {
+        let rule = match group.rule {
+            GroupRule::Tests => "test projects",
+            GroupRule::Folder => "shared folder",
+            GroupRule::NamePrefix => "shared name prefix",
+            GroupRule::Position => "by position",
+        };
+        println!("  {}  [{rule}]", group.name);
+        for id in &group.members {
+            let name = arch.component(id).map_or(id.as_str(), |c| c.name.as_str());
+            println!("    {name}");
+        }
+    }
     for component in &arch.components {
         println!();
         println!(

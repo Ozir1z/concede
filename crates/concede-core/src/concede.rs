@@ -13,6 +13,7 @@ use crate::change_store::{ChangeStore, DiffHunk};
 use crate::code_map::CodeMap;
 use crate::components::ComponentMap;
 use crate::error::{Error, Result};
+use crate::file_tree::FileTree;
 use crate::git::GitCli;
 use crate::id::{CaptureId, DecisionId};
 use crate::linemap::{MappedRange, map_range};
@@ -178,14 +179,16 @@ impl<C: ChangeStore> Concede<C> {
     }
 
     /// The code map and the architecture map from one listing of the repository's files.
+    /// The solution tree comes along, from the same listing.
     /// Listing runs git, and on Windows a second `git ls-files` right after reading every
     /// source took seconds on a real solution (vs ~0.5 s cold), so callers needing both
     /// should use this. Does file I/O; keep it off the UI thread.
-    pub fn code_and_components(&self) -> Result<(CodeMap, ComponentMap)> {
+    pub fn code_and_components(&self) -> Result<(CodeMap, ComponentMap, FileTree)> {
         let files = self.vcs.files()?;
         let code = CodeMap::from_disk(self.vcs.root(), &files);
         let components = ComponentMap::from_disk(self.vcs.root(), &files, &code);
-        Ok((code, components))
+        let tree = FileTree::build(&files, &components);
+        Ok((code, components, tree))
     }
 
     /// Build the architecture map from a code map already read (so a caller that needs

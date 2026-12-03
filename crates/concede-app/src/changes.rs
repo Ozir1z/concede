@@ -228,7 +228,7 @@ impl ConcedeRoot {
         };
         let path = heat.files[file].path.clone();
         self.ws.changes_open = false;
-        self.open_changed_file(path);
+        self.open_file(path);
     }
 
     /// `u`: show only the uncommitted layer, or the branch too. Keeps the list's

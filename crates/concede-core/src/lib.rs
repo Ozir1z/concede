@@ -19,7 +19,10 @@ pub mod components;
 mod concede;
 pub mod error;
 pub mod facts;
+pub mod file_tree;
+pub mod flow;
 pub mod git;
+pub mod groups;
 pub mod hooks;
 pub mod id;
 pub mod layout;
@@ -45,7 +48,10 @@ pub use error::{Error, Result, ValidationError};
 pub use facts::{
     FACT_DEPENDENTS, FACT_DEPENDS_ON, FACT_TYPES, Fact, FactProvider, Facts, StructureFacts,
 };
+pub use file_tree::{FileTree, TreeKind, TreeMark, TreeNode};
+pub use flow::{Flow, FlowOptions, FlowRect, flow};
 pub use git::GitCli;
+pub use groups::{Group, GroupRule};
 pub use id::{CaptureId, DecisionId, EventId};
 pub use layout::{
     EdgePath, Layout, LayoutNode, LayoutOptions, Orientation, Placed, Route, layout, layout_with,

@@ -40,10 +40,13 @@ pub struct Component {
     pub declared_refs: Vec<String>,
     /// How many types the map assigns to this component.
     pub type_count: u32,
-    /// A test project: it references the test SDK (`Microsoft.NET.Test.Sdk`), sets
-    /// `<IsTestProject>true`, or lives under a `test`/`tests` directory (shared test
+    /// A test project: it references the test SDK (`Microsoft.NET.Test.Sdk`) or
+    /// is built with `MSTest.Sdk`, sets `<IsTestProject>true`, or lives under a `test`/`tests` directory (shared test
     /// helpers). The architecture level groups these out of the way.
     pub is_test: bool,
+    /// A program rather than a library: a web, worker, Blazor WebAssembly or Azure Functions
+    /// project, or one with an executable `<OutputType>`.
+    pub is_runnable: bool,
 }
 
 /// Whether a dependency is declared, used, or both.
@@ -95,6 +98,7 @@ struct RawProject {
     ref_includes: Vec<String>,
     /// References the test SDK or declares itself a test project.
     test_marker: bool,
+    runnable: bool,
 }
 
 impl ComponentMap {
@@ -180,6 +184,7 @@ impl ComponentMap {
                 declared_refs: Vec::new(),
                 type_count: 0,
                 is_test: p.test_marker || in_test_dir(&p.file),
+                is_runnable: p.runnable,
             })
             .collect();
         components.sort_by(|a, b| a.id.cmp(&b.id));
@@ -333,6 +338,7 @@ impl RawProject {
             file,
             ref_includes: parsed.refs,
             test_marker: parsed.test_marker,
+            runnable: parsed.runnable,
         }
     }
 }
@@ -410,6 +416,8 @@ struct ParsedProject {
     refs: Vec<String>,
     /// A `Microsoft.NET.Test.Sdk` package reference or `<IsTestProject>true`.
     test_marker: bool,
+    /// See [`Component::is_runnable`].
+    runnable: bool,
 }
 
 /// Read a `.csproj` with quick-xml, so commented-out elements and attribute order don't
@@ -423,6 +431,10 @@ fn parse_project(source: &str) -> ParsedProject {
     let mut refs = Vec::new();
     let mut test_marker = false;
     let mut in_is_test = false;
+    let mut in_output_type = false;
+    let mut runnable_sdk = false;
+    // What `<OutputType>` says, which beats what the SDK implies.
+    let mut executable = None;
     let mut buf = Vec::new();
     loop {
         match reader.read_event_into(&mut buf) {
@@ -430,8 +442,22 @@ fn parse_project(source: &str) -> ParsedProject {
                 let name = e.local_name();
                 let name = name.into_inner();
                 in_is_test = local_eq(name, b"IsTestProject");
+                in_output_type = local_eq(name, b"OutputType");
+                runnable_sdk |= local_eq(name, b"AzureFunctionsVersion");
                 let is_ref = local_eq(name, b"ProjectReference");
                 let is_pkg = local_eq(name, b"PackageReference");
+                if local_eq(name, b"Project") {
+                    // `<Project Sdk="MSTest.Sdk/3.6.4">`: the SDK brings the test packages.
+                    for attr in e.attributes().flatten() {
+                        if !local_eq(attr.key.local_name().into_inner(), b"Sdk") {
+                            continue;
+                        }
+                        if let Ok(sdk) = quick_xml::escape::unescape(&attr.value) {
+                            test_marker |= has_sdk(&sdk, &["MSTest.Sdk"]);
+                            runnable_sdk |= has_sdk(&sdk, RUNNABLE_SDKS);
+                        }
+                    }
+                }
                 if !is_ref && !is_pkg {
                     buf.clear();
                     continue;
@@ -455,13 +481,39 @@ fn parse_project(source: &str) -> ParsedProject {
                     test_marker = true;
                 }
             }
-            Ok(Event::End(_)) => in_is_test = false,
+            Ok(Event::Text(t)) if in_output_type => {
+                let kind = t.as_ref().trim_ascii();
+                executable =
+                    Some(kind.eq_ignore_ascii_case("exe") || kind.eq_ignore_ascii_case("winexe"));
+            }
+            Ok(Event::End(_)) => {
+                in_is_test = false;
+                in_output_type = false;
+            }
             Ok(Event::Eof) | Err(_) => break,
             _ => {}
         }
         buf.clear();
     }
-    ParsedProject { refs, test_marker }
+    ParsedProject {
+        refs,
+        test_marker,
+        runnable: executable.unwrap_or(runnable_sdk),
+    }
+}
+
+/// SDKs whose projects are programs unless they say otherwise.
+const RUNNABLE_SDKS: &[&str] = &[
+    "Microsoft.NET.Sdk.Web",
+    "Microsoft.NET.Sdk.Worker",
+    "Microsoft.NET.Sdk.BlazorWebAssembly",
+];
+
+/// Whether an `Sdk` attribute (`Name/version`, `;`-separated) names one of `wanted`.
+fn has_sdk(sdk: &str, wanted: &[&str]) -> bool {
+    sdk.split(';')
+        .filter_map(|s| s.split('/').next())
+        .any(|name| wanted.iter().any(|w| name.trim().eq_ignore_ascii_case(w)))
 }
 
 /// Local-name equality against a byte-string literal, regardless of whether quick-xml
@@ -658,6 +710,14 @@ namespace Shop.Web {
                     "<Project><PropertyGroup><IsTestProject>false</IsTestProject></PropertyGroup></Project>",
                 ),
                 (p("Tests/Helpers/Helpers.csproj"), "<Project></Project>"),
+                (
+                    p("src/Units/Units.csproj"),
+                    "\u{feff}<Project Sdk=\"MSTest.Sdk/3.6.4\"></Project>",
+                ),
+                (
+                    p("src/Site/Site.csproj"),
+                    r#"<Project Sdk="Microsoft.NET.Sdk.Web"></Project>"#,
+                ),
             ],
             &map,
         );
@@ -673,6 +733,27 @@ namespace Shop.Web {
         assert!(is_test("Checks"));
         assert!(!is_test("Off"));
         assert!(is_test("Helpers"));
+        assert!(is_test("Units"));
+        assert!(!is_test("Site"));
+    }
+
+    #[test]
+    fn runnable_projects_are_recognised_by_sdk_or_output_type() {
+        let runnable = |source: &str| parse_project(source).runnable;
+        assert!(runnable(
+            r#"<Project Sdk="Microsoft.NET.Sdk.Web"></Project>"#
+        ));
+        assert!(runnable(
+            r#"<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><OutputType>Exe</OutputType></PropertyGroup></Project>"#
+        ));
+        assert!(runnable(
+            r#"<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><AzureFunctionsVersion>v4</AzureFunctionsVersion></PropertyGroup></Project>"#
+        ));
+        assert!(!runnable(r#"<Project Sdk="Microsoft.NET.Sdk"></Project>"#));
+        // A web SDK library.
+        assert!(!runnable(
+            r#"<Project Sdk="Microsoft.NET.Sdk.Web"><PropertyGroup><OutputType>Library</OutputType></PropertyGroup></Project>"#
+        ));
     }
 
     #[test]

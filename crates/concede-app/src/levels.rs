@@ -113,13 +113,16 @@ impl ConcedeRoot {
                     }
                 }
             }
+            ZoomLevel::Code if self.in_tree() && !self.ws.code_empty => {
+                self.ws.tree.focused = false
+            }
             ZoomLevel::Code => self.close_code(),
         }
     }
 
     /// Whether the level bar can jump to `level` from here: Level 3 needs a project
-    /// (selected, or zoomed into) when the repo has projects; Level 4 needs a type or
-    /// member selected in Level 3. Levels 1 and 2 need projects.
+    /// (selected, or zoomed into) when the repo has projects. Levels 1 and 2 need projects.
+    /// Level 4 opens the selected type or member, else the tree.
     fn level_reachable(&self, level: ZoomLevel) -> bool {
         let has_arch = self.ws.arch().is_some();
         match level {
@@ -128,15 +131,7 @@ impl ConcedeRoot {
             ZoomLevel::Structure => {
                 !has_arch || self.ws.component.is_some() || self.ws.arch_selected.is_some()
             }
-            ZoomLevel::Code => {
-                self.ws.zoom == ZoomLevel::Code
-                    || (self.ws.zoom == ZoomLevel::Structure
-                        && self
-                            .ws
-                            .structure()
-                            .and_then(|m| m.node(&self.ws.map_selected))
-                            .is_some_and(|n| !n.kind.is_namespace()))
-            }
+            ZoomLevel::Code => true,
         }
     }
 
@@ -174,7 +169,9 @@ impl ConcedeRoot {
                 self.primed = false;
             }
             ZoomLevel::Code => {
-                self.open_code();
+                if self.ws.zoom != ZoomLevel::Structure || !self.open_code() {
+                    self.open_tree();
+                }
             }
         }
     }
@@ -247,6 +244,7 @@ impl ConcedeRoot {
                     .text_color(rgb(FAINT))
                     .child(self.place()),
             )
+            .children(self.task_button(cx))
             .into_any_element()
     }
 

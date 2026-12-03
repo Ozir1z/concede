@@ -126,7 +126,9 @@ impl ConcedeRoot {
         matches!(self.ws.map, MapState::Loading)
             || self.changes_loading
             || self.pending_code.is_some()
-            || (self.ws.zoom == crate::ZoomLevel::Code && self.ws.code_view.is_none())
+            || (self.ws.zoom == crate::ZoomLevel::Code
+                && self.ws.code_view.is_none()
+                && !self.ws.code_empty)
     }
 
     /// Where the app is, in one line, for the key log.
@@ -159,13 +161,14 @@ impl ConcedeRoot {
         });
         format!(
             "{:?} {:?} project {selected:?} node {:?} layer {:?} changes open {} \
-             | map scroll {} | code {code:?}",
+             | map scroll {} | tree {} | code {code:?}",
             ws.view,
             ws.zoom,
             ws.map_selected,
             ws.change_layer,
             ws.changes_open,
             scroll(&ws.arch_scroll),
+            self.describe_tree(),
         )
     }
 }

@@ -232,7 +232,16 @@ you can get to work." Order:
   - **Scripted driving done 2026-12-02:** `keys=` snapshot token and posted mouse drags
     (`examples/snapshot.ps1 -Drag`). Found and fixed: the top row of a too tall map out of
     reach, scrollbar drags resetting the other axis and the selection, stuck drags.
-    **Next: the grouped map (ADR 0024), step 1 of the plan in
+  - **Grouped map step 1 done 2026-12-03:** rule-based groups in core, printed by
+    `concede components`; `MSTest.Sdk` projects count as tests.
+    Level 1 draws them as equal-width cards with one-line rows, tags for what changed and
+    how projects relate to the selected one, and a details panel, as in the approved mockup;
+    dependency lines are off until `d`.
+  - **Solution tree on Level 4 done 2026-12-03 (ADR 0025):** groups, projects, folders and
+    files beside the code, with change marks; follows the open file. `ctrl-b` reaches it from any level.
+  - **"Show only this task" done 2026-12-03** (`t`).
+    **Next: the editor (step C), planned in `plans/editor.md`, awaiting the user's OK; then
+    the grouped map (ADR 0024), step 6 of the plan in
     `plans/prompts/CONTINUE.md`.**
 - **D.** Run an agent from a node: in-context prompt → Claude Code headless → live heat and
   decision-log capture (live presence v1).
@@ -243,7 +252,7 @@ you can get to work." Order:
   auto-detect an installed Claude Code, else one setup screen; keys in the OS credential
   store (ADR 0023 §7, designed into step D's agent interface).
 - **C.** A real editor at Level 4: selection, undo/redo, tree-sitter highlighting, save.
-- **B.** Context panel: the zoom path as an expandable outline + the Changes list.
+- **B.** Context panel: the solution tree is there; the Changes list moves into it.
 
 Windows verified 2026-12-01: build, tests, clippy and fmt pass with VS 2026 + "Desktop
 development with C++" and rustup.

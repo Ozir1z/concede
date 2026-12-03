@@ -18,6 +18,7 @@ use gpui::{ScrollHandle, UniformListScrollHandle};
 use crate::arch_view::ArchModel;
 use crate::code_level::CodeView;
 use crate::levels::LensStory;
+use crate::tree_panel::TreePanel;
 use crate::{AppData, CodeMode, FocusArea, View, code_scroll_pool, map_view};
 
 /// Which level of thinking the map shows (ADR 0015). Levels 0, 2 and 4 are templates
@@ -84,6 +85,8 @@ pub(crate) struct Workspace {
     pub(crate) zoomed_from: ZoomLevel,
     /// Level 4: the code being shown (`None` while it reads in the background).
     pub(crate) code_view: Option<CodeView>,
+    /// Level 4 without a file: the tree is there to pick one.
+    pub(crate) code_empty: bool,
     pub(crate) code_view_scroll: ScrollHandle,
     /// The code list's handle; `code_view_scroll` is its inner handle, for offsets.
     pub(crate) code_list_scroll: UniformListScrollHandle,
@@ -100,10 +103,16 @@ pub(crate) struct Workspace {
     pub(crate) pending_changes: Option<concede_core::BranchChanges>,
     /// Which layers of the change set the map shows (`u`).
     pub(crate) change_layer: map_view::ChangeLayer,
+    /// Levels 1 and 2: hide the projects the task doesn't involve (`t`).
+    pub(crate) task_only: bool,
+    /// Level 1: draw the dependency lines (`d`).
+    pub(crate) arch_lines: bool,
     /// Whether the Changes list overlay is open, and its selection.
     pub(crate) changes_open: bool,
     pub(crate) changes_selected: usize,
     pub(crate) changes_scroll: ScrollHandle,
+    /// The solution tree beside the code.
+    pub(crate) tree: TreePanel,
     /// The Changes list's handle; `changes_scroll` is its inner handle, for offsets.
     pub(crate) changes_list_scroll: UniformListScrollHandle,
 }
@@ -146,6 +155,7 @@ impl Workspace {
             example_stories: Vec::new(),
             zoomed_from: ZoomLevel::Architecture,
             code_view: None,
+            code_empty: false,
             code_view_scroll,
             code_list_scroll,
             code_from: ZoomLevel::Structure,
@@ -153,9 +163,12 @@ impl Workspace {
             code_generation: 0,
             pending_changes: None,
             change_layer: map_view::ChangeLayer::All,
+            task_only: false,
+            arch_lines: false,
             changes_open: false,
             changes_selected: 0,
             changes_scroll,
+            tree: TreePanel::new(),
             changes_list_scroll,
         }
     }

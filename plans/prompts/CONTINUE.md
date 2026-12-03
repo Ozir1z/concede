@@ -4,9 +4,15 @@ This file is the **current** handoff prompt. It is updated at the end of every s
 committed, so after `git pull` on any machine you can paste everything below the line into
 Claude Code at the repo root and carry on. Older prompts in this folder are history.
 
-*Last updated: 2026-12-02. Done: the performance pass; the app can be driven with keys and
-the mouse from a script, and the three checks passed after fixes. **Next: build the grouped
-map, step 1 (groups in core).** Everything is pushed.*
+*Last updated: 2026-12-03. Done: grouped map steps 1-5 in the mockup's look (user: "so much
+better"), and the solution tree on Level 4 (ADR 0025; user: "nice looks good"), reached with
+`ctrl-b` from any level. **Next: the editor, planned in `plans/editor.md`. Show the user its
+"Choices to confirm" and wait for an OK before writing code.** After it: step 6 (Map / Plan /
+Code switch).*
+
+**Privacy (user, 2026-12-03): publish nothing from the user's work.** No employer, client,
+product, project, file, branch or person names from the work repos in code, tests, docs, commit
+messages or screenshots; use made-up names (`Acme`). Check the commits before any push.
 
 **When the user says "where are we at" or "let's go":** say in a few lines what's done, what's
 next and anything open, then start on the first step under "Next".
@@ -20,7 +26,7 @@ with GPUI. Read these first, in this order; they are the source of truth:
 2. `docs/VISION.md`: goals, principles, interaction model (zoom levels), the ten pillars,
    docs and whiteboard, mission control, extensions. **Amended 2026-11-30 (ADR 0021).**
 3. `docs/STATUS.md`: what's done per phase and the re-planned roadmap.
-4. `docs/decisions/`: ADRs 0001–0024 (**0024**: the IDE extends the AI; **0022**: IDE you can work in; **0023**: LLM-structured repos). Most relevant now: **0021** (real-time agency: live
+4. `docs/decisions/`: ADRs 0001–0025 (**0024**: the IDE extends the AI; **0022**: IDE you can work in; **0023**: LLM-structured repos). Most relevant now: **0021** (real-time agency: live
    presence, Level 1 as a lens, the change set as the spine, AI without a mascot), **0015**
    (zoom levels, contract, findings, workspaces), **0016** (type-level edges), **0017**
    (extensions: facts on nodes, MCP-first), **0018** (conventions, docs, whiteboard),
@@ -153,8 +159,8 @@ What to know before touching it:
 - `examples/snapshot.ps1 ... -Drag x1,y1,x2,y2` posts mouse messages to the Concede window
   only (GPUI accepts them; no focus or pointer needed). Screenshot pixels. Run several
   arguments through `pwsh -Command`, not `-File` (which can't pass the array).
-- Test repo with both layers in one file: `scratch/work` (clone of a .NET repo, remote
-  removed, branch `work`: committed lines 300-301, uncommitted line 1200 in one file).
+- Test repo with both layers in one file: a scratch clone of a .NET repo (remote removed) on a
+  branch with one commit and one uncommitted edit in the same file.
 - Checked: `j`/`k` scroll the 43-project map sideways and `u` redraws a file's marks in place;
   both already worked. Fixed: a map taller than the window hid its top row (negative auto
   margin on the cross axis; hence the `centred` wrapper); dragging a scrollbar reset the other
@@ -169,18 +175,38 @@ recommended answers stand; mention them when starting, in case they want otherwi
 grouped map *replaces* the layered one, and `.sln` solution folders are *not* read for now
 (one work repo has nine solution files). Commit each step; screenshot from step 2 on.
 
-1. **Groups in core**: a tested `groups` module puts each project in one named group, first
-   rule that matches wins: test projects → *Tests*; a shared top folder, one level deeper for
-   a generic one (`Tools/Sync/*` → *Sync*); a shared name prefix of two or more projects beyond
-   the common one; leftovers by position, *Apps* (nothing uses them) or *Shared*. Print them in
-   `concede components` so the rules can be judged on the work repos before any drawing.
-   `architecture.toml` (ADR 0023) later fills the same structure.
-2. **Wrapping layout**: group frames flow to the window width, vertical scroll only; `j`/`k`
-   keep reading order.
-3. **Selection marks**: "uses" / "depends on" on the other projects, a small label as well as
-   colour; a permanent badge for undeclared dependencies.
-4. **Lines as a toggle**, off by default (`d`), box to box (the layered routing only fits layers).
-5. **"Show only this task"** (`t`): dims all outside the selected story, else the change set.
+1. **Groups in core: done 2026-12-03** (`concede_core::groups`, `ComponentMap::groups()`,
+   printed by `concede components`, `groups` in its `--json`). The rules, as built: test
+   projects → *Tests*; a folder shared by two or more non-test projects, one level deeper for
+   a broad one (`Tools/Sync/*` → *Sync*; a lone tool falls back to *Tools*; `src` never counts);
+   a shared name prefix beyond the repo's common one, which tolerates outliers; leftovers by
+   position, *Apps* or *Shared*, ignoring undeclared uses (often just two types with one name).
+   Printed on the four work repos and it reads well there. A referenced project that runs on
+   its own (web/worker SDK, executable output) is an *App* (user, 2026-12-03). The work repos'
+   `Server` projects are plain libraries, so they stay in *Shared*. Folder groups keep their
+   full folder name (user agreed), and the grouped map replaces the layered one (user agreed). `architecture.toml` (ADR 0023) later fills the same
+   structure. Also fixed: projects built with `MSTest.Sdk` weren't recognised as tests.
+2. **Layout: done 2026-12-03, restyled the same day to the mockup** (user agreed;
+   `concede_core::flow`, drawn by `arch_view.rs`). Equal-width cards fill the width, one column
+   of one-line rows per card: short name (`ComponentMap::short_names`) left, one tag right
+   ("changed" with a solid 2px amber edge, quiet "on branch"). Vertical scroll only, `j`/`k` in
+   reading order. Not there yet because the data isn't: purposes per group (ADR 0023),
+   "opened" / "never opened" / why (reads capture, step D).
+3. **Selection marks and details panel: done 2026-12-03.** Tags "used by it" / "depends on it" /
+   "both ways" (the mockup's "uses this" read the wrong way round). A 320px panel on the right
+   names state, uses and used by; its names are clickable. Undeclared uses are a red dot on the
+   row, counted in the bottom bar and listed apart in the panel; they never count as a relation,
+   a selection tags them "undeclared".
+4. **Lines as a toggle: done 2026-12-03**, brought forward: `d`, off by default, straight from
+   box to box. They cross other boxes and get busy on a 39-project repo; the user to judge.
+   Undeclared uses there are often two types with one name, so the red dots overstate.
+   **Solution tree beside the code: done 2026-12-03** (user's request, ADR 0025;
+   `concede_core::file_tree`, `tree_panel.rs`). `ctrl-b` on the map opens it on
+   the selected project; the level bar's Code step works from anywhere.
+5. **"Show only this task": done 2026-12-03** (`t`, or the button in the level bar). Level 1
+   shows only changed projects (under the `u` layer), Level 2 only what the story touches or
+   may affect; groups say "N not involved". The ripple no longer follows undeclared uses.
+   Asks the user: is "may be affected" through others too wide for the filter?
 6. **Map / Plan / Code switch** in the header, same selection; Plan is an empty state until the
    agent step. Fix the "across 0 components" wording here.
 
@@ -223,7 +249,7 @@ Order A → D → C → B (user may swap C ahead of D). See ADR 0022 for each st
   else one setup screen with test-connection; keys in the OS credential store. Design this
   into step D's agent interface from the start.
 - **C.** Real editor at Level 4 (selection, undo/redo, tree-sitter highlighting, save).
-- **B.** Context panel: zoom path as an expandable outline + Changes list.
+- **B.** Context panel: the solution tree is there (ADR 0025); left is the Changes list in it.
 
 ## Paused: rest of Phase 4 step 5b (Level 1 heat already done — see above)
 
