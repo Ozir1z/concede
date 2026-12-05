@@ -907,6 +907,7 @@ dependencies = [
  "concede-core",
  "gpui",
  "gpui_platform",
+ "tempfile",
 ]
 
 [[package]]
