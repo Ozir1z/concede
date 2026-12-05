@@ -428,11 +428,19 @@ fn shell_quote(arg: &str) -> String {
     }
 }
 
+/// Rules every sub-agent gets after its own prompt: it can't see the lead's instructions.
+const ROLE_RULES: &str = "\n\nRules for this run: you work in a checkout made for this task; use \
+    paths relative to the working directory. Don't commit, push or switch branches: Concede \
+    commits the result. Run each shell command on its own and plainly, e.g. `python3 -m \
+    unittest -v`: don't add `; echo $?`, `&&` or pipes, since the exit status is reported to \
+    you anyway and chained commands are refused. Builds, tests and read-only commands are \
+    allowed; if a command is refused, say so in your report instead of working around it.";
+
 /// One entry of Claude Code's `--agents` JSON.
 #[derive(Debug, Clone, Serialize)]
 struct AgentDef<'a> {
     description: &'a str,
-    prompt: &'a str,
+    prompt: String,
     tools: &'a [String],
     #[serde(skip_serializing_if = "Option::is_none")]
     model: Option<&'a str>,
@@ -456,7 +464,7 @@ impl Team {
                     r.name.as_str(),
                     AgentDef {
                         description: &r.description,
-                        prompt: &r.prompt,
+                        prompt: format!("{}{ROLE_RULES}", r.prompt.trim_end()),
                         tools: &r.tools,
                         model: r.model.as_deref(),
                     },
@@ -487,11 +495,30 @@ impl Team {
                 role.name, role.description
             ));
         }
+        let order = match self.preset {
+            Preset::Pair => {
+                "Order: the coder makes the change. When it has reported, the reviewer reviews \
+                 it. If the reviewer finds real problems, the coder fixes them, once."
+            }
+            Preset::Team => {
+                "Order: the coder makes the change. Then the tester adds and runs tests; if \
+                 they fail because of the code, the coder fixes it. The docs writer goes last."
+            }
+            Preset::Solo | Preset::Custom => {
+                "Decide the order yourself from the roles' descriptions."
+            }
+        };
         text.push_str(&format!(
-            "\nRun at most {} sub-agents at the same time in total.\n\
+            "\n{order} Start a sub-agent only when what it needs is ready, and never with a \
+             placeholder task.\n\
+             Run at most {} sub-agents at the same time in total.\n\
              Give each sub-agent a self-contained task: it can't see this conversation.\n\
-             Shell commands must be one plain command per call (no `;`, `&&` or pipes), or \
-             the permission rules will deny them.\n\
+             Sub-agents report back on their own when they finish: don't start an agent to wait \
+             for another, and don't start the same task twice.\n\
+             Run each shell command on its own and plainly (no `; echo $?`, `&&` or pipes); \
+             builds, tests and read-only commands are allowed, others are refused.\n\
+             Don't commit, push or switch branches: Concede commits the result on this run's \
+             branch.\n\
              End with a short summary: what changed, what each sub-agent did, and what is \
              still open.",
             self.max_agents
@@ -499,8 +526,9 @@ impl Team {
         Some(text)
     }
 
-    /// The headless `claude` command for `task`, run in `cwd`.
-    pub fn command(&self, task: &str, cwd: &Path) -> ClaudeCommand {
+    /// The headless `claude` command for `task`, run in `cwd`. `exclude_memory` lists
+    /// `CLAUDE.md` files Claude Code must not load (see `agent_run::duplicate_memory`).
+    pub fn command(&self, task: &str, cwd: &Path, exclude_memory: &[PathBuf]) -> ClaudeCommand {
         let mut args: Vec<String> = vec![
             "-p".into(),
             task.into(),
@@ -518,6 +546,14 @@ impl Team {
         }
         if let Some(lead) = self.lead_instructions() {
             args.extend(["--append-system-prompt".into(), lead]);
+        }
+        if !exclude_memory.is_empty() {
+            let paths: Vec<String> = exclude_memory
+                .iter()
+                .map(|p| p.to_string_lossy().into_owned())
+                .collect();
+            let settings = serde_json::json!({ "claudeMdExcludes": paths });
+            args.extend(["--settings".into(), settings.to_string()]);
         }
         // Last, because it takes a list: anything after it would be read as a rule.
         args.push("--allowedTools".into());
@@ -716,6 +752,26 @@ mod tests {
                 .is_some_and(|t| !t.is_empty())
         );
         assert!(json["reviewer"].is_null());
+        let prompt = json["tester"]["prompt"].as_str().expect("prompt");
+        assert!(prompt.starts_with("You are the tester."));
+        assert!(
+            prompt.contains("Rules for this run"),
+            "sub-agents get the rules too"
+        );
+    }
+
+    #[test]
+    fn excluded_memory_files_go_in_settings() {
+        let team = resolve("team = 'pair'").expect("team");
+        let cmd = team.command("x", Path::new("/r/wt"), &[PathBuf::from("/r/CLAUDE.md")]);
+        let at = cmd
+            .args
+            .iter()
+            .position(|a| a == "--settings")
+            .expect("settings");
+        assert_eq!(cmd.args[at + 1], r#"{"claudeMdExcludes":["/r/CLAUDE.md"]}"#);
+        let none = team.command("x", Path::new("/r"), &[]);
+        assert!(!none.args.iter().any(|a| a == "--settings"));
     }
 
     #[test]
@@ -726,13 +782,16 @@ mod tests {
         assert!(text.contains("- coder (up to 3 at a time, model same as yours)"));
         assert!(text.contains("- reviewer (at most 1 at a time"));
         assert!(text.contains("at most 1 sub-agents at the same time"));
-        assert!(text.contains("one plain command per call"));
+        assert!(text.contains("on its own and plainly"));
+        assert!(text.contains("don't start an agent to wait"));
+        assert!(text.contains("Order: the coder makes the change. When it has reported"));
+        assert!(text.contains("Don't commit"));
     }
 
     #[test]
     fn command_line_for_a_team() {
         let team = resolve("team = 'pair'\nmodel = 'haiku'").expect("team");
-        let cmd = team.command("Add is_even", Path::new("/work/acme"));
+        let cmd = team.command("Add is_even", Path::new("/work/acme"), &[]);
         assert_eq!(cmd.program, "claude");
         assert_eq!(&cmd.args[..2], ["-p", "Add is_even"]);
         let has = |flag: &str| cmd.args.iter().any(|a| a == flag);
@@ -758,7 +817,7 @@ mod tests {
         let team = TeamFile::default()
             .resolve(&TeamOverrides::default())
             .expect("team");
-        let cmd = team.command("x", Path::new("."));
+        let cmd = team.command("x", Path::new("."), &[]);
         assert!(!cmd.args.iter().any(|a| a == "--agents" || a == "--model"));
         assert!(!cmd.args.iter().any(|a| a == "--append-system-prompt"));
     }

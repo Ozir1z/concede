@@ -121,8 +121,12 @@ pub enum RunEvent {
     Tool { agent: usize, activity: String },
     /// An agent wrote text.
     Said { agent: usize, text: String },
-    /// A tool call was refused.
-    Denied { agent: usize, tool: String },
+    /// A tool call was refused; `what` is the call's activity, e.g. `$ make deploy`.
+    Denied {
+        agent: usize,
+        tool: String,
+        what: String,
+    },
     /// A sub-agent finished.
     AgentFinished { agent: usize },
     /// The lead finished a turn. A run with background sub-agents has several.
@@ -151,8 +155,13 @@ pub struct Run {
     pub model_costs: Vec<ModelCost>,
     /// Lines that weren't JSON (Claude Code prints none; kept to show if it does).
     pub stray_lines: usize,
+    /// The most sub-agents that ran at the same time.
+    pub peak_running: usize,
     /// Which agent made each tool call, by call id.
     tool_owner: HashMap<String, usize>,
+    /// What each tool call was, by call id, to explain a refusal.
+    tool_activity: HashMap<String, String>,
+    peak_by_role: HashMap<String, usize>,
     started: bool,
 }
 
@@ -173,7 +182,10 @@ impl Run {
             cost_usd: None,
             model_costs: Vec::new(),
             stray_lines: 0,
+            peak_running: 0,
             tool_owner: HashMap::new(),
+            tool_activity: HashMap::new(),
+            peak_by_role: HashMap::new(),
             started: false,
         }
     }
@@ -235,7 +247,20 @@ impl Run {
 
     fn add_agent(&mut self, id: &str, parent: Option<usize>, role: &str, task: &str) -> usize {
         self.agents.push(AgentState::new(id, parent, role, task));
+        self.peak_running = self.peak_running.max(self.running());
+        let same_role = self
+            .sub_agents()
+            .iter()
+            .filter(|a| a.role == role && a.status == AgentStatus::Running)
+            .count();
+        let peak = self.peak_by_role.entry(role.to_owned()).or_default();
+        *peak = (*peak).max(same_role);
         self.agents.len() - 1
+    }
+
+    /// The most sub-agents of `role` that ran at the same time.
+    pub fn peak_of(&self, role: &str) -> usize {
+        self.peak_by_role.get(role).copied().unwrap_or(0)
     }
 
     fn relative(&self, path: &str) -> String {
@@ -326,11 +351,15 @@ impl Run {
             }
             Some("permission_denied") => {
                 let tool = s("tool_name").unwrap_or("a tool").to_owned();
-                let agent = s("tool_use_id")
-                    .and_then(|id| self.tool_owner.get(id).copied())
-                    .unwrap_or(0);
-                self.agents[agent].denied.push(tool.clone());
-                out.push(RunEvent::Denied { agent, tool });
+                let id = s("tool_use_id").unwrap_or("");
+                let agent = self.tool_owner.get(id).copied().unwrap_or(0);
+                let what = self
+                    .tool_activity
+                    .get(id)
+                    .cloned()
+                    .unwrap_or_else(|| tool.clone());
+                self.agents[agent].denied.push(what.clone());
+                out.push(RunEvent::Denied { agent, tool, what });
             }
             _ => {}
         }
@@ -435,6 +464,7 @@ impl Run {
             "WebFetch" => format!("fetch {}", field("url")),
             other => other.to_owned(),
         };
+        self.tool_activity.insert(id.to_owned(), activity.clone());
         let a = &mut self.agents[agent];
         a.tool_uses += 1;
         a.activity = Some(activity.clone());
@@ -525,6 +555,92 @@ fn tool_result_text(block: &Value) -> Option<String> {
         }
         _ => None,
     }
+}
+
+/// A run's id: a timestamp (`YYYYMMDD-HHMMSS`) and up to five words of the task, so runs
+/// sort by time and read at a glance.
+pub fn run_id(task: &str, timestamp: &str) -> String {
+    let words: Vec<String> = task
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .take(6)
+        .map(str::to_ascii_lowercase)
+        .collect();
+    let slug = if words.is_empty() {
+        "run".to_owned()
+    } else {
+        words.join("-")
+    };
+    format!("{timestamp}-{slug}")
+}
+
+/// Where a run keeps things, all under the repo's `.concede/` and ignored by git.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunPaths {
+    /// The saved event stream.
+    pub stream: PathBuf,
+    /// The run's own working tree.
+    pub worktree: PathBuf,
+    /// Its branch.
+    pub branch: String,
+}
+
+impl RunPaths {
+    pub fn new(root: &Path, id: &str) -> Self {
+        let data = root.join(crate::store::DATA_DIR);
+        Self {
+            stream: data.join("runs").join(format!("{id}.jsonl")),
+            worktree: data.join("worktrees").join(id),
+            branch: format!("concede/{id}"),
+        }
+    }
+
+    /// Create the parent folders, each with a `.gitignore` of `*`, so runs and worktrees
+    /// never show up as changes.
+    pub fn prepare(&self) -> std::io::Result<()> {
+        for path in [&self.stream, &self.worktree] {
+            if let Some(dir) = path.parent() {
+                std::fs::create_dir_all(dir)?;
+                let ignore = dir.join(".gitignore");
+                if !ignore.exists() {
+                    std::fs::write(ignore, "*\n")?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Why a refused shell command might have been refused, for a hint: Claude Code checks every
+/// part of a chained command (`a; b`, `a && b`, `a | b`) against the rules on its own.
+pub fn denial_hint(what: &str) -> Option<&'static str> {
+    let command = what.strip_prefix("$ ")?;
+    let chained = [";", "&&", "||", "|", "$(", "`"]
+        .iter()
+        .any(|op| command.contains(op));
+    chained.then_some("each part of a chained command must be allowed on its own")
+}
+
+/// The `CLAUDE.md` files Claude Code would load twice for a run in `workdir`, a worktree
+/// inside the repo at `root`: Claude Code also reads memory files in parent folders, and the
+/// repo's own tracked ones are already in the worktree. `CLAUDE.local.md` is kept: it isn't
+/// tracked, so the worktree doesn't have it. Empty when the run is in the repo itself.
+pub fn duplicate_memory(root: &Path, workdir: &Path) -> Vec<PathBuf> {
+    if workdir == root || !workdir.starts_with(root) {
+        return Vec::new();
+    }
+    let mut found = Vec::new();
+    for dir in workdir.ancestors().skip(1) {
+        if !dir.starts_with(root) {
+            break;
+        }
+        for file in [dir.join("CLAUDE.md"), dir.join(".claude").join("CLAUDE.md")] {
+            if file.is_file() {
+                found.push(file);
+            }
+        }
+    }
+    found
 }
 
 /// How a run's process ended.
@@ -738,7 +854,9 @@ mod tests {
     #[test]
     fn a_denied_tool_is_charged_to_the_agent_that_asked() {
         let run = Run::from_stream(PROBE);
-        assert_eq!(by_role(&run, "tester").denied, ["Bash"]);
+        let denied = &by_role(&run, "tester").denied;
+        assert_eq!(denied.len(), 1);
+        assert!(denied[0].starts_with("$ python3 -m unittest"), "{denied:?}");
         assert!(run.lead().denied.is_empty());
     }
 
@@ -785,6 +903,45 @@ mod tests {
             e,
             RunEvent::Tool { activity, .. } if activity == "Edit calc.py"
         )));
+    }
+
+    #[test]
+    fn peaks_count_sub_agents_running_at_once() {
+        let run = Run::from_stream(PROBE);
+        assert_eq!(
+            run.peak_running, 1,
+            "the tester started after the coder finished"
+        );
+        assert_eq!(run.peak_of("coder"), 1);
+        let mut run = Run::new();
+        for id in ["a", "b"] {
+            run.apply_line(&format!(r#"{{"type":"assistant","message":{{"content":[{{"type":"tool_use","id":"{id}","name":"Agent","input":{{"subagent_type":"coder"}}}}]}}}}"#));
+        }
+        assert_eq!(run.peak_running, 2);
+        assert_eq!(run.peak_of("coder"), 2);
+        assert_eq!(run.peak_of("tester"), 0);
+    }
+
+    #[test]
+    fn run_ids_are_sortable_and_readable() {
+        let id = run_id("Add is_even() to calc.py, please!", "20261204-231500");
+        assert_eq!(id, "20261204-231500-add-is-even-to-calc-py");
+        assert_eq!(run_id("   ", "t"), "t-run");
+        assert_eq!(run_id("Héllo wörld", "t"), "t-h-llo-w-rld");
+    }
+
+    #[test]
+    fn run_paths_live_under_the_data_dir() {
+        let paths = RunPaths::new(Path::new("/r"), "20261204-1-x");
+        assert_eq!(
+            paths.stream,
+            Path::new("/r/.concede/runs/20261204-1-x.jsonl")
+        );
+        assert_eq!(
+            paths.worktree,
+            Path::new("/r/.concede/worktrees/20261204-1-x")
+        );
+        assert_eq!(paths.branch, "concede/20261204-1-x");
     }
 
     #[test]
@@ -835,6 +992,36 @@ mod tests {
             r#"{"type":"result","subtype":"error_max_turns","is_error":false,"result":""}"#,
         );
         assert!(run.is_error);
+    }
+
+    #[test]
+    fn memory_files_above_a_nested_worktree_are_duplicates() {
+        let dir = tempfile::tempdir().expect("dir");
+        let root = dir.path();
+        let wt = root.join(".concede/worktrees/run");
+        std::fs::create_dir_all(wt.join(".claude")).expect("mkdir");
+        std::fs::create_dir_all(root.join(".claude")).expect("mkdir");
+        for f in ["CLAUDE.md", "CLAUDE.local.md", ".claude/CLAUDE.md"] {
+            std::fs::write(root.join(f), "x").expect("write");
+        }
+        std::fs::write(wt.join("CLAUDE.md"), "x").expect("write");
+        assert_eq!(
+            duplicate_memory(root, &wt),
+            [root.join("CLAUDE.md"), root.join(".claude/CLAUDE.md")]
+        );
+        assert!(duplicate_memory(root, root).is_empty());
+        assert!(
+            duplicate_memory(&wt, root).is_empty(),
+            "not inside the repo"
+        );
+    }
+
+    #[test]
+    fn chained_commands_get_a_hint() {
+        assert!(denial_hint("$ python3 -m unittest; echo done").is_some());
+        assert!(denial_hint("$ cargo test | tail").is_some());
+        assert_eq!(denial_hint("$ make deploy"), None);
+        assert_eq!(denial_hint("WebFetch"), None);
     }
 
     #[test]

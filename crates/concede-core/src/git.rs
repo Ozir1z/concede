@@ -223,6 +223,41 @@ impl ChangeStore for GitCli {
         Ok(!status.trim().is_empty())
     }
 
+    fn untracked(&self) -> Result<Vec<RepoPath>> {
+        self.untracked_files()
+    }
+
+    fn remove_worktree(&self, path: &Path, branch: &str) -> Result<()> {
+        let path = path.as_os_str();
+        self.git([
+            OsStr::new("worktree"),
+            OsStr::new("remove"),
+            OsStr::new("--force"),
+            path,
+        ])?;
+        self.git(["branch", "-D", "--quiet", branch])?;
+        Ok(())
+    }
+
+    fn commit_changes(&self, message: &str, new_files: &[RepoPath]) -> Result<Option<CommitId>> {
+        self.git(["add", "-u"])?;
+        let existing: Vec<&str> = new_files
+            .iter()
+            .map(RepoPath::as_str)
+            .filter(|p| self.root.join(p).exists())
+            .collect();
+        if !existing.is_empty() {
+            let mut args = vec!["add", "--"];
+            args.extend(existing);
+            self.git(args)?;
+        }
+        if self.git_ok(["diff", "--cached", "--quiet"])?.is_some() {
+            return Ok(None); // exit 0: nothing staged
+        }
+        self.git(["commit", "-q", "-m", message])?;
+        self.head()
+    }
+
     fn add_worktree(&self, path: &Path, branch: &str) -> Result<()> {
         let path = path.as_os_str();
         self.git([
@@ -724,6 +759,28 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn commit_changes_takes_tracked_changes_and_named_new_files_only() {
+        let repo = TestRepo::new();
+        repo.write("a.txt", "a\n");
+        let base = repo.commit_all("base");
+        let git = repo.store();
+        assert_eq!(git.commit_changes("nothing", &[]).unwrap(), None);
+        repo.write("a.txt", "b\n");
+        repo.write("new/b.txt", "n\n");
+        repo.write("build/out.bin", "junk\n");
+        let named = [p("new/b.txt"), p("gone.txt")];
+        let commit = git
+            .commit_changes("agent run", &named)
+            .unwrap()
+            .expect("commit");
+        assert_ne!(commit, base);
+        assert_eq!(repo.git(&["status", "--porcelain"]), "?? build/");
+        assert_eq!(git.untracked().unwrap(), [p("build/out.bin")]);
+        assert_eq!(repo.git(&["log", "-1", "--format=%s"]), "agent run");
+        assert!(repo.git(&["show", "--stat", "HEAD"]).contains("new/b.txt"));
+    }
+
+    #[test]
     fn add_worktree_checks_out_head_on_a_new_branch() {
         let repo = TestRepo::new();
         repo.write("a.txt", "a\n");
@@ -734,6 +791,9 @@ pub(crate) mod tests {
         assert_eq!(fs::read_to_string(path.join("a.txt")).unwrap(), "a\n");
         assert!(repo.git(&["branch", "--list"]).contains("concede/try"));
         assert!(repo.store().add_worktree(&path, "concede/try").is_err());
+        repo.store().remove_worktree(&path, "concede/try").unwrap();
+        assert!(!path.exists());
+        assert!(!repo.git(&["branch", "--list"]).contains("concede/try"));
     }
 
     #[test]

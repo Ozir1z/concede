@@ -111,6 +111,43 @@ pub enum Command {
 
     /// Run the MCP server over stdio, exposing `record_decision` and `why` to agents.
     Mcp,
+
+    /// Start Claude Code on a task, alone or with a team of sub-agents, and show live
+    /// who is doing what.
+    ///
+    /// The team comes from .concede/agents.toml (none: one agent). By default the run
+    /// works in its own git worktree on a new branch, so your checkout is untouched.
+    #[command(
+        after_help = "Examples:\n  concede run --init                      write a starter .concede/agents.toml\n  concede run \"Add a retry to Submit\"     run with the configured team\n  concede run --team pair \"...\"           coder + reviewer for this run\n  concede run --dry-run \"...\"             show the command and team, start nothing\n  concede run --replay .concede/runs/<file>.jsonl --pace 40"
+    )]
+    Run(RunArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct RunArgs {
+    /// What the agent should do.
+    pub task: Option<String>,
+    /// solo, pair, team or custom; overrides the config for this run.
+    #[arg(long)]
+    pub team: Option<String>,
+    /// The lead's model (haiku, sonnet, opus or a full id); overrides the config.
+    #[arg(long)]
+    pub model: Option<String>,
+    /// Work in this checkout instead of a new worktree and branch.
+    #[arg(long)]
+    pub here: bool,
+    /// Print the team, the command and the agents JSON; start nothing.
+    #[arg(long)]
+    pub dry_run: bool,
+    /// Show a saved run instead of starting one.
+    #[arg(long, value_name = "FILE", conflicts_with_all = ["here", "dry_run"])]
+    pub replay: Option<PathBuf>,
+    /// With --replay: milliseconds between events.
+    #[arg(long, default_value_t = 0, requires = "replay")]
+    pub pace: u64,
+    /// Write a commented starter .concede/agents.toml and exit.
+    #[arg(long)]
+    pub init: bool,
 }
 
 #[derive(Debug, Args)]

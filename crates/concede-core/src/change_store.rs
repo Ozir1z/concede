@@ -150,6 +150,33 @@ pub trait ChangeStore {
         })
     }
 
+    /// Remove a worktree made by [`add_worktree`](Self::add_worktree) and delete its branch,
+    /// discarding anything in it. The default backend can't.
+    fn remove_worktree(&self, path: &Path, branch: &str) -> Result<()> {
+        let _ = (path, branch);
+        Err(crate::Error::Git {
+            command: "worktree remove".to_owned(),
+            stderr: "this backend has no worktrees".to_owned(),
+        })
+    }
+
+    /// Untracked files that aren't ignored, sorted. The default knows none.
+    fn untracked(&self) -> Result<Vec<RepoPath>> {
+        Ok(Vec::new())
+    }
+
+    /// Commit every change to tracked files plus the new files in `new_files`, with
+    /// `message`, on the current branch; other untracked files (build output a repo forgot
+    /// to ignore) stay out. `None` when there was nothing to commit. Used for an agent run's
+    /// own worktree, never for the user's checkout. The default backend can't.
+    fn commit_changes(&self, message: &str, new_files: &[RepoPath]) -> Result<Option<CommitId>> {
+        let _ = (message, new_files);
+        Err(crate::Error::Git {
+            command: "commit".to_owned(),
+            stderr: "this backend can't commit".to_owned(),
+        })
+    }
+
     /// One file's diff from `base` (an empty file when `None`) to the working tree, with
     /// removed text. The default has no removed text; `GitCli` fills it in.
     fn file_diff(&self, base: Option<&CommitId>, path: &RepoPath) -> Result<Vec<DiffHunk>> {

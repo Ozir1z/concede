@@ -5,6 +5,7 @@ mod args;
 mod input;
 mod mcp;
 mod output;
+mod run;
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -155,6 +156,7 @@ fn run(cli: Cli) -> Result<()> {
             Ok(())
         }
         Command::Mcp => mcp::serve(concede),
+        Command::Run(args) => run::run(&concede, args),
         Command::Capture => unreachable!("handled before run()"),
     }
 }
