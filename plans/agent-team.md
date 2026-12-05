@@ -59,6 +59,17 @@ prompt = "Write and run tests for the change..."
   each agent's colour on the Level 1 projects it changed (filled) or read (ring).
   Screenshots checked: a finished eShopOnWeb run (`w`) and a run being written (auto-open).
   Live runs on eShopOnWeb: a sonnet pair run went coder → reviewer → commit ($0.27).
+- **Step 5 done** (2026-12-05, after the user tried it and asked to click through): click
+  an agent to expand it (task, numbers, changed files with `+N −M`, refusals with why, a
+  short plain-text report, files it read, its last 20 steps); click any file (in an agent
+  or the Changed list) to open the run's version at Level 4 with the run's diff, under a
+  strip "agent run · <branch> · not your checkout · Esc back". The file comes from the
+  worktree while it exists (a live run's uncommitted edits included, refreshed as events
+  arrive), else from the run's branch; the header now records the run's `base` commit.
+  Core: `Run` keeps each agent's `steps`, `run_file`, `run_line_counts`, and `ChangeStore`
+  gained `resolve`, `merge_base`, `blob_text`, `diff_commits`. Counts are read on the
+  background thread at most every 2 s while live. Screenshots checked on eShopOnWeb
+  (expanded coder, file opened), a live team-live run, and after removing its worktree.
 
 ## Findings worth a decision later
 
@@ -119,6 +130,9 @@ Both resolved on 2026-12-05 after the user's answers:
 - Ctrl-C ends the run without the summary.
 - A haiku lead sometimes still starts a stray agent; it shows in the live view and summary.
 - Worktrees start from HEAD, so uncommitted work isn't seen (the run warns).
+- The panel is mouse-only; no keys to move between agents yet. Only the newest run shows.
+- In a live team-team run the haiku lead skipped the docs writer and told the user
+  "nothing is committed" (Concede commits after the lead ends). Worth a lead-text tweak.
 
 ## Not included
 

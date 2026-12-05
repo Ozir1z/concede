@@ -5,15 +5,23 @@
 //! what it changed, and on the map a dot in each agent's colour on the projects it touched.
 //! Polling reads only what was added, on the background executor, twice a second.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime};
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime};
 
-use concede_core::{AgentStatus, Run, RunTail, latest_run};
+use concede_core::{
+    AgentState, AgentStatus, RepoPath, Run, RunTail, StepKind, latest_run, run_line_counts,
+};
 use gpui::{AnyElement, Context, div, prelude::*, px, rgb};
 
 use crate::arch_view::ArchModel;
-use crate::{ConcedeRoot, DIVIDER, FAINT, MUTED, PANEL, TEXT};
+use crate::{ConcedeRoot, DIVIDER, FAINT, MUTED, PANEL, ROW_HOVER, TEXT};
 
+/// While a run is live, its files' line counts are read again at most this often.
+const COUNT_EVERY: Duration = Duration::from_secs(2);
+const ADDED: u32 = 0x87d787;
+const REMOVED: u32 = 0xd7875f;
 /// How often the runs folder is checked.
 const POLL: Duration = Duration::from_millis(500);
 /// A run whose file grew this recently counts as live, and opens the panel by itself.
@@ -25,6 +33,12 @@ pub(crate) const AGENT_COLORS: [u32; 6] =
     [0xd0d0d0, 0xffaf00, 0x5fafff, 0x87d787, 0xd787d7, 0xff875f];
 const LIVE: u32 = 0x87d787;
 const FAILED: u32 = 0xd7625f;
+/// Behind an expanded agent.
+const EXPANDED_BG: u32 = 0x2b2b31;
+/// How many of an expanded agent's newest steps show.
+const SHOWN_STEPS: usize = 20;
+/// A report longer than this is cut, with the rest in the run file.
+const REPORT_CHARS: usize = 360;
 
 pub(crate) fn agent_color(index: usize) -> u32 {
     AGENT_COLORS[index % AGENT_COLORS.len()]
@@ -38,6 +52,14 @@ pub(crate) struct TeamWatch {
     pub(crate) shown: bool,
     /// The user closed it for this run: don't open it again by itself.
     hidden_for: Option<PathBuf>,
+    /// The agent whose details are open (an index into the run's agents).
+    pub(crate) expanded: Option<usize>,
+    /// Lines added and removed per changed file, versus where the run started.
+    counts: HashMap<String, (u32, u32)>,
+    /// When `counts` was last read.
+    counted_at: Option<Instant>,
+    /// The snapshot tokens for the panel were applied (they wait for the first run).
+    snapshot_done: bool,
 }
 
 impl TeamWatch {
@@ -60,11 +82,30 @@ impl TeamWatch {
         let new_run = self.tail.as_ref().is_none_or(|t| t.path != tail.path);
         if new_run {
             self.hidden_for = None;
+            self.expanded = None;
+            self.counts.clear();
+            self.counted_at = None;
         }
         self.tail = Some(tail);
         if self.is_live() && self.hidden_for.is_none() {
             self.shown = true;
         }
+    }
+
+    /// Whether a fresh poll should read the line counts again: not more than every
+    /// [`COUNT_EVERY`] while live, but always once more when the run has finished.
+    fn wants_counts(&self) -> bool {
+        self.counted_at.is_none_or(|t| t.elapsed() >= COUNT_EVERY)
+    }
+
+    fn set_counts(&mut self, counts: LineCounts) {
+        self.counts = counts.into_iter().map(|(f, a, r)| (f, (a, r))).collect();
+        self.counted_at = Some(Instant::now());
+    }
+
+    /// A click on an agent: open its details, or close them when they're open.
+    pub(crate) fn toggle_agent(&mut self, agent: usize) {
+        self.expanded = (self.expanded != Some(agent)).then_some(agent);
     }
 
     /// `w`: show or hide the panel.
@@ -89,6 +130,38 @@ fn poll(root: &Path, tail: Option<RunTail>) -> Option<RunTail> {
         Ok(true) => Some(tail),
         _ => None,
     }
+}
+
+/// Per file: lines added and removed.
+type LineCounts = Vec<(String, u32, u32)>;
+
+/// A fresh poll, and the run's line counts when `count` asks for them (or the run has
+/// just finished). Blocking: file reads and git.
+fn poll_and_count(
+    root: &Path,
+    tail: Option<RunTail>,
+    count: bool,
+) -> Option<(RunTail, Option<LineCounts>)> {
+    let fresh = poll(root, tail)?;
+    let counts = (count || fresh.run.finished())
+        .then(|| run_line_counts(root, &fresh.run).ok())
+        .flatten();
+    Some((fresh, counts))
+}
+
+/// `+12 −3`, or nothing when unknown.
+fn count_label(counts: Option<&(u32, u32)>) -> Option<AnyElement> {
+    let &(added, removed) = counts?;
+    Some(
+        div()
+            .flex()
+            .flex_none()
+            .gap_1()
+            .text_xs()
+            .child(div().text_color(rgb(ADDED)).child(format!("+{added}")))
+            .child(div().text_color(rgb(REMOVED)).child(format!("−{removed}")))
+            .into_any_element(),
+    )
 }
 
 /// Per box, the agents that touched it: (agent index, changed rather than only read).
@@ -135,6 +208,108 @@ pub(crate) fn touch_dots(touched: &[(usize, bool)]) -> Option<AnyElement> {
     )
 }
 
+fn tokens_label(tokens: u64) -> String {
+    match tokens {
+        0..1000 => tokens.to_string(),
+        1000..1_000_000 => format!("{:.1}k", tokens as f64 / 1000.0),
+        _ => format!("{:.1}M", tokens as f64 / 1_000_000.0),
+    }
+}
+
+/// The agent's numbers on one line: `9 tool calls · 13.2k tokens · 18s` (the model is
+/// already on the row).
+fn stats_line(agent: &AgentState) -> String {
+    let mut parts = Vec::new();
+    if agent.tool_uses > 0 {
+        let n = agent.tool_uses;
+        parts.push(format!("{n} tool call{}", if n == 1 { "" } else { "s" }));
+    }
+    if let Some(t) = agent.tokens {
+        parts.push(format!("{} tokens", tokens_label(t)));
+    }
+    if let Some(ms) = agent.duration_ms {
+        parts.push(match ms / 1000 {
+            s @ 0..60 => format!("{s}s"),
+            s => format!("{}m {}s", s / 60, s % 60),
+        });
+    }
+    parts.join(" · ")
+}
+
+/// A file as its name, then its folder dimmed: the name stays readable when the row is
+/// too narrow for the whole path.
+fn file_name(path: &str) -> gpui::Div {
+    let (dir, name) = match path.rsplit_once('/') {
+        Some((dir, name)) => (dir, name),
+        None => ("", path),
+    };
+    div()
+        .flex()
+        .flex_1()
+        .min_w_0()
+        .gap_2()
+        .child(
+            div()
+                .flex_none()
+                .text_color(rgb(TEXT))
+                .child(name.to_owned()),
+        )
+        .child(
+            div()
+                .min_w_0()
+                .truncate()
+                .text_color(rgb(FAINT))
+                .child(dir.to_owned()),
+        )
+}
+
+/// Paths inside the run's folder made relative to it: agents use absolute ones.
+fn relative_to(text: &str, cwd: Option<&str>) -> String {
+    match cwd.map(|d| d.trim_end_matches('/')) {
+        Some(dir) if !dir.is_empty() => text.replace(&format!("{dir}/"), "").replace(dir, "."),
+        _ => text.to_owned(),
+    }
+}
+
+/// A step on one line: relative paths, and MCP tools as `concede: why`.
+fn step_text(text: &str, cwd: Option<&str>) -> String {
+    let first = text.lines().next().unwrap_or("");
+    let first = match first.strip_prefix("mcp__") {
+        Some(tool) => tool.replacen("__", ": ", 1),
+        None => first.to_owned(),
+    };
+    relative_to(&first, cwd)
+}
+
+/// A report as plain text for a narrow panel: markdown emphasis and code marks dropped,
+/// fences and blank lines removed, lines joined.
+fn plain_report(text: &str, cwd: Option<&str>) -> String {
+    // Agents name files by absolute path; inside the run's folder, relative says the same.
+    relative_to(text, cwd)
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with("```"))
+        .map(|l| l.replace("**", "").replace('`', ""))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Cut `text` to about `max` characters on a character boundary.
+fn cut(text: &str, max: usize) -> String {
+    match text.char_indices().nth(max) {
+        Some((at, _)) => format!("{}…", text[..at].trim_end()),
+        None => text.to_owned(),
+    }
+}
+
+fn section_title(title: &str) -> gpui::Div {
+    div()
+        .pt_2()
+        .text_xs()
+        .text_color(rgb(MUTED))
+        .child(title.to_owned())
+}
+
 fn short_model(model: &str) -> &str {
     model.strip_prefix("claude-").unwrap_or(model)
 }
@@ -150,23 +325,210 @@ fn run_title(path: &Path) -> String {
 }
 
 impl ConcedeRoot {
+    /// A row that opens the run's version of `file` at Level 4 when clicked.
+    fn file_link(
+        &self,
+        id: impl Into<gpui::ElementId>,
+        file: &str,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        let path = RepoPath::new(file).ok();
+        div()
+            .id(id)
+            .flex()
+            .items_center()
+            .gap_2()
+            .px_1()
+            .rounded_sm()
+            .text_xs()
+            .when(path.is_some(), |d| {
+                d.cursor_pointer().hover(|s| s.bg(rgb(ROW_HOVER)))
+            })
+            .on_click(cx.listener(move |this, _: &gpui::ClickEvent, _, cx| {
+                // Only the file opens, not the agent's row around it.
+                cx.stop_propagation();
+                let (Some(path), Some(run)) = (path.clone(), this.ws.team.run()) else {
+                    return;
+                };
+                let run = Arc::new(run.clone());
+                this.open_run_file(path, run);
+                cx.notify();
+            }))
+    }
+
+    /// An expanded agent: its task, numbers, report, files, refusals and newest steps.
+    fn agent_details(&self, run: &Run, i: usize, cx: &mut Context<Self>) -> AnyElement {
+        let agent = &run.agents[i];
+        let report = if i == 0 {
+            run.result.clone().or_else(|| agent.summary.clone())
+        } else {
+            agent.summary.clone()
+        };
+        let files = |title: &str, list: &[String], kind: &'static str, cx: &mut Context<Self>| {
+            (!list.is_empty()).then(|| {
+                div()
+                    .flex()
+                    .flex_col()
+                    .child(section_title(title))
+                    .children(list.iter().take(12).enumerate().map(|(n, f)| {
+                        self.file_link((kind, n), f, cx)
+                            .child(file_name(f))
+                            .children(
+                                (kind == "agent-edited")
+                                    .then(|| count_label(self.ws.team.counts.get(f)))
+                                    .flatten(),
+                            )
+                    }))
+            })
+        };
+        let changed = files("Changed", &agent.edited, "agent-edited", cx);
+        let read: Vec<String> = agent
+            .read
+            .iter()
+            .filter(|f| !agent.edited.contains(f))
+            .cloned()
+            .collect();
+        let read = files("Read", &read, "agent-read", cx);
+        let refused = (!agent.denied.is_empty()).then(|| {
+            div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(section_title("Refused"))
+                .children(agent.denied.iter().map(|what| {
+                    let why = concede_core::denial_hint(what).unwrap_or("not in `allow`");
+                    div()
+                        .flex()
+                        .flex_col()
+                        .text_xs()
+                        .child(div().text_color(rgb(FAILED)).child(cut(what, 120)))
+                        .child(div().pl_2().text_color(rgb(FAINT)).child(why))
+                }))
+        });
+        let skip = agent.steps.len().saturating_sub(SHOWN_STEPS);
+        let steps = (!agent.steps.is_empty()).then(|| {
+            div()
+                .flex()
+                .flex_col()
+                .child(section_title(&if skip > 0 {
+                    format!("Last {SHOWN_STEPS} of {} steps", agent.steps.len())
+                } else {
+                    "Steps".to_owned()
+                }))
+                .children(agent.steps.iter().skip(skip).map(|step| {
+                    let (mark, color) = match step.kind {
+                        StepKind::Tool => ("·", MUTED),
+                        StepKind::Said => ("›", TEXT),
+                        StepKind::Denied => ("!", FAILED),
+                    };
+                    let text = step_text(&step.text, run.cwd.as_deref());
+                    div()
+                        .flex()
+                        .gap_2()
+                        .text_xs()
+                        .child(
+                            div()
+                                .flex_none()
+                                .w(px(8.0))
+                                .text_color(rgb(color))
+                                .child(mark),
+                        )
+                        .child(
+                            div()
+                                .text_color(rgb(color))
+                                .truncate()
+                                .child(cut(&text, 160)),
+                        )
+                }))
+        });
+        div()
+            .flex()
+            .flex_col()
+            .pl(px(17.0))
+            .pt_1()
+            .gap_1()
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(TEXT))
+                    .child(agent.task.clone()),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(FAINT))
+                    .child(stats_line(agent)),
+            )
+            .children(changed)
+            .children(refused)
+            .children(report.map(|r| {
+                div()
+                    .flex()
+                    .flex_col()
+                    .child(section_title("Report"))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(MUTED))
+                            .child(cut(&plain_report(&r, run.cwd.as_deref()), REPORT_CHARS)),
+                    )
+            }))
+            .children(read)
+            .children(steps)
+            .into_any_element()
+    }
+
+    /// `agent=` and `runfile=` snapshot tokens, once the first run is read.
+    fn apply_team_snapshot(&mut self) {
+        if self.ws.team.snapshot_done {
+            return;
+        }
+        self.ws.team.snapshot_done = true;
+        let Some(snap) = crate::snapshot::Snapshot::from_env() else {
+            return;
+        };
+        if snap.agent.is_some() || snap.run_file.is_some() {
+            self.ws.team.shown = true;
+        }
+        self.ws.team.expanded = snap.agent;
+        let Some(run) = self.ws.team.run().cloned() else {
+            return;
+        };
+        if let Some(n) = snap.run_file {
+            match run
+                .files_edited()
+                .get(n)
+                .and_then(|f| RepoPath::new(f.clone()).ok())
+            {
+                Some(path) => self.open_run_file(path, Arc::new(run)),
+                None => eprintln!("concede: snapshot: the run has no changed file {n}"),
+            }
+        }
+    }
+
     /// Watch `.concede/runs/` for as long as the window lives.
     pub(crate) fn start_team_watch(&mut self, cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor().timer(POLL).await;
-                let Ok((root, tail)) = this.update(cx, |this, _| {
-                    (this.ws.root.clone(), this.ws.team.tail.clone())
+                let Ok((root, tail, count)) = this.update(cx, |this, _| {
+                    let team = &this.ws.team;
+                    (this.ws.root.clone(), team.tail.clone(), team.wants_counts())
                 }) else {
                     break; // the window closed
                 };
                 let fresh = cx
                     .background_executor()
-                    .spawn(async move { poll(&root, tail) })
+                    .spawn(async move { poll_and_count(&root, tail, count) })
                     .await;
                 let alive = this.update(cx, |this, cx| {
-                    if let Some(tail) = fresh {
+                    if let Some((tail, counts)) = fresh {
                         this.ws.team.update(tail);
+                        if let Some(counts) = counts {
+                            this.ws.team.set_counts(counts);
+                        }
+                        this.apply_team_snapshot();
+                        this.refresh_run_code();
                         cx.notify();
                     } else if this.ws.team.shown {
                         // Ages ("12s ago") and the live dot change without new events.
@@ -305,7 +667,9 @@ impl ConcedeRoot {
                 agent.task.clone()
             };
             let color = agent_color(i);
+            let open = self.ws.team.expanded == Some(i);
             div()
+                .id(("team-agent", i))
                 .flex()
                 .flex_col()
                 .px_4()
@@ -313,6 +677,13 @@ impl ConcedeRoot {
                 .pl(px(16.0 + 14.0 * depth as f32))
                 .border_b_1()
                 .border_color(rgb(DIVIDER))
+                .cursor_pointer()
+                .when(open, |d| d.bg(rgb(EXPANDED_BG)))
+                .when(!open, |d| d.hover(|s| s.bg(rgb(ROW_HOVER))))
+                .on_click(cx.listener(move |this, _: &gpui::ClickEvent, _, cx| {
+                    this.ws.team.toggle_agent(i);
+                    cx.notify();
+                }))
                 .child(
                     div()
                         .flex()
@@ -341,15 +712,20 @@ impl ConcedeRoot {
                         })
                         .child(div().text_color(rgb(mark_color)).child(mark)),
                 )
-                .child(
-                    div()
-                        .pl(px(17.0))
-                        .text_xs()
-                        .text_color(rgb(if running { MUTED } else { FAINT }))
-                        .truncate()
-                        .child(detail),
-                )
+                .when(!open, |d| {
+                    d.child(
+                        div()
+                            .pl(px(17.0))
+                            .text_xs()
+                            .text_color(rgb(if running { MUTED } else { FAINT }))
+                            .truncate()
+                            .child(detail),
+                    )
+                })
+                .when(open, |d| d.child(self.agent_details(run, i, cx)))
         });
+        // Built now: the rows and the Changed list below both need `cx`.
+        let rows: Vec<_> = rows.collect();
 
         let files = run.files_edited();
         let changed =
@@ -361,7 +737,7 @@ impl ConcedeRoot {
                     .px_4()
                     .py_3()
                     .child(div().text_xs().text_color(rgb(MUTED)).child("Changed"))
-                    .children(files.iter().take(12).map(|file| {
+                    .children(files.iter().take(12).enumerate().map(|(n, file)| {
                         let who: Vec<usize> = run
                             .agents
                             .iter()
@@ -369,15 +745,12 @@ impl ConcedeRoot {
                             .filter(|(_, a)| a.edited.contains(file))
                             .map(|(i, _)| i)
                             .collect();
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .text_xs()
+                        self.file_link(("team-changed", n), file, cx)
                             .children(who.into_iter().map(|i| {
                                 div().size(px(7.0)).rounded_full().bg(rgb(agent_color(i)))
                             }))
-                            .child(div().text_color(rgb(TEXT)).truncate().child(file.clone()))
+                            .child(file_name(file))
+                            .children(count_label(self.ws.team.counts.get(file)))
                     }))
                     .when(files.len() > 12, |d| {
                         d.child(
@@ -430,6 +803,22 @@ mod tests {
 
     const PROBE: &str =
         include_str!("../../concede-core/tests/fixtures/claude-code/team-run.jsonl");
+
+    #[test]
+    fn reports_lose_markdown_and_the_runs_folder() {
+        let report = "I changed **one** file:\n\n`/w/t/src/a.py`\n```py\nx = 1\n```\nDone.";
+        assert_eq!(
+            plain_report(report, Some("/w/t")),
+            "I changed one file: src/a.py x = 1 Done."
+        );
+        assert_eq!(
+            step_text("$ grep -rn x /w/t\nmore", Some("/w/t/")),
+            "$ grep -rn x ."
+        );
+        assert_eq!(step_text("mcp__concede__why", None), "concede: why");
+        assert_eq!(cut("abcdef", 3), "abc…");
+        assert_eq!(cut("abc", 3), "abc");
+    }
 
     #[test]
     fn titles_come_from_the_file_name() {

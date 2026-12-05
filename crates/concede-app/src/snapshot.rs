@@ -9,6 +9,8 @@
 //! - `code`: after `zoom`, walk into the first member and open its code (Level 4);
 //! - `changes`: open the Changes list; `change=<n>`: open the n-th changed file (from 0)
 //!   at Level 4 with its diff;
+//! - `agent=<n>`: once the newest agent run is read, open agent n's details in the agent
+//!   panel (0 is the lead); `runfile=<n>`: open the run's n-th changed file at Level 4;
 //! - `keys=j,j,u,n`: once everything is read, press these keys in order, through the app's
 //!   own key dispatch (GPUI names: `enter`, `escape`, `ctrl-s`). Each waits for the reads
 //!   the last one started, and where the app is gets printed to stderr in between. Keys
@@ -41,6 +43,8 @@ pub(crate) struct Snapshot {
     pub(crate) code: bool,
     pub(crate) changes: bool,
     pub(crate) change: Option<usize>,
+    pub(crate) agent: Option<usize>,
+    pub(crate) run_file: Option<usize>,
     pub(crate) keys: Vec<String>,
 }
 
@@ -64,6 +68,10 @@ impl Snapshot {
                 None if token == "code" => snap.code = true,
                 None if token == "changes" => snap.changes = true,
                 Some(("change", n)) if n.parse::<usize>().is_ok() => snap.change = n.parse().ok(),
+                Some(("agent", n)) if n.parse::<usize>().is_ok() => snap.agent = n.parse().ok(),
+                Some(("runfile", n)) if n.parse::<usize>().is_ok() => {
+                    snap.run_file = n.parse().ok();
+                }
                 Some(("keys", keys)) => snap.keys = keys.split(',').map(str::to_owned).collect(),
                 _ => eprintln!("concede: ignoring snapshot token {token:?}"),
             }

@@ -14,7 +14,10 @@ the app following the newest run (panel, agent-coloured dots on Level 1, `w`). L
 The two open findings are resolved (2026-12-05, user's answers): the decision-log text asks
 for a short "rationale" instead of "your reasoning" (fixed the haiku safeguard error), and
 every sub-agent records its own decisions; runs now commit the decision files too.
-**When the user comes back:** ask how testing the agent team felt. **Then next:
+The user tried it (steps 1–4 of the guide) and asked to click through; done the same day
+(agent team step 5 in `plans/agent-team.md`): expandable agents and files that open the
+run's version at Level 4. **When the user comes back:** ask how the clickable panel feels.
+**Then next:
 editor step 2** (`plans/editor.md`; design notes at the end of this file), then the grouped
 map's step 6 (Map / Plan / Code switch). Still open from 2026-12-03: is the `d` lines toggle
 worth keeping, and is "may be affected" too wide for `t`?

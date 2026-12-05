@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
-use concede_core::{BranchDiffs, CodeMap, DiffHunk, RepoPath};
+use concede_core::{BranchDiffs, CodeMap, DiffHunk, RepoPath, Run, RunFileSource, run_file};
 use gpui::{
     AnyElement, Context, ListHorizontalSizingBehavior, div, point, prelude::*, px, rgb,
     uniform_list,
@@ -43,6 +43,8 @@ const COMMITTED_BG: u32 = 0x27251f;
 const REMOVED_MARK: u32 = 0xc9625b;
 const REMOVED_BG: u32 = 0x2e2224;
 const REMOVED_TEXT: u32 = 0xb58a86;
+/// Behind the strip that says a file is an agent run's version.
+const RUN_STRIP_BG: u32 = 0x2a2620;
 
 /// How a row relates to the diff.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -88,6 +90,10 @@ pub(crate) struct CodeView {
     pub(crate) live_changes: usize,
     /// Shown instead of the code when the file couldn't be read.
     pub(crate) problem: Option<String>,
+    /// Opened from an agent run: the run's version of the file, not the checkout's.
+    pub(crate) run: Option<Arc<Run>>,
+    /// Where a run's version came from, for the strip above the code.
+    pub(crate) run_label: Option<String>,
 }
 
 /// Whether a view's change marks can be trusted.
@@ -139,6 +145,8 @@ pub(crate) struct CodeRequest {
     pub(crate) base_label: String,
     /// Rebuilding the file already shown: keep the reader's place.
     pub(crate) keep_place: bool,
+    /// Show the run's version of the file instead of the checkout's.
+    pub(crate) run: Option<Arc<Run>>,
 }
 
 /// Lay out a file's rows with its diff: each hunk's removed lines go as ghost rows just
@@ -245,7 +253,13 @@ fn load_code(root: &Path, request: CodeRequest) -> CodeView {
         base_label: request.base_label,
         live_changes: 0,
         problem: None,
+        run: request.run.clone(),
+        run_label: None,
     };
+    if let Some(run) = &request.run {
+        load_run_code(root, run, &request.path, request.focus, &mut view);
+        return view;
+    }
     let content = match std::fs::read_to_string(root.join(request.path.as_str())) {
         Ok(content) => content,
         Err(error) if error.kind() == std::io::ErrorKind::InvalidData => {
@@ -285,6 +299,38 @@ fn load_code(root: &Path, request: CodeRequest) -> CodeView {
     view.rows = Arc::new(rows);
     view.hunk_rows = hunk_rows;
     view
+}
+
+/// A run's version of a file, marked with the run's changes. Blocking: runs git.
+fn load_run_code(
+    root: &Path,
+    run: &Run,
+    path: &RepoPath,
+    focus: Option<(u32, u32)>,
+    view: &mut CodeView,
+) {
+    let file = match run_file(root, run, path) {
+        Ok(file) => file,
+        Err(problem) => {
+            view.problem = Some(problem);
+            return;
+        }
+    };
+    let branch = run.header.as_ref().and_then(|h| h.branch.clone());
+    view.run_label = Some(match (&file.from, branch) {
+        (RunFileSource::Worktree, Some(b)) => format!("agent run · {b}"),
+        (RunFileSource::Worktree, None) => "agent run · in the checkout".to_owned(),
+        (RunFileSource::Branch(b), _) => format!("agent run · worktree removed · {b}"),
+    });
+    view.base_label = "since the run started".to_owned();
+    view.marks = Marks::Shown;
+    // Everything the run changed counts as one layer: mark it all bright.
+    let (rows, hunk_rows) = build_rows(&file.text, &file.hunks, None, focus);
+    view.longest = (0..rows.len())
+        .max_by_key(|&i| rows[i].text.len())
+        .unwrap_or(0);
+    view.rows = Arc::new(rows);
+    view.hunk_rows = hunk_rows;
 }
 
 /// The request for zooming into the node at `path` of `map`: its file, its lines, and a
@@ -394,6 +440,38 @@ impl ConcedeRoot {
         self.request_code(path, title, None);
     }
 
+    /// Open the version of `path` an agent run left (from the agent panel), with the run's
+    /// changes marked. Esc returns to where it was opened from.
+    pub(crate) fn open_run_file(&mut self, path: RepoPath, run: Arc<Run>) {
+        if self.ws.zoom != ZoomLevel::Code {
+            self.ws.code_from = self.ws.zoom;
+        }
+        let title = path
+            .as_str()
+            .rsplit('/')
+            .next()
+            .unwrap_or(path.as_str())
+            .to_owned();
+        self.select_owner(&path);
+        self.request_code_from(path, title, None, Some(run));
+    }
+
+    /// A newer state of the run arrived: re-read the run's file at Level 4, in place, so a
+    /// live run's edits show as they happen.
+    pub(crate) fn refresh_run_code(&mut self) {
+        let showing_run = self.ws.code_view.as_ref().is_some_and(|v| v.run.is_some());
+        if self.ws.zoom != ZoomLevel::Code || !showing_run || self.pending_code.is_some() {
+            return;
+        }
+        let Some(run) = self.ws.team.run().cloned() else {
+            return;
+        };
+        if let Some(view) = self.ws.code_view.as_mut() {
+            view.run = Some(Arc::new(run));
+        }
+        self.refresh_code();
+    }
+
     /// Select the project that owns `path` on the map, and its first type on Level 3 when
     /// zoomed in there, so zooming out lands where the file is. A file outside any project
     /// leaves the selection alone.
@@ -438,11 +516,21 @@ impl ConcedeRoot {
 
     /// Switch to Level 4 and queue the read; `start_code_load` runs it at the next render.
     fn request_code(&mut self, path: RepoPath, title: String, focus: Option<(u32, u32)>) {
+        self.request_code_from(path, title, focus, None);
+    }
+
+    fn request_code_from(
+        &mut self,
+        path: RepoPath,
+        title: String,
+        focus: Option<(u32, u32)>,
+        run: Option<Arc<Run>>,
+    ) {
         self.ws.code_view = None;
         self.ws.code_empty = false;
         self.ws.code_hunk = 0;
         self.tree_follow(&path);
-        self.queue_code(path, title, focus, false);
+        self.queue_code(path, title, focus, false, run);
         self.ws.zoom = ZoomLevel::Code;
     }
 
@@ -459,12 +547,13 @@ impl ConcedeRoot {
                 request.title,
                 request.focus,
                 request.keep_place,
+                request.run,
             );
         } else if let Some(view) = &self.ws.code_view
             && let Ok(path) = RepoPath::new(view.path.clone())
         {
-            let (title, focus) = (view.title.clone(), view.focus);
-            self.queue_code(path, title, focus, true);
+            let (title, focus, run) = (view.title.clone(), view.focus, view.run.clone());
+            self.queue_code(path, title, focus, true, run);
         }
     }
 
@@ -474,6 +563,7 @@ impl ConcedeRoot {
         title: String,
         focus: Option<(u32, u32)>,
         keep_place: bool,
+        run: Option<Arc<Run>>,
     ) {
         let layer = self.ws.change_layer;
         let (diffs, uncommitted_only, base_label) = match self.ws.heat() {
@@ -493,6 +583,7 @@ impl ConcedeRoot {
             uncommitted_only,
             base_label,
             keep_place,
+            run,
         });
         self.primed = false;
     }
@@ -683,11 +774,37 @@ impl ConcedeRoot {
             Some((start, end)) => format!("{}:{start}-{end}", view.path),
             None => view.path.clone(),
         };
+        let run_strip = view.run_label.as_ref().map(|label| {
+            div()
+                .flex()
+                .gap_3()
+                .px_4()
+                .py_1()
+                .bg(rgb(RUN_STRIP_BG))
+                .border_b_1()
+                .border_color(rgb(DIVIDER))
+                .text_sm()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_color(rgb(ADDED_MARK))
+                        .child(label.clone()),
+                )
+                .child(
+                    div()
+                        .flex_none()
+                        .text_color(rgb(FAINT))
+                        .child("not your checkout · Esc back"),
+                )
+        });
         div()
             .flex()
             .flex_col()
             .flex_1()
             .min_h_0()
+            .children(run_strip)
             .child(
                 div()
                     .relative()

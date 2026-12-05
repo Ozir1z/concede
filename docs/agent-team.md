@@ -41,6 +41,13 @@ panel opens on the right with each agent, its model, what it is doing and what i
 touched gets a dot in that agent's colour: filled when it changed files there, a ring when
 it only read them. Start runs in a terminal; the app follows the newest one.
 
+Click an agent to see its details: the task it got, its numbers, the files it changed (with
+lines added and removed), refused commands and why, its report, and its last steps. Click
+any file to open the run's version of it in the code view, with what the run changed
+marked; a strip on top says it isn't your checkout, and Esc goes back. While the run is
+live the file updates as the agents edit it. After the run, it is read from the run's
+branch even when the worktree has been removed.
+
 ## Where the changes go
 
 Each run gets its own git worktree and branch, so your checkout is never touched. When the
