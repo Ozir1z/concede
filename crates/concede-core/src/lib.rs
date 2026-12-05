@@ -31,6 +31,7 @@ pub mod log;
 pub mod model;
 pub mod schema;
 pub mod store;
+pub mod text_buffer;
 mod validate;
 
 pub use change_set::{
@@ -67,6 +68,7 @@ pub use model::{
     LineRange, RepoPath, ReviewStatus, SCHEMA_VERSION, Source,
 };
 pub use store::{LoadWarning, Loaded, Store};
+pub use text_buffer::{Indent, LineEnding, NotText, Pos, Selection, TextBuffer};
 
 /// The product name shown in the UI and CLI.
 pub const PRODUCT_NAME: &str = "Concede";

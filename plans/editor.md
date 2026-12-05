@@ -1,6 +1,6 @@
 # Plan: the editor at Level 4 (ADR 0022, step C)
 
-Status: **proposed 2026-12-03, awaiting the user's OK. No code before that.** The user wants to
+Status: **accepted 2026-12-04 (ADR 0026), recommended answers. Step 1 done.** The user wants to
 edit files from the solution tree; the recommendation is to do this before step 6 (Map / Plan /
 Code switch) and before step D, which ADR 0022 allows.
 
