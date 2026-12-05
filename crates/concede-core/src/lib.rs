@@ -40,7 +40,7 @@ pub use agent_run::{
     AgentProcess, AgentRunner, AgentState, AgentStatus, ClaudeRunner, ReplayRunner, Run, RunEvent,
     RunExit, RunFile, RunFileSource, RunHeader, RunPaths, RunTail, Step, StepKind, denial_hint,
     duplicate_memory, is_decision_log_file, latest_run, run_base, run_file, run_id,
-    run_line_counts,
+    run_line_counts, run_slug,
 };
 pub use agent_team::{ClaudeCommand, Preset, Role, Team, TeamError, TeamFile, TeamOverrides};
 pub use change_set::{

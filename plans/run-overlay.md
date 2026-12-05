@@ -63,6 +63,11 @@ the panel as legend and remote. Builds on the agent team proof of concept
   the Changes list but not as new types until the run is viewed again; Concede's commit
   after the run doesn't grow the stream, so the last refresh can still call the work
   "uncommitted".
+- **Step 5 done** (2026-12-05): `concede run` gives the whole run one intent, its id's task
+  words (`run_slug`): `Team::intent` reaches every role prompt and the lead (solo too).
+  Checked live: a haiku pair run's two decisions (coder, then its fix pass) both carry
+  `add-a-clear-method-to-basket`, and the run workspace's story inbox shows them as one
+  story. Noticed: the story inbox still hints review/edit keys, which are off in a run.
 
 Later, separate plans: capture hooks as a second live source (hand-started Claude Code
 sessions show too), the ripple along edges, Level 0 lanes for runs, line-level attribution.

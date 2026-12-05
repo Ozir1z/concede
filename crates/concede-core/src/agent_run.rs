@@ -670,6 +670,12 @@ fn tool_result_text(block: &Value) -> Option<String> {
 
 /// A run's id: a timestamp (`YYYYMMDD-HHMMSS`) and up to five words of the task, so runs
 /// sort by time and read at a glance.
+/// The task words of a run id (`20261205-144832-add-a-remove` → `add-a-remove`): the run's
+/// intent in the decision log.
+pub fn run_slug(id: &str) -> &str {
+    id.splitn(3, '-').nth(2).unwrap_or(id)
+}
+
 pub fn run_id(task: &str, timestamp: &str) -> String {
     let words: Vec<String> = task
         .split(|c: char| !c.is_ascii_alphanumeric())
@@ -1368,6 +1374,7 @@ mod tests {
         assert_eq!(id, "20261204-231500-add-is-even-to-calc-py");
         assert_eq!(run_id("   ", "t"), "t-run");
         assert_eq!(run_id("Héllo wörld", "t"), "t-h-llo-w-rld");
+        assert_eq!(run_slug(&id), "add-is-even-to-calc-py");
     }
 
     #[test]

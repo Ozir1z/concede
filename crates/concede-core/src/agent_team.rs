@@ -269,6 +269,9 @@ pub struct Team {
     pub max_agents: u32,
     /// Permission rules for the whole run.
     pub allow: Vec<String>,
+    /// The decision-log intent every agent of the run records under, so the run reads as
+    /// one story (ADR 0028 §4). Set per run by `concede run`.
+    pub intent: Option<String>,
 }
 
 impl Default for Team {
@@ -279,6 +282,7 @@ impl Default for Team {
             roles: Vec::new(),
             max_agents: 1,
             allow: tools(DEFAULT_ALLOW),
+            intent: None,
         }
     }
 }
@@ -373,6 +377,7 @@ impl TeamFile {
             roles,
             max_agents,
             allow,
+            intent: None,
         })
     }
 }
@@ -471,6 +476,16 @@ impl Team {
         self.roles.is_empty()
     }
 
+    /// The line that gives the run's decisions one intent, when the run has one.
+    fn intent_rule(&self) -> Option<String> {
+        self.intent.as_ref().map(|intent| {
+            format!(
+                "If you record decisions with record_decision, pass intent `{intent}` for \
+                 every one: this run is one story."
+            )
+        })
+    }
+
     /// The `--agents` JSON, or `None` for solo.
     pub fn agents_json(&self) -> Option<String> {
         if self.is_solo() {
@@ -484,7 +499,10 @@ impl Team {
                     r.name.as_str(),
                     AgentDef {
                         description: &r.description,
-                        prompt: format!("{}{ROLE_RULES}", r.prompt.trim_end()),
+                        prompt: match self.intent_rule() {
+                            Some(rule) => format!("{}{ROLE_RULES} {rule}", r.prompt.trim_end()),
+                            None => format!("{}{ROLE_RULES}", r.prompt.trim_end()),
+                        },
                         tools: with_decision_tools(&r.tools),
                         model: r.model.as_deref(),
                     },
@@ -494,10 +512,10 @@ impl Team {
         serde_json::to_string(&defs).ok()
     }
 
-    /// What the lead is told about its team, or `None` for solo.
+    /// What the lead is told: its team, and the run's intent. `None` for solo without one.
     pub fn lead_instructions(&self) -> Option<String> {
         if self.is_solo() {
-            return None;
+            return self.intent_rule();
         }
         let mut text = String::from(
             "You lead a team of sub-agents. Plan the work, hand each part to the right \
@@ -545,6 +563,12 @@ impl Team {
              still open.",
             self.max_agents
         ));
+        if let Some(rule) = self.intent_rule() {
+            text.push_str(&format!(
+                "\n{rule} Tell each sub-agent's task nothing about it: \
+                                   they know already."
+            ));
+        }
         Some(text)
     }
 
@@ -799,6 +823,30 @@ mod tests {
         assert_eq!(
             json["a"]["tools"],
             serde_json::json!(["Read", "mcp__concede__why", "mcp__concede__record_decision"])
+        );
+    }
+
+    #[test]
+    fn a_runs_intent_reaches_every_agent() {
+        let mut team = resolve("team = 'pair'").expect("team");
+        assert!(!team.agents_json().expect("json").contains("intent `"));
+        team.intent = Some("add-retry".into());
+        let json: serde_json::Value =
+            serde_json::from_str(&team.agents_json().expect("json")).expect("valid");
+        let coder = json["coder"]["prompt"].as_str().expect("prompt");
+        assert!(coder.contains("intent `add-retry`"), "{coder}");
+        assert!(
+            team.lead_instructions()
+                .expect("lead")
+                .contains("intent `add-retry`")
+        );
+        let mut solo = Team::default();
+        assert_eq!(solo.lead_instructions(), None);
+        solo.intent = Some("add-retry".into());
+        assert!(
+            solo.lead_instructions()
+                .expect("solo gets it too")
+                .contains("add-retry")
         );
     }
 

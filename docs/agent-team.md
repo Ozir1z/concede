@@ -67,7 +67,7 @@ git worktree remove .concede/worktrees/<id> && git branch -D concede/<id>   # dr
 ```
 
 If the repo keeps a Concede decision log (`docs/capture.md`), each sub-agent records its own
-decisions, and the commit includes them, so `concede why` on the run's branch shows who
+decisions, all under one intent named after the run (so the run is one story), and the commit includes them, so `concede why` on the run's branch shows who
 changed what and why.
 
 `--here` runs in your checkout instead (nothing is committed then). The run starts from your

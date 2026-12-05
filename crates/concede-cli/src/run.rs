@@ -14,7 +14,7 @@ use concede_core::agent_team::{STARTER_CONFIG, TEAM_CONFIG};
 use concede_core::{
     AgentRunner, AgentStatus, ChangeStore, ClaudeRunner, Concede, GitCli, ReplayRunner, RepoPath,
     Run, RunEvent, RunHeader, RunPaths, Team, TeamFile, TeamOverrides, duplicate_memory,
-    is_decision_log_file, run_id,
+    is_decision_log_file, run_id, run_slug,
 };
 
 use crate::args::RunArgs;
@@ -26,7 +26,7 @@ pub fn run(concede: &Concede<GitCli>, args: RunArgs) -> Result<()> {
     }
     let style = Style::detect();
     let file = TeamFile::load(&root)?;
-    let team = file.resolve(&TeamOverrides {
+    let mut team = file.resolve(&TeamOverrides {
         team: args.team.clone(),
         model: args.model.clone(),
     })?;
@@ -46,6 +46,8 @@ pub fn run(concede: &Concede<GitCli>, args: RunArgs) -> Result<()> {
     };
     let id = run_id(task, &Local::now().format("%Y%m%d-%H%M%S").to_string());
     let paths = RunPaths::new(&root, &id);
+    // One intent for the whole run, so its decisions read as one story (ADR 0028).
+    team.intent = Some(run_slug(&id).to_owned());
     let workdir = if args.here {
         root.clone()
     } else {

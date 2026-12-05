@@ -22,8 +22,10 @@ them): the panel is a sidecar and a run isn't a change set yet. **ADR 0028 (prop
 colours on every level, the panel as legend. Accepted; **steps 1-3 done** (several
 workspaces; `o` views the newest run on every level, read-only, bar on top; agent colours
 on Levels 1/3/4 and the Changes list; the expanded agent focuses the map). Step 4
-done too (a viewed live run refreshes). **Next: run-overlay step 5** (a run is a story:
-one intent per run), then 6 (the panel as legend, keyboard). After that:
+done too (a viewed live run refreshes). Step 5 done (one intent per run, so a run is one
+story). **Next: the user tries steps 1-5** (`o` on a repo with a run, click agents, `v` in a
+run). Then step 6 (the panel as legend; keys for agents; hints that drop review/edit in a
+run's workspace). After that:
 editor step 2** (`plans/editor.md`; design notes at the end of this file), then the grouped
 map's step 6 (Map / Plan / Code switch). Still open from 2026-12-03: is the `d` lines toggle
 worth keeping, and is "may be affected" too wide for `t`?
