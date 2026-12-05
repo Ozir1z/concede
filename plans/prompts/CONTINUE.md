@@ -4,11 +4,15 @@ This file is the **current** handoff prompt. It is updated at the end of every s
 committed, so after `git pull` on any machine you can paste everything below the line into
 Claude Code at the repo root and carry on. Older prompts in this folder are history.
 
-*Last updated: 2026-12-03. Done: grouped map steps 1-5 in the mockup's look (user: "so much
-better"), and the solution tree on Level 4 (ADR 0025; user: "nice looks good"), reached with
-`ctrl-b` from any level. **Next: the editor, planned in `plans/editor.md`. Show the user its
-"Choices to confirm" and wait for an OK before writing code.** After it: step 6 (Map / Plan /
-Code switch).*
+*Last updated: 2026-12-04. Done: the editor plan was accepted with the recommended answers
+(ADR 0026, supersedes 0009), and **editor step 1, the text buffer in core**
+(`concede_core::text_buffer::TextBuffer`, 30 tests including a random-edit/undo-all byte check).
+**Next: editor step 2 in `plans/editor.md`, the editing surface at Level 4** (GPUI
+`EntityInputHandler`, caret, selection, mouse, scroll-follow, own key context). Step 2 needs
+UTF-16 offsets over the whole text for the input handler; add a per-line prefix sum to the
+buffer if converting by walking the lines is too slow on a 20k-line file. Then steps 3-7, then
+the grouped map's step 6 (Map / Plan / Code switch). Still open from 2026-12-03: is the `d`
+lines toggle worth keeping, and is "may be affected" too wide for `t`?*
 
 **Privacy (user, 2026-12-03): publish nothing from the user's work.** No employer, client,
 product, project, file, branch or person names from the work repos in code, tests, docs, commit
@@ -26,7 +30,7 @@ with GPUI. Read these first, in this order; they are the source of truth:
 2. `docs/VISION.md`: goals, principles, interaction model (zoom levels), the ten pillars,
    docs and whiteboard, mission control, extensions. **Amended 2026-11-30 (ADR 0021).**
 3. `docs/STATUS.md`: what's done per phase and the re-planned roadmap.
-4. `docs/decisions/`: ADRs 0001–0025 (**0024**: the IDE extends the AI; **0022**: IDE you can work in; **0023**: LLM-structured repos). Most relevant now: **0021** (real-time agency: live
+4. `docs/decisions/`: ADRs 0001–0026 (**0026**: the Level 4 editor; **0024**: the IDE extends the AI; **0022**: IDE you can work in; **0023**: LLM-structured repos). Most relevant now: **0021** (real-time agency: live
    presence, Level 1 as a lens, the change set as the spine, AI without a mascot), **0015**
    (zoom levels, contract, findings, workspaces), **0016** (type-level edges), **0017**
    (extensions: facts on nodes, MCP-first), **0018** (conventions, docs, whiteboard),

@@ -240,9 +240,10 @@ you can get to work." Order:
   - **Solution tree on Level 4 done 2026-12-03 (ADR 0025):** groups, projects, folders and
     files beside the code, with change marks; follows the open file. `ctrl-b` reaches it from any level.
   - **"Show only this task" done 2026-12-03** (`t`).
-    **Next: the editor (step C), planned in `plans/editor.md`, awaiting the user's OK; then
-    the grouped map (ADR 0024), step 6 of the plan in
-    `plans/prompts/CONTINUE.md`.**
+  - **Editor (step C) started 2026-12-04 (ADR 0026, `plans/editor.md`).** Step 1 done: the
+    text buffer in core (`concede_core::text_buffer`), byte-exact round trips, undo grouping,
+    moves, auto-indent, find. **Next: editor step 2, the editing surface in the app; then
+    the grouped map's step 6 (Map / Plan / Code switch) in `plans/prompts/CONTINUE.md`.**
 - **D.** Run an agent from a node: in-context prompt → Claude Code headless → live heat and
   decision-log capture (live presence v1).
 - **LLM-structured repos (ADR 0023):** after the fake agent, a one-off headless run proposes
@@ -251,7 +252,8 @@ you can get to work." Order:
   reviewed and validated, drift is flagged. Connecting a model must be near-zero effort:
   auto-detect an installed Claude Code, else one setup screen; keys in the OS credential
   store (ADR 0023 §7, designed into step D's agent interface).
-- **C.** A real editor at Level 4: selection, undo/redo, tree-sitter highlighting, save.
+- **C.** A real editor at Level 4: selection, undo/redo, tree-sitter highlighting, save
+  (in progress, ADR 0026; step 1 of 7 done).
 - **B.** Context panel: the solution tree is there; the Changes list moves into it.
 
 Windows verified 2026-12-01: build, tests, clippy and fmt pass with VS 2026 + "Desktop
