@@ -21,7 +21,9 @@ use std::time::Duration;
 use serde_json::Value;
 
 use crate::agent_team::ClaudeCommand;
-use crate::model::RepoPath;
+use crate::change_store::{ChangeStore, DiffHunk};
+use crate::git::GitCli;
+use crate::model::{CommitId, RepoPath};
 
 /// The lead agent's id in [`Run::agents`]; sub-agents use the id of the call that started them.
 pub const LEAD: &str = "lead";
@@ -74,6 +76,8 @@ pub struct AgentState {
     pub denied: Vec<String>,
     /// Its final report.
     pub summary: Option<String>,
+    /// What it did, oldest first: the newest [`MAX_STEPS`] tool calls, messages and refusals.
+    pub steps: Vec<Step>,
     /// Ran in the background (its finish comes as a task notification).
     background: bool,
 }
@@ -94,6 +98,7 @@ impl AgentState {
             edited: Vec::new(),
             read: Vec::new(),
             denied: Vec::new(),
+            steps: Vec::new(),
             summary: None,
             background: false,
         }
@@ -122,6 +127,10 @@ pub struct RunHeader {
     pub team: String,
     /// The run's branch, when it has its own worktree.
     pub branch: Option<String>,
+    /// The commit the run started from, so its changes can be shown after it is merged.
+    /// Missing in runs saved before it was recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base: Option<String>,
 }
 
 impl RunHeader {
@@ -133,6 +142,7 @@ impl RunHeader {
             task: task.to_owned(),
             team: team.to_owned(),
             branch: branch.map(str::to_owned),
+            base: None,
         }
     }
 
@@ -163,6 +173,24 @@ pub enum RunEvent {
     AgentFinished { agent: usize },
     /// The lead finished a turn. A run with background sub-agents has several.
     Result { text: String, is_error: bool },
+}
+
+/// How many steps an agent keeps; older ones are dropped (the run file has them all).
+pub const MAX_STEPS: usize = 200;
+
+/// One thing an agent did, for its history.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Step {
+    pub kind: StepKind,
+    /// The tool call's activity (`Edit src/a.py`), the message, or the refused call.
+    pub text: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StepKind {
+    Tool,
+    Said,
+    Denied,
 }
 
 /// Cost per model, from the last result.
@@ -341,7 +369,37 @@ impl Run {
             }
             _ => {}
         }
+        self.record_steps(&out);
         out
+    }
+
+    fn record_steps(&mut self, events: &[RunEvent]) {
+        for event in events {
+            let (agent, kind, text) = match event {
+                RunEvent::Tool { agent, activity } => (*agent, StepKind::Tool, activity),
+                RunEvent::Said { agent, text } => (*agent, StepKind::Said, text),
+                RunEvent::Denied { agent, what, .. } => (*agent, StepKind::Denied, what),
+                _ => continue,
+            };
+            let Some(a) = self.agents.get_mut(agent) else {
+                continue;
+            };
+            // A refusal follows the call it refuses: replace that step rather than repeat it.
+            if kind == StepKind::Denied
+                && a.steps
+                    .last()
+                    .is_some_and(|s| s.kind == StepKind::Tool && &s.text == text)
+            {
+                a.steps.pop();
+            }
+            a.steps.push(Step {
+                kind,
+                text: text.clone(),
+            });
+            if a.steps.len() > MAX_STEPS {
+                a.steps.remove(0);
+            }
+        }
     }
 
     fn system(&mut self, event: &Value, out: &mut Vec<RunEvent>) {
@@ -664,6 +722,155 @@ impl RunPaths {
     }
 }
 
+/// Where a run's files are: its worktree while it exists, else its branch.
+struct RunPlace {
+    branch: Option<String>,
+    branch_tip: Option<CommitId>,
+    /// The commit it started from.
+    base: Option<CommitId>,
+    workdir: Option<PathBuf>,
+}
+
+impl RunPlace {
+    fn find(repo: &GitCli, run: &Run) -> crate::Result<Self> {
+        let header = run.header.as_ref();
+        let branch = header.and_then(|h| h.branch.clone());
+        let recorded_base = header
+            .and_then(|h| h.base.as_deref())
+            .and_then(|b| CommitId::new(b).ok());
+        let branch_tip = match &branch {
+            Some(b) => repo.resolve(b)?,
+            None => None,
+        };
+        // Runs saved before the base was recorded: where the branch split off the checkout.
+        let base = match (recorded_base, &branch_tip) {
+            (Some(base), _) => Some(base),
+            (None, Some(tip)) => match repo.head()? {
+                Some(head) => repo.merge_base(tip, &head)?,
+                None => None,
+            },
+            (None, None) => repo.head()?,
+        };
+        let workdir = run.cwd.as_deref().map(PathBuf::from).filter(|d| d.is_dir());
+        Ok(Self {
+            branch,
+            branch_tip,
+            base,
+            workdir,
+        })
+    }
+}
+
+/// Lines added and removed per file the run's agents changed, versus where the run
+/// started; files without changes left out. Cheap while the worktree exists (two git
+/// processes however many files), one process per file after. Blocking: runs git.
+pub fn run_line_counts(root: &Path, run: &Run) -> crate::Result<Vec<(String, u32, u32)>> {
+    let repo = GitCli::open(root)?;
+    let place = RunPlace::find(&repo, run)?;
+    let edited = run.files_edited();
+    let count = |hunks: &[DiffHunk]| {
+        hunks.iter().fold((0, 0), |(a, r), h| {
+            (a + h.hunk.new_lines, r + h.hunk.old_lines)
+        })
+    };
+    let mut out = Vec::new();
+    if let Some(dir) = &place.workdir {
+        let changes = GitCli::open(dir)?.working_tree_changes(place.base.as_ref())?;
+        for (path, hunks) in changes {
+            if edited.iter().any(|f| f == path.as_str()) {
+                let (a, r) = count(&hunks);
+                out.push((path.as_str().to_owned(), a, r));
+            }
+        }
+    } else if let (Some(tip), Some(base)) = (&place.branch_tip, &place.base) {
+        for file in &edited {
+            let Ok(path) = RepoPath::new(file.clone()) else {
+                continue;
+            };
+            let hunks = repo.diff_commits(base, tip, &path)?;
+            if !hunks.is_empty() {
+                let (a, r) = count(&hunks);
+                out.push((file.clone(), a, r));
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// A file as an agent run left it, with the run's changes to it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunFile {
+    pub text: String,
+    /// Versus the commit the run started from.
+    pub hunks: Vec<DiffHunk>,
+    /// Where the text came from, for a label: the worktree while it exists (live edits
+    /// included), else the run's branch.
+    pub from: RunFileSource,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RunFileSource {
+    Worktree,
+    Branch(String),
+}
+
+/// Read `path` (relative to the run's directory) as the run left it. Prefers the run's
+/// worktree, which also shows a live run's uncommitted edits; once that is removed, reads
+/// the run's branch. Errors are messages for the reader. Blocking: runs git.
+pub fn run_file(root: &Path, run: &Run, path: &RepoPath) -> Result<RunFile, String> {
+    let fail = |e: crate::Error| format!("Couldn't read the run's {path}: {e}");
+    let repo = GitCli::open(root).map_err(fail)?;
+    let RunPlace {
+        branch,
+        branch_tip,
+        base,
+        workdir,
+    } = RunPlace::find(&repo, run).map_err(fail)?;
+    if let Some(dir) = workdir {
+        let full = dir.join(path.as_str());
+        let text = match std::fs::read(&full) {
+            Ok(bytes) => {
+                String::from_utf8(bytes).map_err(|_| format!("{path} isn't a text file."))?
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Err(format!("The run deleted {path}."));
+            }
+            Err(e) => return Err(format!("Couldn't read {path}: {e}")),
+        };
+        let store = GitCli::open(dir).map_err(fail)?;
+        let hunks = store.file_diff(base.as_ref(), path).map_err(fail)?;
+        return Ok(RunFile {
+            text,
+            hunks,
+            from: RunFileSource::Worktree,
+        });
+    }
+    let (Some(branch), Some(tip)) = (branch.as_deref(), branch_tip) else {
+        return Err(match branch {
+            Some(b) => format!(
+                "The run's worktree and its branch {b} are gone (merged or dropped), so its \
+                 version of {path} can't be shown."
+            ),
+            None => {
+                format!("The run's directory is gone, so its version of {path} can't be shown.")
+            }
+        });
+    };
+    let Some(blob) = repo.blob_at(&tip, path).map_err(fail)? else {
+        return Err(format!("The run deleted {path}."));
+    };
+    let text = repo.blob_text(&blob).map_err(fail)?;
+    let hunks = match &base {
+        Some(base) => repo.diff_commits(base, &tip, path).map_err(fail)?,
+        None => Vec::new(),
+    };
+    Ok(RunFile {
+        text,
+        hunks,
+        from: RunFileSource::Branch(branch.to_owned()),
+    })
+}
+
 /// The run saved most recently under `root`'s `.concede/runs/`, if any.
 pub fn latest_run(root: &Path) -> Option<PathBuf> {
     let dir = root.join(crate::store::DATA_DIR).join("runs");
@@ -930,6 +1137,61 @@ impl AgentProcess for Replay {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn a_runs_file_comes_from_its_worktree_then_its_branch() {
+        use crate::git::tests::TestRepo;
+        let repo = TestRepo::new();
+        repo.write("a.txt", "one\ntwo\n");
+        let base = repo.commit_all("base");
+        let wt = repo.path().join(".concede/worktrees/r1");
+        repo.store()
+            .add_worktree(&wt, "concede/r1")
+            .expect("worktree");
+        std::fs::write(wt.join("a.txt"), "one\n2\n").expect("edit");
+        let mut header = RunHeader::new("t", "pair", Some("concede/r1"));
+        header.base = Some(base.to_string());
+        let init = serde_json::json!({"type": "system", "subtype": "init", "cwd": wt});
+        let run = Run::from_stream(&format!("{}\n{init}\n", header.to_line()));
+        let a = RepoPath::new("a.txt").expect("path");
+
+        let live = run_file(repo.path(), &run, &a).expect("from the worktree");
+        assert_eq!(live.from, RunFileSource::Worktree);
+        assert_eq!(live.text, "one\n2\n");
+        assert_eq!(
+            live.hunks.len(),
+            1,
+            "uncommitted edits show while the run is live"
+        );
+        assert_eq!(live.hunks[0].removed, ["two"]);
+        let edit = serde_json::json!({"type": "assistant", "message": {"id": "m1",
+            "model": "claude-haiku-5-5", "content": [{"type": "tool_use", "id": "t1",
+            "name": "Edit", "input": {"file_path": wt.join("a.txt")}}]}});
+        let edited_run = Run::from_stream(&format!("{}\n{init}\n{edit}\n", header.to_line()));
+        assert_eq!(edited_run.files_edited(), ["a.txt"]);
+        assert_eq!(
+            run_line_counts(repo.path(), &edited_run).expect("counts"),
+            [("a.txt".to_owned(), 1, 1)]
+        );
+
+        // Finished: committed on its branch, worktree removed (branch kept).
+        let wt_repo = GitCli::open(&wt).expect("open");
+        wt_repo.commit_changes("run", &[]).expect("commit");
+        repo.git(&["worktree", "remove", "--force", wt.to_str().expect("utf-8")]);
+        let done = run_file(repo.path(), &run, &a).expect("from the branch");
+        assert_eq!(done.from, RunFileSource::Branch("concede/r1".into()));
+        assert_eq!(done.text, "one\n2\n");
+        assert_eq!(done.hunks[0].removed, ["two"]);
+        assert_eq!(
+            run_line_counts(repo.path(), &edited_run).expect("counts"),
+            [("a.txt".to_owned(), 1, 1)],
+            "the same counts from the branch"
+        );
+
+        repo.git(&["branch", "-D", "concede/r1"]);
+        let gone = run_file(repo.path(), &run, &a).expect_err("nothing left");
+        assert!(gone.contains("gone"), "{gone}");
+    }
+
+    #[test]
     fn decision_log_files_are_recognised() {
         let is = |p: &str| super::is_decision_log_file(&RepoPath::new(p).expect("path"));
         assert!(is(".concede/decisions/01M93X7BBYZXFES9WRRJ0AJQNJ.json"));
@@ -1001,6 +1263,34 @@ mod tests {
         assert_eq!(denied.len(), 1);
         assert!(denied[0].starts_with("$ python3 -m unittest"), "{denied:?}");
         assert!(run.lead().denied.is_empty());
+    }
+
+    #[test]
+    fn each_agent_keeps_its_steps_in_order() {
+        let run = Run::from_stream(PROBE);
+        let coder = by_role(&run, "coder");
+        let tools: Vec<&str> = coder
+            .steps
+            .iter()
+            .filter(|s| s.kind == StepKind::Tool)
+            .map(|s| s.text.as_str())
+            .collect();
+        assert_eq!(tools.first(), Some(&"Read calc.py"), "{tools:?}");
+        assert!(tools.contains(&"Edit calc.py"), "{tools:?}");
+        let tester = by_role(&run, "tester");
+        let refused: Vec<_> = tester
+            .steps
+            .iter()
+            .filter(|s| s.kind == StepKind::Denied)
+            .collect();
+        assert_eq!(refused.len(), 1);
+        assert!(
+            !tester
+                .steps
+                .iter()
+                .any(|s| s.kind == StepKind::Tool && s.text == refused[0].text),
+            "a refused call shows once, as refused"
+        );
     }
 
     #[test]

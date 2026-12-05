@@ -38,8 +38,8 @@ mod validate;
 
 pub use agent_run::{
     AgentProcess, AgentRunner, AgentState, AgentStatus, ClaudeRunner, ReplayRunner, Run, RunEvent,
-    RunExit, RunHeader, RunPaths, RunTail, denial_hint, duplicate_memory, is_decision_log_file,
-    latest_run, run_id,
+    RunExit, RunFile, RunFileSource, RunHeader, RunPaths, RunTail, Step, StepKind, denial_hint,
+    duplicate_memory, is_decision_log_file, latest_run, run_file, run_id, run_line_counts,
 };
 pub use agent_team::{ClaudeCommand, Preset, Role, Team, TeamError, TeamFile, TeamOverrides};
 pub use change_set::{

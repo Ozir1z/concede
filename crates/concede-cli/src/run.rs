@@ -105,7 +105,8 @@ pub fn run(concede: &Concede<GitCli>, args: RunArgs) -> Result<()> {
     let mut save = File::create(&paths.stream)
         .with_context(|| format!("can't write {}", paths.stream.display()))?;
     let branch = (!args.here).then_some(paths.branch.as_str());
-    let header = RunHeader::new(task, &team.summary(), branch);
+    let mut header = RunHeader::new(task, &team.summary(), branch);
+    header.base = concede.vcs().head()?.map(|c| c.to_string());
     writeln!(save, "{}", header.to_line())?;
     let run = follow(&ClaudeRunner, &command, Some(save), &team, &style)?;
     // The run's branch is its own: commit what it left, so `git diff` and `git merge` work.

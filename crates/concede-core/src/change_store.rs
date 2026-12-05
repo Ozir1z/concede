@@ -177,6 +177,50 @@ pub trait ChangeStore {
         })
     }
 
+    /// The commit `rev` (a branch, tag or id) names, or `None` when it names none. The
+    /// default backend knows no names.
+    fn resolve(&self, rev: &str) -> Result<Option<CommitId>> {
+        let _ = rev;
+        Ok(None)
+    }
+
+    /// The newest commit both `a` and `b` have, or `None` when they share none. The default
+    /// backend doesn't know history.
+    fn merge_base(&self, a: &CommitId, b: &CommitId) -> Result<Option<CommitId>> {
+        let _ = (a, b);
+        Ok(None)
+    }
+
+    /// A blob's content as text (invalid UTF-8 replaced). The default backend can't read
+    /// blobs.
+    fn blob_text(&self, blob: &BlobId) -> Result<String> {
+        let _ = blob;
+        Err(crate::Error::Git {
+            command: "cat-file".to_owned(),
+            stderr: "this backend can't read blobs".to_owned(),
+        })
+    }
+
+    /// One file's diff between two commits, with removed text: what a finished agent run
+    /// changed once its worktree is gone (ADR 0027). The default diffs the blobs, without
+    /// removed text.
+    fn diff_commits(
+        &self,
+        old: &CommitId,
+        new: &CommitId,
+        path: &RepoPath,
+    ) -> Result<Vec<DiffHunk>> {
+        let (a, b) = (self.blob_at(old, path)?, self.blob_at(new, path)?);
+        Ok(self
+            .diff_blobs(a.as_ref(), b.as_ref())?
+            .into_iter()
+            .map(|hunk| DiffHunk {
+                hunk,
+                removed: Vec::new(),
+            })
+            .collect())
+    }
+
     /// One file's diff from `base` (an empty file when `None`) to the working tree, with
     /// removed text. The default has no removed text; `GitCli` fills it in.
     fn file_diff(&self, base: Option<&CommitId>, path: &RepoPath) -> Result<Vec<DiffHunk>> {

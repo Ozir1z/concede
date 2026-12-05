@@ -381,6 +381,49 @@ impl ChangeStore for GitCli {
         self.base_of(&self.refs()?)
     }
 
+    fn resolve(&self, rev: &str) -> Result<Option<CommitId>> {
+        let spec = format!("{rev}^{{commit}}");
+        self.git_ok([
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            "--end-of-options",
+            spec.as_str(),
+        ])?
+        .map(|id| parse_object_id(&id))
+        .transpose()
+    }
+
+    fn merge_base(&self, a: &CommitId, b: &CommitId) -> Result<Option<CommitId>> {
+        self.git_ok(["merge-base", a.as_str(), b.as_str()])?
+            .map(|id| parse_object_id(&id))
+            .transpose()
+    }
+
+    fn blob_text(&self, blob: &BlobId) -> Result<String> {
+        self.git(["cat-file", "blob", blob.as_str()])
+    }
+
+    fn diff_commits(
+        &self,
+        old: &CommitId,
+        new: &CommitId,
+        path: &RepoPath,
+    ) -> Result<Vec<DiffHunk>> {
+        // Between commits git reports added and deleted files too: no special cases.
+        Ok(parse_diff_hunks(&self.git([
+            "diff",
+            "-U0",
+            "--no-color",
+            "--no-ext-diff",
+            "--no-textconv",
+            old.as_str(),
+            new.as_str(),
+            "--",
+            path.as_str(),
+        ])?))
+    }
+
     /// One `git diff -U0` for the file. An untracked file (or one missing from `base`)
     /// doesn't show in `git diff`, so it is read directly and reported as wholly added.
     fn file_diff(&self, base: Option<&CommitId>, path: &RepoPath) -> Result<Vec<DiffHunk>> {
@@ -793,6 +836,39 @@ pub(crate) mod tests {
         assert_eq!(git.untracked().unwrap(), [p("build/out.bin")]);
         assert_eq!(repo.git(&["log", "-1", "--format=%s"]), "agent run");
         assert!(repo.git(&["show", "--stat", "HEAD"]).contains("new/b.txt"));
+    }
+
+    #[test]
+    fn a_finished_branch_can_be_read_without_its_worktree() {
+        let repo = TestRepo::new();
+        let git = repo.store();
+        repo.write("a.txt", "one\ntwo\nthree\n");
+        let base = repo.commit_all("base");
+        repo.git(&["checkout", "-q", "-b", "concede/x"]);
+        repo.write("a.txt", "one\n2\nthree\n");
+        repo.write("new.txt", "fresh\n");
+        let tip = repo.commit_all("run");
+        repo.git(&["checkout", "-q", "-"]);
+        assert_eq!(git.resolve("concede/x").unwrap(), Some(tip.clone()));
+        assert_eq!(git.resolve("concede/gone").unwrap(), None);
+        assert_eq!(
+            git.resolve("--help").unwrap(),
+            None,
+            "never read as an option"
+        );
+        assert_eq!(git.merge_base(&tip, &base).unwrap(), Some(base.clone()));
+        let blob = git.blob_at(&tip, &p("a.txt")).unwrap().expect("blob");
+        assert_eq!(git.blob_text(&blob).unwrap(), "one\n2\nthree\n");
+        let changed = git.diff_commits(&base, &tip, &p("a.txt")).unwrap();
+        assert_eq!(changed.len(), 1);
+        assert_eq!(changed[0].removed, ["two"]);
+        let added = git.diff_commits(&base, &tip, &p("new.txt")).unwrap();
+        assert_eq!(added.len(), 1, "a new file is one added hunk");
+        assert!(
+            git.diff_commits(&base, &tip, &p("none.txt"))
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]
