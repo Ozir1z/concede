@@ -12,6 +12,7 @@
 //! [`CodeMap`] is the structure index behind the Code Map (ADR 0013): namespaces,
 //! types and members parsed with tree-sitter.
 
+pub mod agent_team;
 pub mod change_set;
 pub mod change_store;
 pub mod code_map;
@@ -34,6 +35,7 @@ pub mod store;
 pub mod text_buffer;
 mod validate;
 
+pub use agent_team::{ClaudeCommand, Preset, Role, Team, TeamError, TeamFile, TeamOverrides};
 pub use change_set::{
     BranchChanges, BranchDiffs, ChangeBase, ChangeFacts, ChangeSet, ChangeSpan, FACT_CHANGED_LINES,
     FACT_UNREVIEWED, Heat,

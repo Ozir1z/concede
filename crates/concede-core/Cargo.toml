@@ -17,6 +17,7 @@ schemars = { version = "1.2.3", features = ["chrono04"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 thiserror = "2.0.21"
+toml = "1.2.2"
 tree-sitter = "0.27.2"
 tree-sitter-c-sharp = "0.24.0"
 ulid = { version = "3.0.0", features = ["serde"] }
