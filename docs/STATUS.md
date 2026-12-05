@@ -242,8 +242,11 @@ you can get to work." Order:
   - **"Show only this task" done 2026-12-03** (`t`).
   - **Editor (step C) started 2026-12-04 (ADR 0026, `plans/editor.md`).** Step 1 done: the
     text buffer in core (`concede_core::text_buffer`), byte-exact round trips, undo grouping,
-    moves, auto-indent, find. **Next: editor step 2, the editing surface in the app; then
-    the grouped map's step 6 (Map / Plan / Code switch) in `plans/prompts/CONTINUE.md`.**
+    moves, auto-indent, find. Paused after step 1 for the agent team.
+  - **Agent team proof of concept (ADR 0027, `plans/agent-team.md`), started 2026-12-04:**
+    optional sub-agents (presets solo/pair/team or custom roles, model and count per role),
+    Claude Code orchestrates, Concede shows the live tree. **Next: its steps 0-4; then editor
+    step 2; then the grouped map's step 6 (Map / Plan / Code switch).**
 - **D.** Run an agent from a node: in-context prompt → Claude Code headless → live heat and
   decision-log capture (live presence v1).
 - **LLM-structured repos (ADR 0023):** after the fake agent, a one-off headless run proposes

@@ -4,8 +4,14 @@ This file is the **current** handoff prompt. It is updated at the end of every s
 committed, so after `git pull` on any machine you can paste everything below the line into
 Claude Code at the repo root and carry on. Older prompts in this folder are history.
 
-*Last updated: 2026-12-04. Done: the editor plan was accepted with the recommended answers
-(ADR 0026, supersedes 0009), and **editor step 1, the text buffer in core**
+*Last updated: 2026-12-04. Done: editor step 1 (text buffer in core, ADR 0026). The user then
+asked for an **optional agent team** (ADR 0027, `plans/agent-team.md`): an orchestrator with
+sub-agents, roles/models/counts configurable, transparent instead of a black box. **Next: the
+agent team steps 0-4 in `plans/agent-team.md`** (overnight run: small decisions go the
+user-friendly way and are logged in the plan). Then editor step 2 (`plans/editor.md`: the
+editing surface; notes in this file's editor section), then the grouped map's step 6. Still
+open from 2026-12-03: is the `d` lines toggle worth keeping, and is "may be affected" too
+wide for `t`?**editor step 1, the text buffer in core**
 (`concede_core::text_buffer::TextBuffer`, 30 tests including a random-edit/undo-all byte check).
 **Next: editor step 2 in `plans/editor.md`, the editing surface at Level 4** (GPUI
 `EntityInputHandler`, caret, selection, mouse, scroll-follow, own key context). Step 2 needs
@@ -30,7 +36,7 @@ with GPUI. Read these first, in this order; they are the source of truth:
 2. `docs/VISION.md`: goals, principles, interaction model (zoom levels), the ten pillars,
    docs and whiteboard, mission control, extensions. **Amended 2026-11-30 (ADR 0021).**
 3. `docs/STATUS.md`: what's done per phase and the re-planned roadmap.
-4. `docs/decisions/`: ADRs 0001–0026 (**0026**: the Level 4 editor; **0024**: the IDE extends the AI; **0022**: IDE you can work in; **0023**: LLM-structured repos). Most relevant now: **0021** (real-time agency: live
+4. `docs/decisions/`: ADRs 0001–0027 (**0027**: optional agent team; **0026**: the Level 4 editor; **0024**: the IDE extends the AI; **0022**: IDE you can work in; **0023**: LLM-structured repos). Most relevant now: **0021** (real-time agency: live
    presence, Level 1 as a lens, the change set as the spine, AI without a mascot), **0015**
    (zoom levels, contract, findings, workspaces), **0016** (type-level edges), **0017**
    (extensions: facts on nodes, MCP-first), **0018** (conventions, docs, whiteboard),
