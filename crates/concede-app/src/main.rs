@@ -28,6 +28,7 @@ mod code_level;
 mod heat;
 mod levels;
 mod map_view;
+mod run_view;
 mod snapshot;
 mod team_view;
 mod tree_panel;
@@ -79,7 +80,8 @@ actions!(
         ToggleTask,
         SwitchTreeFocus,
         StepOut,
-        ToggleTeam
+        ToggleTeam,
+        ToggleRunView
     ]
 );
 
@@ -216,6 +218,8 @@ fn key_bindings(config: &KeyConfig) -> Vec<KeyBinding> {
         KeyBinding::new("tab", SwitchTreeFocus, CONTEXT),
         // The agent team's panel (ADR 0027).
         KeyBinding::new("w", ToggleTeam, CONTEXT),
+        // An agent run on every level, and back (ADR 0028).
+        KeyBinding::new("o", ToggleRunView, CONTEXT),
     ]);
 
     const CODE: Option<&str> = Some("ConcedeCode");
@@ -253,6 +257,7 @@ fn key_bindings(config: &KeyConfig) -> Vec<KeyBinding> {
             "step_out" => KeyBinding::new(key, StepOut, CONTEXT),
             "dependency_lines" => KeyBinding::new(key, ToggleLines, CONTEXT),
             "agents" => KeyBinding::new(key, ToggleTeam, CONTEXT),
+            "agent_run" => KeyBinding::new(key, ToggleRunView, CONTEXT),
             _ => continue,
         };
         binds.push(bind);
@@ -892,9 +897,17 @@ fn files_label(decision: &Decision) -> String {
 /// window-level state: focus, keymap, scrollbar drag and frame bookkeeping.
 struct ConcedeRoot {
     title: SharedString,
-    /// The repository open in this window. One for now; the switcher across
-    /// several is Phase 7 (mission control).
+    /// The workspace on screen: your checkout, or an agent run's worktree (ADR 0028).
     ws: Workspace,
+    /// The other open workspaces, each keeping its place until switched back to.
+    parked: Vec<Workspace>,
+    /// The checkout the window was opened on: where agent runs are watched from, whichever
+    /// workspace is on screen.
+    home: PathBuf,
+    /// The newest agent run and its panel (ADR 0027), shown in every workspace.
+    team: team_view::TeamWatch,
+    /// A run's workspace is being read; it opens when ready (`run_view::view_run`).
+    opening_run: bool,
     /// Whether the vim keymap is active (for the header hint).
     vim: bool,
     focus: FocusHandle,
@@ -910,23 +923,20 @@ struct ConcedeRoot {
     frame_stats: FrameStats,
     /// A state to open into once the map is read (`CONCEDE_SNAPSHOT`), consumed then.
     snapshot: Option<snapshot::Snapshot>,
-    /// When the current map read started, so the loading screen can cycle its lines.
-    loading_since: Instant,
-    /// A Level 4 read queued by a key or click, started at the next render
-    /// (`code_level::start_code_load`).
-    pending_code: Option<code_level::CodeRequest>,
     /// Snapshot tokens that need the change set (`changes`, `change=<n>`), held until it
     /// has been read.
     snapshot_changes: Option<snapshot::Snapshot>,
-    /// A change set read is running.
-    changes_loading: bool,
 }
 
 impl ConcedeRoot {
     fn new(root: PathBuf, data: AppData, vim: bool, cx: &mut Context<Self>) -> Self {
         Self {
             title: PRODUCT_NAME.into(),
+            home: root.clone(),
             ws: Workspace::new(root, data),
+            parked: Vec::new(),
+            team: team_view::TeamWatch::default(),
+            opening_run: false,
             vim,
             focus: cx.focus_handle(),
             code_focus: cx.focus_handle(),
@@ -935,10 +945,7 @@ impl ConcedeRoot {
             primed: false,
             frame_stats: FrameStats::from_env(),
             snapshot: snapshot::Snapshot::from_env(),
-            loading_since: Instant::now(),
-            pending_code: None,
             snapshot_changes: None,
-            changes_loading: false,
         }
     }
 
@@ -951,8 +958,9 @@ impl ConcedeRoot {
     fn start_map_load(&mut self, cx: &mut Context<Self>) {
         self.ws.map = map_view::MapState::Loading;
         self.ws.pending_changes = None;
-        self.loading_since = Instant::now();
+        self.ws.loading_since = Instant::now();
         let root = self.ws.root.clone();
+        let ws_id = self.ws.id;
         self.start_changes_load(cx);
         cx.spawn(async move |this, cx| {
             let started = Instant::now();
@@ -977,6 +985,9 @@ impl ConcedeRoot {
                 );
             }
             let _ = this.update(cx, |this, cx| {
+                if this.ws.id != ws_id {
+                    return; // switched away meanwhile; it reads again when switched back
+                }
                 this.ws.map = map;
                 if let map_view::MapState::Ready(loaded) = &this.ws.map {
                     this.ws.tree.reset(&loaded.tree);
@@ -1000,6 +1011,9 @@ impl ConcedeRoot {
                         .unwrap_or_default();
                 }
                 this.apply_snapshot();
+                if let Some(file) = this.ws.open_after_load.take() {
+                    this.open_file(file);
+                }
                 this.project_heat();
                 this.primed = false;
                 cx.notify();
@@ -1008,19 +1022,50 @@ impl ConcedeRoot {
         .detach();
     }
 
+    /// Put the parked workspace `id` on screen and park the current one; `false` when no
+    /// such workspace is open. Whatever it missed while parked is read again.
+    pub(crate) fn switch_workspace(&mut self, id: u64, cx: &mut Context<Self>) -> bool {
+        if !workspace::swap_in(&mut self.ws, &mut self.parked, id) {
+            return false;
+        }
+        self.after_switch(cx);
+        true
+    }
+
+    /// Open `ws` on screen, parking the current workspace, and start its reads.
+    pub(crate) fn open_workspace(&mut self, ws: Workspace, cx: &mut Context<Self>) {
+        let old = std::mem::replace(&mut self.ws, ws);
+        self.parked.push(old);
+        self.start_map_load(cx);
+        self.primed = false;
+        cx.notify();
+    }
+
+    fn after_switch(&mut self, cx: &mut Context<Self>) {
+        if matches!(self.ws.map, map_view::MapState::Loading) {
+            self.start_map_load(cx);
+        } else if self.ws.heat().is_none() && !self.ws.changes_loading {
+            self.start_changes_load(cx);
+        }
+        self.primed = false;
+        cx.notify();
+    }
+
     /// Read the change set in the background. It never holds up the map: heat fades in when
     /// it arrives (ADR 0022). Also run again when a file turns out newer than it.
     pub(crate) fn start_changes_load(&mut self, cx: &mut Context<Self>) {
-        if self.changes_loading {
+        if self.ws.changes_loading {
             return; // its result is moments away
         }
-        self.changes_loading = true;
+        self.ws.changes_loading = true;
         let root = self.ws.root.clone();
+        let ws_id = self.ws.id;
+        let since = self.ws.run.as_ref().and_then(|r| r.base.clone());
         cx.spawn(async move |this, cx| {
             let started = Instant::now();
             let changes = cx
                 .background_executor()
-                .spawn(async move { map_view::load_changes(&root) })
+                .spawn(async move { map_view::load_changes(&root, since) })
                 .await;
             if std::env::var_os("CONCEDE_FRAME_TRACE").is_some() {
                 eprintln!(
@@ -1029,7 +1074,14 @@ impl ConcedeRoot {
                 );
             }
             let _ = this.update(cx, |this, cx| {
-                this.changes_loading = false;
+                if this.ws.id != ws_id {
+                    // Parked meanwhile: let it read again when it's back on screen.
+                    if let Some(ws) = this.parked.iter_mut().find(|w| w.id == ws_id) {
+                        ws.changes_loading = false;
+                    }
+                    return;
+                }
+                this.ws.changes_loading = false;
                 this.ws.pending_changes = changes;
                 this.project_heat();
                 cx.notify();
@@ -1213,6 +1265,9 @@ impl ConcedeRoot {
     /// Record a review of the selected decision, then reload (it drops from the
     /// inbox). `actor = None` lets the core use the repo's git user.
     fn review(&mut self, status: ReviewStatus) {
+        if self.ws.run.is_some() {
+            return; // an agent run's workspace is read-only (ADR 0028)
+        }
         let Some(detail) = self.ws.data.details.get(self.ws.selected) else {
             return;
         };
@@ -1225,6 +1280,9 @@ impl ConcedeRoot {
     /// Review every unreviewed decision in the selected decision's story at once
     /// ("accept or reject per group", ADR 0011), then reload.
     fn review_story(&mut self, status: ReviewStatus) {
+        if self.ws.run.is_some() {
+            return;
+        }
         let Some(ids) = self.story_of(self.ws.selected).map(|s| s.ids.clone()) else {
             return;
         };
@@ -1249,6 +1307,9 @@ impl ConcedeRoot {
     /// caret on its first changed line. Returns whether a file was opened (nothing
     /// to edit — no readable file — is a no-op).
     fn enter_code(&mut self) -> bool {
+        if self.ws.run.is_some() {
+            return false;
+        }
         let Some(detail) = self.ws.data.details.get(self.ws.selected) else {
             return false;
         };
@@ -1476,7 +1537,7 @@ impl Render for ConcedeRoot {
         let body = if self.ws.code.is_some() {
             self.code_pane(cx)
         } else if map_loading {
-            flame_loading((self.loading_since.elapsed().as_secs() / QUIP_SECONDS) as usize)
+            flame_loading((self.ws.loading_since.elapsed().as_secs() / QUIP_SECONDS) as usize)
         } else if self.ws.view == View::Map {
             match self.ws.zoom {
                 ZoomLevel::Portfolio => self.portfolio_pane(cx),
@@ -1515,12 +1576,15 @@ impl Render for ConcedeRoot {
         let team = (self.ws.view == View::Map && self.ws.code.is_none())
             .then(|| self.team_panel(cx))
             .flatten();
+        let body = div().flex().flex_1().min_h_0().child(body).children(team);
+        // Above everything in an agent run's workspace: whose work this is (ADR 0028).
         let body = div()
             .flex()
+            .flex_col()
             .flex_1()
             .min_h_0()
+            .children(self.run_bar(cx))
             .child(body)
-            .children(team)
             .into_any_element();
 
         // In code mode the root advertises a different key context so the
@@ -1636,9 +1700,14 @@ impl Render for ConcedeRoot {
                 }
                 cx.notify();
             }))
+            .on_action(cx.listener(|this, _: &ToggleRunView, _window, cx| {
+                if this.ws.code.is_none() {
+                    this.toggle_run_view(cx);
+                }
+            }))
             .on_action(cx.listener(|this, _: &ToggleTeam, _window, cx| {
                 if this.ws.view == View::Map {
-                    this.ws.team.toggle();
+                    this.team.toggle();
                     cx.notify();
                 }
             }))

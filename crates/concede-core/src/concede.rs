@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::time::SystemTime;
 
 use crate::change_set::{BranchChanges, BranchDiffs, ChangeBase, ChangeSet};
-use crate::change_store::{ChangeStore, DiffHunk};
+use crate::change_store::{BranchBase, BranchDiff, ChangeStore, DiffHunk};
 use crate::code_map::CodeMap;
 use crate::components::ComponentMap;
 use crate::error::{Error, Result};
@@ -218,7 +218,19 @@ impl<C: ChangeStore> Concede<C> {
     pub fn branch_change_set(&self) -> Result<BranchChanges> {
         let taken = SystemTime::now();
         let diff = self.vcs.branch_diff()?;
-        Ok(BranchChanges {
+        Ok(self.change_set_of(diff, taken))
+    }
+
+    /// The change set since `base` (an agent run's start, ADR 0028), in the same two
+    /// layers as [`branch_change_set`](Self::branch_change_set).
+    pub fn change_set_since(&self, base: BranchBase) -> Result<BranchChanges> {
+        let taken = SystemTime::now();
+        let diff = self.vcs.diff_since(base)?;
+        Ok(self.change_set_of(diff, taken))
+    }
+
+    fn change_set_of(&self, diff: BranchDiff, taken: SystemTime) -> BranchChanges {
+        BranchChanges {
             base: match &diff.base {
                 Some(branch) => ChangeBase::Branch(branch.clone()),
                 None => ChangeBase::Head(diff.head.clone()),
@@ -227,7 +239,7 @@ impl<C: ChangeStore> Concede<C> {
             uncommitted: ChangeSet::from_diffs(&diff.uncommitted),
             head: diff.head.clone(),
             diffs: Arc::new(BranchDiffs::new(self.vcs.root(), diff, taken)),
-        })
+        }
     }
 
     /// One file's diff against a change set's base, with removed text, for drawing the
@@ -689,6 +701,28 @@ mod tests {
         );
         // Working-tree edits carry no story and are unreviewed.
         assert!(cs.spans.iter().all(|s| !s.reviewed && s.story.is_none()));
+    }
+
+    #[test]
+    fn a_change_set_since_a_commit_leaves_out_what_came_before() {
+        let (repo, concede) = setup();
+        repo.git(&["checkout", "-q", "-b", "feature"]);
+        repo.write("src/Order.cs", &replace_line(&lines(30), 5, "feature()"));
+        let start = repo.commit_all("the user's branch work");
+        // An agent run starts here and changes line 20.
+        repo.write(
+            "src/Order.cs",
+            &replace_line(&replace_line(&lines(30), 5, "feature()"), 20, "agent()"),
+        );
+        let base = BranchBase {
+            branch: Some("concede/r1".into()),
+            base_name: "run start".into(),
+            commit: start,
+        };
+        let run = concede.change_set_since(base).unwrap();
+        assert!(matches!(&run.base, ChangeBase::Branch(b) if b.base_name == "run start"));
+        let lines_changed: Vec<u32> = run.changes.spans.iter().map(|s| s.lines.start).collect();
+        assert_eq!(lines_changed, [20], "only the run's own work");
     }
 
     #[test]

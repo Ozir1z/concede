@@ -29,6 +29,24 @@ the panel as legend and remote. Builds on the agent team proof of concept
    "view" action; agent filter; details on demand (the current expanded view). Keyboard:
    keys to move between agents and to view the run.
 
+## Progress
+
+- **Step 1 done** (2026-12-05): `ConcedeRoot` holds the workspace on screen plus parked
+  ones (`switch_workspace`, `open_workspace`); each `Workspace` has an id, and the map,
+  change-set and code reads drop results that land after a switch. Per-workspace state
+  (queued code read, change loading, loading timer) moved into `Workspace`; the agent watch
+  moved to the window and watches the checkout the window opened on.
+- **Step 2 done** (2026-12-05): `o` or the panel's "View this run on the map" opens the
+  newest run's worktree as a read-only workspace (`run_view.rs`), measured since the run's
+  start (`Concede::change_set_since`, `ChangeStore::diff_since`; older runs: `run_base`
+  finds where the branch split off). A bar on top names the run; `o` or a click goes back
+  to the checkout, where it was left. Reviews and code mode are off there. Files clicked in
+  the panel open at Level 4 inside the run's workspace; ADR 0027 step 5's "run version"
+  mode is removed. Found and fixed: a double `o` could open two workspaces; the agent watch
+  waited 0.5 s before its first check. Snapshot: `viewrun`, `runfile=<n>`,
+  `CONCEDE_SNAPSHOT_LOG`, and the state line says `checkout` or `run`.
+  Noticed: the run's own decision and capture files count as changed files ("3 files").
+
 Later, separate plans: capture hooks as a second live source (hand-started Claude Code
 sessions show too), the ripple along edges, Level 0 lanes for runs, line-level attribution.
 

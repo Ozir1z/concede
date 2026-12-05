@@ -10,7 +10,8 @@
 //! - `changes`: open the Changes list; `change=<n>`: open the n-th changed file (from 0)
 //!   at Level 4 with its diff;
 //! - `agent=<n>`: once the newest agent run is read, open agent n's details in the agent
-//!   panel (0 is the lead); `runfile=<n>`: open the run's n-th changed file at Level 4;
+//!   panel (0 is the lead); `viewrun`: view the run on every level (ADR 0028);
+//!   `runfile=<n>`: view it with its n-th changed file open at Level 4;
 //! - `keys=j,j,u,n`: once everything is read, press these keys in order, through the app's
 //!   own key dispatch (GPUI names: `enter`, `escape`, `ctrl-s`). Each waits for the reads
 //!   the last one started, and where the app is gets printed to stderr in between. Keys
@@ -45,6 +46,7 @@ pub(crate) struct Snapshot {
     pub(crate) change: Option<usize>,
     pub(crate) agent: Option<usize>,
     pub(crate) run_file: Option<usize>,
+    pub(crate) view_run: bool,
     pub(crate) keys: Vec<String>,
 }
 
@@ -72,6 +74,7 @@ impl Snapshot {
                 Some(("runfile", n)) if n.parse::<usize>().is_ok() => {
                     snap.run_file = n.parse().ok();
                 }
+                None if token == "viewrun" => snap.view_run = true,
                 Some(("keys", keys)) => snap.keys = keys.split(',').map(str::to_owned).collect(),
                 _ => eprintln!("concede: ignoring snapshot token {token:?}"),
             }
@@ -131,9 +134,11 @@ pub(crate) fn press_keys(view: WeakEntity<ConcedeRoot>, window: &mut Window, cx:
 impl ConcedeRoot {
     /// Whether a background read is running that will change what's on screen.
     fn is_reading(&self) -> bool {
-        matches!(self.ws.map, MapState::Loading)
-            || self.changes_loading
-            || self.pending_code.is_some()
+        self.opening_run
+            || !self.team.polled
+            || matches!(self.ws.map, MapState::Loading)
+            || self.ws.changes_loading
+            || self.ws.pending_code.is_some()
             || (self.ws.zoom == crate::ZoomLevel::Code
                 && self.ws.code_view.is_none()
                 && !self.ws.code_empty)
@@ -167,8 +172,9 @@ impl ConcedeRoot {
                 scroll(&ws.code_view_scroll)
             )
         });
+        let place = if ws.run.is_some() { "run" } else { "checkout" };
         format!(
-            "{:?} {:?} project {selected:?} node {:?} layer {:?} changes open {} \
+            "{place} {:?} {:?} project {selected:?} node {:?} layer {:?} changes open {} \
              | map scroll {} | tree {} | code {code:?}",
             ws.view,
             ws.zoom,

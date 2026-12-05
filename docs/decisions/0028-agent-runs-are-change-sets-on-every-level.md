@@ -1,6 +1,6 @@
 # 0028. Agent runs are change sets on every level, not a side panel
 
-- Status: proposed
+- Status: accepted (user, 2026-12-05)
 - Date: 2026-12-05
 - Amends: ADR 0027 (the agent team's view). Builds on: ADR 0021 (live presence; the change
   set is the spine across levels; AI is not a sidecar), 0022 (two change layers, the

@@ -8,6 +8,7 @@
 # Usage: examples/snapshot.sh <repo> <out.png> ["<CONCEDE_SNAPSHOT tokens>"] [WxH]
 #   examples/snapshot.sh scratch/eshop /tmp/arch.png "select=Web" 1100x720
 # CONCEDE_SNAPSHOT_WAIT (seconds, default 3) waits for the background map read.
+# CONCEDE_SNAPSHOT_LOG=<file> keeps the app's stderr (the key log and "state" lines).
 
 set -euo pipefail
 
@@ -15,6 +16,7 @@ repo="$(realpath "$1")"
 out="$(realpath -m "$2")"
 tokens="${3:-}"
 window="${4:-1100x720}"
+log="$(realpath -m "${CONCEDE_SNAPSHOT_LOG:-/dev/null}")"
 w="${window%x*}"
 h="${window#*x}"
 
@@ -28,7 +30,7 @@ trap 'rm -f "$inner"' EXIT
 cat >"$inner" <<INNER
 #!/usr/bin/env bash
 export WAYLAND_DISPLAY=$socket
-CONCEDE_SNAPSHOT="$tokens" CONCEDE_WINDOW="$window" "$app" "$repo" >/dev/null 2>&1 &
+CONCEDE_SNAPSHOT="$tokens" CONCEDE_WINDOW="$window" "$app" "$repo" >/dev/null 2>"${log}" &
 sleep ${CONCEDE_SNAPSHOT_WAIT:-3}
 spectacle -f -b -n -o "$out" >/dev/null 2>&1
 kill %1

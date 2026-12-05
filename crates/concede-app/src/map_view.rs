@@ -168,8 +168,18 @@ pub(crate) fn load_map(root: &Path) -> MapState {
 /// waits on git: it's a handful of git calls, and on Windows each costs 100-200 ms just
 /// to start a process. Blocking: run on the background executor. `None` when git fails —
 /// that just means no heat.
-pub(crate) fn load_changes(root: &Path) -> Option<concede_core::BranchChanges> {
-    Concede::open(root).and_then(|c| c.branch_change_set()).ok()
+/// The change set: since the branch left the default branch, or since `since` (an agent
+/// run's start, ADR 0028).
+pub(crate) fn load_changes(
+    root: &Path,
+    since: Option<concede_core::BranchBase>,
+) -> Option<concede_core::BranchChanges> {
+    let concede = Concede::open(root).ok()?;
+    match since {
+        Some(base) => concede.change_set_since(base),
+        None => concede.branch_change_set(),
+    }
+    .ok()
 }
 
 /// Lines per file in a change set.

@@ -115,9 +115,38 @@ pub(crate) struct Workspace {
     pub(crate) tree: TreePanel,
     /// The Changes list's handle; `changes_scroll` is its inner handle, for offsets.
     pub(crate) changes_list_scroll: UniformListScrollHandle,
-    /// The newest agent run and its panel (ADR 0027).
-    pub(crate) team: crate::team_view::TeamWatch,
+    /// Tells workspaces apart, so a background read that lands after a switch is dropped
+    /// instead of applied to the wrong one (ADR 0028).
+    pub(crate) id: u64,
+    /// A Level 4 read queued by a key or click, started at the next render
+    /// (`code_level::start_code_load`).
+    pub(crate) pending_code: Option<crate::code_level::CodeRequest>,
+    /// A change set read is running.
+    pub(crate) changes_loading: bool,
+    /// When the current map read started, so the loading screen can cycle its lines.
+    pub(crate) loading_since: std::time::Instant,
+    /// Set when this workspace is an agent run's worktree (ADR 0028): read-only, measured
+    /// from the run's start.
+    pub(crate) run: Option<crate::run_view::RunView>,
+    /// A file to open at Level 4 once the map is read.
+    pub(crate) open_after_load: Option<concede_core::RepoPath>,
 }
+
+/// Swap the parked workspace `id` with `active`, which is parked in its place. `false`
+/// (nothing changed) when no parked workspace has that id.
+///
+/// Rust note: `std::mem::swap` exchanges the two values in place, so neither workspace is
+/// copied or dropped; each keeps its scroll handles and selection.
+pub(crate) fn swap_in(active: &mut Workspace, parked: &mut [Workspace], id: u64) -> bool {
+    let Some(other) = parked.iter_mut().find(|w| w.id == id) else {
+        return false;
+    };
+    std::mem::swap(active, other);
+    true
+}
+
+/// Each workspace's id; never reused within a run of the app.
+static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 impl Workspace {
     pub(crate) fn new(root: PathBuf, data: AppData) -> Self {
@@ -172,7 +201,12 @@ impl Workspace {
             changes_scroll,
             tree: TreePanel::new(),
             changes_list_scroll,
-            team: crate::team_view::TeamWatch::default(),
+            id: NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            pending_code: None,
+            changes_loading: false,
+            loading_since: std::time::Instant::now(),
+            run: None,
+            open_after_load: None,
         }
     }
 
@@ -221,5 +255,40 @@ impl Workspace {
             (Some(i), Some(arch)) => arch.structures.get(i),
             _ => Some(&loaded.code),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ws(root: &str) -> Workspace {
+        Workspace::new(PathBuf::from(root), crate::AppData::default())
+    }
+
+    #[test]
+    fn switching_swaps_workspaces_and_each_keeps_its_place() {
+        let mut active = ws("/checkout");
+        active.zoom = ZoomLevel::Structure;
+        let run = ws("/checkout/.concede/worktrees/r1");
+        let (home_id, run_id) = (active.id, run.id);
+        assert_ne!(home_id, run_id, "ids are unique");
+        let mut parked = vec![run];
+
+        assert!(!swap_in(&mut active, &mut parked, 999), "unknown id");
+        assert_eq!(active.id, home_id);
+
+        assert!(swap_in(&mut active, &mut parked, run_id));
+        assert_eq!(active.id, run_id);
+        assert_eq!(parked[0].id, home_id);
+        assert_eq!(
+            parked[0].zoom,
+            ZoomLevel::Structure,
+            "the checkout kept its level"
+        );
+
+        assert!(swap_in(&mut active, &mut parked, home_id));
+        assert_eq!(active.root, PathBuf::from("/checkout"));
+        assert_eq!(active.zoom, ZoomLevel::Structure);
     }
 }

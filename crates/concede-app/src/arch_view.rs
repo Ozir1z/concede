@@ -989,7 +989,6 @@ impl ConcedeRoot {
         let layer = self.ws.change_layer;
         // Agents of the newest run, as dots on the projects they read or changed (ADR 0027).
         let team_touches = self
-            .ws
             .team
             .run()
             .map(|run| crate::team_view::touches(run, arch))

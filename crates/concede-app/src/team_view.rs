@@ -7,7 +7,6 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
 use concede_core::{
@@ -60,6 +59,10 @@ pub(crate) struct TeamWatch {
     counted_at: Option<Instant>,
     /// The snapshot tokens for the panel were applied (they wait for the first run).
     snapshot_done: bool,
+    /// A one-line message in the panel (e.g. the run's worktree is gone).
+    pub(crate) notice: Option<String>,
+    /// The runs folder has been checked at least once.
+    pub(crate) polled: bool,
 }
 
 impl TeamWatch {
@@ -85,6 +88,7 @@ impl TeamWatch {
             self.expanded = None;
             self.counts.clear();
             self.counted_at = None;
+            self.notice = None;
         }
         self.tail = Some(tail);
         if self.is_live() && self.hidden_for.is_none() {
@@ -347,13 +351,38 @@ impl ConcedeRoot {
             .on_click(cx.listener(move |this, _: &gpui::ClickEvent, _, cx| {
                 // Only the file opens, not the agent's row around it.
                 cx.stop_propagation();
-                let (Some(path), Some(run)) = (path.clone(), this.ws.team.run()) else {
-                    return;
-                };
-                let run = Arc::new(run.clone());
-                this.open_run_file(path, run);
-                cx.notify();
+                if let Some(path) = path.clone() {
+                    // The file in the run's own workspace, on every level (ADR 0028).
+                    this.view_run(Some(path), cx);
+                }
             }))
+    }
+
+    /// "View on the map" for the run, or the way back while viewing it (ADR 0028).
+    fn view_run_button(&self, cx: &mut Context<Self>) -> AnyElement {
+        let label = if self.viewing_run() {
+            "← back to your checkout · o"
+        } else {
+            "View this run on the map · o"
+        };
+        div()
+            .id("team-view-run")
+            .mt_1()
+            .px_2()
+            .py_1()
+            .rounded_sm()
+            .border_1()
+            .border_color(rgb(DIVIDER))
+            .text_xs()
+            .text_color(rgb(TEXT))
+            .cursor_pointer()
+            .hover(|s| s.bg(rgb(ROW_HOVER)))
+            .on_click(cx.listener(|this, _: &gpui::ClickEvent, _, cx| {
+                cx.stop_propagation();
+                this.toggle_run_view(cx);
+            }))
+            .child(label)
+            .into_any_element()
     }
 
     /// An expanded agent: its task, numbers, report, files, refusals and newest steps.
@@ -375,7 +404,7 @@ impl ConcedeRoot {
                             .child(file_name(f))
                             .children(
                                 (kind == "agent-edited")
-                                    .then(|| count_label(self.ws.team.counts.get(f)))
+                                    .then(|| count_label(self.team.counts.get(f)))
                                     .flatten(),
                             )
                     }))
@@ -479,19 +508,19 @@ impl ConcedeRoot {
     }
 
     /// `agent=` and `runfile=` snapshot tokens, once the first run is read.
-    fn apply_team_snapshot(&mut self) {
-        if self.ws.team.snapshot_done {
+    fn apply_team_snapshot(&mut self, cx: &mut Context<Self>) {
+        if self.team.snapshot_done {
             return;
         }
-        self.ws.team.snapshot_done = true;
+        self.team.snapshot_done = true;
         let Some(snap) = crate::snapshot::Snapshot::from_env() else {
             return;
         };
-        if snap.agent.is_some() || snap.run_file.is_some() {
-            self.ws.team.shown = true;
+        if snap.agent.is_some() || snap.run_file.is_some() || snap.view_run {
+            self.team.shown = true;
         }
-        self.ws.team.expanded = snap.agent;
-        let Some(run) = self.ws.team.run().cloned() else {
+        self.team.expanded = snap.agent;
+        let Some(run) = self.team.run().cloned() else {
             return;
         };
         if let Some(n) = snap.run_file {
@@ -500,20 +529,26 @@ impl ConcedeRoot {
                 .get(n)
                 .and_then(|f| RepoPath::new(f.clone()).ok())
             {
-                Some(path) => self.open_run_file(path, Arc::new(run)),
+                Some(path) => self.view_run(Some(path), cx),
                 None => eprintln!("concede: snapshot: the run has no changed file {n}"),
             }
+        } else if snap.view_run {
+            self.view_run(None, cx);
         }
     }
 
     /// Watch `.concede/runs/` for as long as the window lives.
     pub(crate) fn start_team_watch(&mut self, cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| {
+            let mut first = true;
             loop {
-                cx.background_executor().timer(POLL).await;
+                // The first check right away, so a run shows as the window opens.
+                if !std::mem::take(&mut first) {
+                    cx.background_executor().timer(POLL).await;
+                }
                 let Ok((root, tail, count)) = this.update(cx, |this, _| {
-                    let team = &this.ws.team;
-                    (this.ws.root.clone(), team.tail.clone(), team.wants_counts())
+                    let team = &this.team;
+                    (this.home.clone(), team.tail.clone(), team.wants_counts())
                 }) else {
                     break; // the window closed
                 };
@@ -522,15 +557,15 @@ impl ConcedeRoot {
                     .spawn(async move { poll_and_count(&root, tail, count) })
                     .await;
                 let alive = this.update(cx, |this, cx| {
+                    this.team.polled = true;
                     if let Some((tail, counts)) = fresh {
-                        this.ws.team.update(tail);
+                        this.team.update(tail);
                         if let Some(counts) = counts {
-                            this.ws.team.set_counts(counts);
+                            this.team.set_counts(counts);
                         }
-                        this.apply_team_snapshot();
-                        this.refresh_run_code();
+                        this.apply_team_snapshot(cx);
                         cx.notify();
-                    } else if this.ws.team.shown {
+                    } else if this.team.shown {
                         // Ages ("12s ago") and the live dot change without new events.
                         cx.notify();
                     }
@@ -545,7 +580,7 @@ impl ConcedeRoot {
 
     /// The panel beside the map, when it is open.
     pub(crate) fn team_panel(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        if !self.ws.team.shown {
+        if !self.team.shown {
             return None;
         }
         let panel = div()
@@ -559,7 +594,7 @@ impl ConcedeRoot {
             .border_l_1()
             .border_color(rgb(DIVIDER))
             .text_sm();
-        let Some(tail) = &self.ws.team.tail else {
+        let Some(tail) = &self.team.tail else {
             return Some(
                 panel
                     .p_4()
@@ -575,7 +610,7 @@ impl ConcedeRoot {
             );
         };
         let run = &tail.run;
-        let live = self.ws.team.is_live();
+        let live = self.team.is_live();
         let (state, state_color) = if live {
             ("live", LIVE)
         } else if run.is_error {
@@ -637,7 +672,14 @@ impl ConcedeRoot {
                         Some(branch) => format!("{} · {branch}", h.team),
                         None => format!("{} · in the checkout", h.team),
                     })
-            }));
+            }))
+            .child(self.view_run_button(cx))
+            .children(
+                self.team
+                    .notice
+                    .clone()
+                    .map(|n| div().text_xs().text_color(rgb(FAILED)).child(n)),
+            );
 
         let rows = run.agents.iter().enumerate().map(|(i, agent)| {
             let depth = agent.depth(run);
@@ -667,7 +709,7 @@ impl ConcedeRoot {
                 agent.task.clone()
             };
             let color = agent_color(i);
-            let open = self.ws.team.expanded == Some(i);
+            let open = self.team.expanded == Some(i);
             div()
                 .id(("team-agent", i))
                 .flex()
@@ -681,7 +723,7 @@ impl ConcedeRoot {
                 .when(open, |d| d.bg(rgb(EXPANDED_BG)))
                 .when(!open, |d| d.hover(|s| s.bg(rgb(ROW_HOVER))))
                 .on_click(cx.listener(move |this, _: &gpui::ClickEvent, _, cx| {
-                    this.ws.team.toggle_agent(i);
+                    this.team.toggle_agent(i);
                     cx.notify();
                 }))
                 .child(
@@ -750,7 +792,7 @@ impl ConcedeRoot {
                                 div().size(px(7.0)).rounded_full().bg(rgb(agent_color(i)))
                             }))
                             .child(file_name(file))
-                            .children(count_label(self.ws.team.counts.get(file)))
+                            .children(count_label(self.team.counts.get(file)))
                     }))
                     .when(files.len() > 12, |d| {
                         d.child(

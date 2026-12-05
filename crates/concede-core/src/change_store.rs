@@ -127,6 +127,21 @@ pub trait ChangeStore {
         })
     }
 
+    /// Like [`branch_diff`](Self::branch_diff), but measured from `base` instead of where
+    /// the branch left the default branch: an agent run's work since the commit it started
+    /// from (ADR 0028), even when that was a feature branch.
+    fn diff_since(&self, base: BranchBase) -> Result<BranchDiff> {
+        let head = self.head()?;
+        let uncommitted = self.working_tree_changes(head.as_ref())?;
+        let changes = self.working_tree_changes(Some(&base.commit))?;
+        Ok(BranchDiff {
+            head,
+            base: Some(base),
+            changes,
+            uncommitted,
+        })
+    }
+
     /// Where the current branch split off the default branch, or `None` when HEAD *is* the
     /// default branch's tip (or behind it), no default branch is found, or the backend
     /// doesn't know branches. The default knows none.

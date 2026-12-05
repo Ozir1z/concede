@@ -761,6 +761,13 @@ impl RunPlace {
     }
 }
 
+/// The commit a run started from: recorded in its header, or for older runs where its
+/// branch split off the checkout at `root`. Blocking: runs git.
+pub fn run_base(root: &Path, run: &Run) -> Option<CommitId> {
+    let repo = GitCli::open(root).ok()?;
+    RunPlace::find(&repo, run).ok()?.base
+}
+
 /// Lines added and removed per file the run's agents changed, versus where the run
 /// started; files without changes left out. Cheap while the worktree exists (two git
 /// processes however many files), one process per file after. Blocking: runs git.
