@@ -4,8 +4,15 @@ This file is the **current** handoff prompt. It is updated at the end of every s
 committed, so after `git pull` on any machine you can paste everything below the line into
 Claude Code at the repo root and carry on. Older prompts in this folder are history.
 
-*Last updated: 2026-12-04. Done: editor step 1 (text buffer in core, ADR 0026). The user then
-asked for an **optional agent team** (ADR 0027, `plans/agent-team.md`): an orchestrator with
+*Last updated: 2026-12-05 (overnight run). Done: editor step 1 (ADR 0026), then the
+**optional agent team** (ADR 0027, `plans/agent-team.md`, user guide `docs/agent-team.md`):
+steps 0-3, i.e. `concede run "<task>"` with presets/custom roles, a model and count per role,
+a worktree + branch per run, a live view, a summary and replay. Tested live three times on a
+scratch repo. **Next: agent team step 4, the team in the app** (panel + agents' colours on the
+map), then editor step 2 (`plans/editor.md`; notes at the end of this file), then the
+grouped map's step 6. Overnight rule from the user: small decisions go the user-friendly way
+and are logged in the plan; big ones wait. Still open from 2026-12-03: is the `d` lines toggle
+worth keeping, and is "may be affected" too wide for `t`?**optional agent team** (ADR 0027, `plans/agent-team.md`): an orchestrator with
 sub-agents, roles/models/counts configurable, transparent instead of a black box. **Next: the
 agent team steps 0-4 in `plans/agent-team.md`** (overnight run: small decisions go the
 user-friendly way and are logged in the plan). Then editor step 2 (`plans/editor.md`: the
