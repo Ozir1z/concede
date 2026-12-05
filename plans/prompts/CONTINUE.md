@@ -16,8 +16,11 @@ for a short "rationale" instead of "your reasoning" (fixed the haiku safeguard e
 every sub-agent records its own decisions; runs now commit the decision files too.
 The user tried it (steps 1–4 of the guide) and asked to click through; done the same day
 (agent team step 5 in `plans/agent-team.md`): expandable agents and files that open the
-run's version at Level 4. **When the user comes back:** ask how the clickable panel feels.
-**Then next:
+run's version at Level 4. Then a step back against the vision (layered views, the agent as an overlay on all of
+them): the panel is a sidecar and a run isn't a change set yet. **ADR 0028 (proposed)** and
+`plans/run-overlay.md`: viewing a run = opening its worktree as a read-only workspace, agent
+colours on every level, the panel as legend. **Next: the user OKs ADR 0028 and the plan,
+then run-overlay step 1** (more than one workspace). After that:
 editor step 2** (`plans/editor.md`; design notes at the end of this file), then the grouped
 map's step 6 (Map / Plan / Code switch). Still open from 2026-12-03: is the `d` lines toggle
 worth keeping, and is "may be affected" too wide for `t`?
