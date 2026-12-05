@@ -33,6 +33,14 @@ concede run --replay .concede/runs/<id>.jsonl --pace 40      # watch a saved run
 indented under the agent that started them. At the end: a table per agent (model, status,
 tool calls, tokens, files changed), the cost per model, and where the changes are.
 
+## In the app
+
+Open the app on the repo (`cargo run -p concede-app -- <repo>`). While a run is going, a
+panel opens on the right with each agent, its model, what it is doing and what it changed;
+`w` shows or hides it (also for the last finished run). On Level 1 every project an agent
+touched gets a dot in that agent's colour: filled when it changed files there, a ring when
+it only read them. Start runs in a terminal; the app follows the newest one.
+
 ## Where the changes go
 
 Each run gets its own git worktree and branch, so your checkout is never touched. When the

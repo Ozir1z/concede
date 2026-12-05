@@ -1,6 +1,6 @@
 # Plan: the agent team proof of concept (ADR 0027)
 
-Status: **accepted 2026-12-04; steps 0-3 done, step 4 (app) next.** Chosen with the recommended answers: done now, before editor step 2;
+Status: **accepted 2026-12-04; steps 0-4 done 2026-12-05 (proof of concept complete).** Chosen with the recommended answers: done now, before editor step 2;
 Claude Code orchestrates (A); TOML config. The user asked for an overnight run: small
 decisions take the more user-friendly option and are logged below; big ones wait.
 
@@ -54,6 +54,23 @@ prompt = "Write and run tests for the change..."
   lead, ran coder → tester → docs in order with no refusals, committed the result on its
   branch, cost $0.013.
 
+- **Step 4 done**: the app watches `.concede/runs/` and shows the newest run in a panel
+  beside every map level (opens by itself while a run is live, `w` toggles), with dots in
+  each agent's colour on the Level 1 projects it changed (filled) or read (ring).
+  Screenshots checked: a finished eShopOnWeb run (`w`) and a run being written (auto-open).
+  Live runs on eShopOnWeb: a sonnet pair run went coder → reviewer → commit ($0.27).
+
+## Findings worth a decision later
+
+- **A haiku sub-agent on eShopOnWeb stopped twice with an API safeguard error**
+  (`reasoning_extraction`) before editing; sonnet didn't, and haiku didn't on a repo without
+  the decision-log `CLAUDE.md`. Suspect: our capture `CLAUDE.md` asks agents to record "your
+  reasoning". Worth rewording that text (`docs/capture.md`, `examples/try-it.sh`) and
+  re-testing with haiku; the run view already shows the failure plainly.
+- **Sub-agents don't get Concede's MCP tools** (their `tools` lists don't name them), so only
+  the lead can record decisions. Options: add `mcp__concede__*` to code roles' tools, or let
+  the lead record for the team (it offered to). Not decided.
+
 ## Small decisions (taken the user-friendly way, 2026-12-04/05)
 
 - **Runs work in a git worktree on a new branch by default** (`.concede/worktrees/<id>`,
@@ -81,6 +98,15 @@ prompt = "Write and run tests for the change..."
 - **Cost is shown per model** (exact, from Claude Code); per-agent cost isn't, because the
   stream's per-message usage is a partial snapshot. Per agent: tool calls, tokens, time.
 - **`--replay` doubles as step D's fake agent**: any saved run can be replayed, paced.
+- **The app watches runs instead of starting them** (it has no text input until editor
+  step 2): start in a terminal, watch in the app. Polls twice a second off the UI thread,
+  reading only new bytes.
+- **The saved stream starts with Concede's own header line** (`{"type":"concede"}`: task,
+  team, branch), so the app and replays show the full task.
+- **Agent colours match the CLI's** (lead light grey, then amber, blue, green, purple, orange).
+- **Concede's own MCP tools are allowed by default**; **a machine without a git identity**
+  gets the run committed as "Concede"; **`tempfile`** became an app dev-dependency (already
+  in core and the CLI).
 
 ## Known gaps
 

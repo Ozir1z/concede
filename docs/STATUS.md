@@ -247,8 +247,10 @@ you can get to work." Order:
     optional sub-agents (presets solo/pair/team or custom roles, model and count per role),
     Claude Code orchestrates, Concede shows the live tree. Steps 0-3 done 2026-12-05:
     `concede run "<task>"` (worktree + branch per run, live view, summary, `--dry-run`,
-    `--replay`, `--init`), tested live on a scratch repo. **Next: step 4, the team in the app;
-    then editor step 2; then the grouped map's step 6 (Map / Plan / Code switch).**
+    `--replay`, `--init`), tested live on a scratch repo. Step 4 done the same day: the app
+    follows the newest run (panel + agent-coloured dots on Level 1, `w`). Proof of concept
+    complete; guide in `docs/agent-team.md`. **Next: the user tries it; then editor step 2;
+    then the grouped map's step 6 (Map / Plan / Code switch).**
 - **D.** Run an agent from a node: in-context prompt → Claude Code headless → live heat and
   decision-log capture (live presence v1).
 - **LLM-structured repos (ADR 0023):** after the fake agent, a one-off headless run proposes

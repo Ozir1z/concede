@@ -4,8 +4,22 @@ This file is the **current** handoff prompt. It is updated at the end of every s
 committed, so after `git pull` on any machine you can paste everything below the line into
 Claude Code at the repo root and carry on. Older prompts in this folder are history.
 
-*Last updated: 2026-12-05 (overnight run). Done: editor step 1 (ADR 0026), then the
-**optional agent team** (ADR 0027, `plans/agent-team.md`, user guide `docs/agent-team.md`):
+*Last updated: 2026-12-05 (end of the overnight run). Done: editor step 1 (ADR 0026), and
+the **optional agent team proof of concept, complete** (ADR 0027, `plans/agent-team.md`,
+guide `docs/agent-team.md`): `concede run "<task>"` (presets/custom roles, model and count per
+role, worktree + branch per run, live view, summary, `--dry-run`, `--replay`, `--init`), and
+the app following the newest run (panel, agent-coloured dots on Level 1, `w`). Live-tested on
+`scratch/team-live` (tiny Python repo) and `scratch/eshop`.
+
+**When the user comes back:** they test the agent team first. Ask how it felt, and raise the
+two open findings in `plans/agent-team.md` ("Findings worth a decision later": haiku safeguard
+error with the decision-log CLAUDE.md; sub-agents lack Concede's MCP tools). **Then next:
+editor step 2** (`plans/editor.md`; design notes at the end of this file), then the grouped
+map's step 6 (Map / Plan / Code switch). Still open from 2026-12-03: is the `d` lines toggle
+worth keeping, and is "may be affected" too wide for `t`?
+
+Handoff habit (user, 2026-12-05): keep this file current after every step, so a cleared or
+summarized context can pick up from it alone.**optional agent team** (ADR 0027, `plans/agent-team.md`, user guide `docs/agent-team.md`):
 steps 0-3, i.e. `concede run "<task>"` with presets/custom roles, a model and count per role,
 a worktree + branch per run, a live view, a summary and replay. Tested live three times on a
 scratch repo. **Next: agent team step 4, the team in the app** (panel + agents' colours on the
