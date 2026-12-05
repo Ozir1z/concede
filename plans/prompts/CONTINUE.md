@@ -11,9 +11,10 @@ role, worktree + branch per run, live view, summary, `--dry-run`, `--replay`, `-
 the app following the newest run (panel, agent-coloured dots on Level 1, `w`). Live-tested on
 `scratch/team-live` (tiny Python repo) and `scratch/eshop`.
 
-**When the user comes back:** they test the agent team first. Ask how it felt, and raise the
-two open findings in `plans/agent-team.md` ("Findings worth a decision later": haiku safeguard
-error with the decision-log CLAUDE.md; sub-agents lack Concede's MCP tools). **Then next:
+The two open findings are resolved (2026-12-05, user's answers): the decision-log text asks
+for a short "rationale" instead of "your reasoning" (fixed the haiku safeguard error), and
+every sub-agent records its own decisions; runs now commit the decision files too.
+**When the user comes back:** ask how testing the agent team felt. **Then next:
 editor step 2** (`plans/editor.md`; design notes at the end of this file), then the grouped
 map's step 6 (Map / Plan / Code switch). Still open from 2026-12-03: is the `d` lines toggle
 worth keeping, and is "may be affected" too wide for `t`?

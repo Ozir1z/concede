@@ -13,7 +13,8 @@ use chrono::Local;
 use concede_core::agent_team::{STARTER_CONFIG, TEAM_CONFIG};
 use concede_core::{
     AgentRunner, AgentStatus, ChangeStore, ClaudeRunner, Concede, GitCli, ReplayRunner, RepoPath,
-    Run, RunEvent, RunHeader, RunPaths, Team, TeamFile, TeamOverrides, duplicate_memory, run_id,
+    Run, RunEvent, RunHeader, RunPaths, Team, TeamFile, TeamOverrides, duplicate_memory,
+    is_decision_log_file, run_id,
 };
 
 use crate::args::RunArgs;
@@ -122,6 +123,9 @@ pub fn run(concede: &Concede<GitCli>, args: RunArgs) -> Result<()> {
             .filter_map(|f| RepoPath::new(f).ok())
             .collect();
         let commit = GitCli::open(&paths.worktree).and_then(|git| {
+            // The decision log goes with the code it explains.
+            let mut written = written;
+            written.extend(git.untracked()?.into_iter().filter(is_decision_log_file));
             let commit = git.commit_changes(&message, &written)?;
             Ok((commit, git.untracked()?.len()))
         });

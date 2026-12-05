@@ -49,12 +49,12 @@ Run these from there, with the built concede on PATH:
   #    untrusted folder Claude Code ignores the project's allow rules, so pass
   #    the tools explicitly (the capture hook runs regardless):
   claude -p "Add an order cancellation feature: a Cancel() method on Order and \
-Cancel(order) on OrderService, with tests. Record your reasoning with record_decision." \
+Cancel(order) on OrderService, with tests. Record why with record_decision." \
     --allowedTools mcp__concede__record_decision mcp__concede__why
 
   # 2. See what hasn't been reviewed yet:
   concede inbox
 
-  # 3. See which decisions touched a file, with reasoning:
+  # 3. See which decisions touched a file, and why:
   concede why src/Order.cs
 EOF

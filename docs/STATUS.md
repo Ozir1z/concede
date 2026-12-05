@@ -249,7 +249,9 @@ you can get to work." Order:
     `concede run "<task>"` (worktree + branch per run, live view, summary, `--dry-run`,
     `--replay`, `--init`), tested live on a scratch repo. Step 4 done the same day: the app
     follows the newest run (panel + agent-coloured dots on Level 1, `w`). Proof of concept
-    complete; guide in `docs/agent-team.md`. **Next: the user tries it; then editor step 2;
+    complete; guide in `docs/agent-team.md`. 2026-12-05: sub-agents record their own
+    decisions, runs commit the decision files, and the decision-log text asks for a short
+    rationale (fixed a haiku safeguard error). **Next: the user tries it; then editor step 2;
     then the grouped map's step 6 (Map / Plan / Code switch).**
 - **D.** Run an agent from a node: in-context prompt → Claude Code headless → live heat and
   decision-log capture (live presence v1).

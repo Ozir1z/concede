@@ -21,6 +21,7 @@ use std::time::Duration;
 use serde_json::Value;
 
 use crate::agent_team::ClaudeCommand;
+use crate::model::RepoPath;
 
 /// The lead agent's id in [`Run::agents`]; sub-agents use the id of the call that started them.
 pub const LEAD: &str = "lead";
@@ -735,6 +736,15 @@ impl RunTail {
 
 /// Why a refused shell command might have been refused, for a hint: Claude Code checks every
 /// part of a chained command (`a; b`, `a && b`, `a | b`) against the rules on its own.
+/// Whether an untracked file is part of Concede's decision log (decisions, captures,
+/// reviews), which a run commits with the code even though no agent wrote it with a file
+/// tool: the MCP server and the capture hook write these.
+pub fn is_decision_log_file(path: &RepoPath) -> bool {
+    path.as_str().strip_prefix(".concede/").is_some_and(|rest| {
+        rest.ends_with(".json") && !rest.starts_with("runs/") && !rest.starts_with("worktrees/")
+    })
+}
+
 pub fn denial_hint(what: &str) -> Option<&'static str> {
     let command = what.strip_prefix("$ ")?;
     let chained = [";", "&&", "||", "|", "$(", "`"]
@@ -919,6 +929,17 @@ impl AgentProcess for Replay {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn decision_log_files_are_recognised() {
+        let is = |p: &str| super::is_decision_log_file(&RepoPath::new(p).expect("path"));
+        assert!(is(".concede/decisions/01M93X7BBYZXFES9WRRJ0AJQNJ.json"));
+        assert!(is(".concede/captures/01M93X75NARHF64VNEXZJV6GMW.json"));
+        assert!(!is(".concede/runs/x.jsonl"));
+        assert!(!is(".concede/capture-errors.log"));
+        assert!(!is("src/.concede/decisions/a.json"));
+        assert!(!is("bin/Debug/app.json"));
+    }
+
     use super::*;
 
     const PROBE: &str = include_str!("../tests/fixtures/claude-code/team-run.jsonl");

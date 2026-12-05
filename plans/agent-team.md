@@ -62,14 +62,20 @@ prompt = "Write and run tests for the change..."
 
 ## Findings worth a decision later
 
-- **A haiku sub-agent on eShopOnWeb stopped twice with an API safeguard error**
-  (`reasoning_extraction`) before editing; sonnet didn't, and haiku didn't on a repo without
-  the decision-log `CLAUDE.md`. Suspect: our capture `CLAUDE.md` asks agents to record "your
-  reasoning". Worth rewording that text (`docs/capture.md`, `examples/try-it.sh`) and
-  re-testing with haiku; the run view already shows the failure plainly.
-- **Sub-agents don't get Concede's MCP tools** (their `tools` lists don't name them), so only
-  the lead can record decisions. Options: add `mcp__concede__*` to code roles' tools, or let
-  the lead record for the team (it offered to). Not decided.
+Both resolved on 2026-12-05 after the user's answers:
+
+- **Haiku safeguard error (`reasoning_extraction`)**: the decision-log text asked agents for
+  "your reasoning". It now asks for "a short rationale (why this approach, in a sentence or
+  two)", and the MCP parameter is `rationale` (the old name `reasoning` is still accepted).
+  Two haiku pair runs on eShopOnWeb then went through cleanly ($0.013 each).
+- **Sub-agents record their own decisions** (user's choice): every sub-agent gets
+  `mcp__concede__record_decision` and `mcp__concede__why`, the role rules tell it to use
+  them, and the lead is told not to repeat them. Verified live: the coder called `why`
+  before editing and `record_decision` after.
+- Found on the way: the run left the decision files out of its commit (they're untracked
+  and no agent wrote them with a file tool). It now commits untracked `.concede/**/*.json`
+  too (`is_decision_log_file`). And `alternatives` may be plain strings: a model guessed
+  that shape once while Claude Code had deferred the tool's schema.
 
 ## Small decisions (taken the user-friendly way, 2026-12-04/05)
 

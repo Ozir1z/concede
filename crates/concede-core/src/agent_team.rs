@@ -20,6 +20,10 @@ const CODE_TOOLS: &[&str] = &["Read", "Grep", "Glob", "Edit", "Write", "Bash"];
 /// Tools for roles that only look: reviewing never edits.
 const READ_TOOLS: &[&str] = &["Read", "Grep", "Glob", "Bash"];
 const DOC_TOOLS: &[&str] = &["Read", "Grep", "Glob", "Edit", "Write"];
+/// Concede's decision-log tools. Every sub-agent gets them on top of its role's tools, so
+/// it records its own decisions instead of the lead retelling them (ADR 0027). In a repo
+/// without Concede's MCP server they simply don't exist and are ignored.
+const DECISION_TOOLS: &[&str] = &["mcp__concede__record_decision", "mcp__concede__why"];
 
 /// Shell commands every run may use without asking: builds, tests and read-only git, in
 /// the permission-rule syntax of Claude Code (`Bash(<prefix>:*)`). Anything else is denied
@@ -437,16 +441,29 @@ const ROLE_RULES: &str = "\n\nRules for this run: you work in a checkout made fo
     commits the result. Run each shell command on its own and plainly, e.g. `python3 -m \
     unittest -v`: don't add `; echo $?`, `&&` or pipes, since the exit status is reported to \
     you anyway and chained commands are refused. Builds, tests and read-only commands are \
-    allowed; if a command is refused, say so in your report instead of working around it.";
+    allowed; if a command is refused, say so in your report instead of working around it. If \
+    the record_decision tool is available, record your own changes with it as this \
+    repository's instructions describe; the lead won't record them for you.";
 
 /// One entry of Claude Code's `--agents` JSON.
 #[derive(Debug, Clone, Serialize)]
 struct AgentDef<'a> {
     description: &'a str,
     prompt: String,
-    tools: &'a [String],
+    tools: Vec<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     model: Option<&'a str>,
+}
+
+/// A role's tools plus the decision-log tools it doesn't list yet.
+fn with_decision_tools(tools: &[String]) -> Vec<&str> {
+    let mut all: Vec<&str> = tools.iter().map(String::as_str).collect();
+    for t in DECISION_TOOLS {
+        if !all.contains(t) {
+            all.push(t);
+        }
+    }
+    all
 }
 
 impl Team {
@@ -468,7 +485,7 @@ impl Team {
                     AgentDef {
                         description: &r.description,
                         prompt: format!("{}{ROLE_RULES}", r.prompt.trim_end()),
-                        tools: &r.tools,
+                        tools: with_decision_tools(&r.tools),
                         model: r.model.as_deref(),
                     },
                 )
@@ -522,6 +539,8 @@ impl Team {
              builds, tests and read-only commands are allowed, others are refused.\n\
              Don't commit, push or switch branches: Concede commits the result on this run's \
              branch.\n\
+             Sub-agents record their own decisions in the decision log; record only the \
+             decisions you make yourself, and don't repeat theirs.\n\
              End with a short summary: what changed, what each sub-agent did, and what is \
              still open.",
             self.max_agents
@@ -749,10 +768,17 @@ mod tests {
             serde_json::from_str(&team.agents_json().expect("json")).expect("valid");
         assert_eq!(json["docs"]["model"], "haiku");
         assert!(json["coder"].get("model").is_none(), "inherits when unset");
+        let tools: Vec<&str> = json["docs"]["tools"]
+            .as_array()
+            .expect("tools")
+            .iter()
+            .filter_map(|t| t.as_str())
+            .collect();
+        assert!(tools.contains(&"Edit"), "the role's own tools");
         assert!(
-            json["tester"]["tools"]
-                .as_array()
-                .is_some_and(|t| !t.is_empty())
+            tools.contains(&"mcp__concede__record_decision")
+                && tools.contains(&"mcp__concede__why"),
+            "every sub-agent can use the decision log: {tools:?}"
         );
         assert!(json["reviewer"].is_null());
         let prompt = json["tester"]["prompt"].as_str().expect("prompt");
@@ -760,6 +786,19 @@ mod tests {
         assert!(
             prompt.contains("Rules for this run"),
             "sub-agents get the rules too"
+        );
+    }
+
+    #[test]
+    fn decision_tools_are_not_listed_twice() {
+        let team =
+            resolve("[[agent]]\nname = 'a'\nprompt = 'p'\ntools = ['Read', 'mcp__concede__why']")
+                .expect("team");
+        let json: serde_json::Value =
+            serde_json::from_str(&team.agents_json().expect("json")).expect("valid");
+        assert_eq!(
+            json["a"]["tools"],
+            serde_json::json!(["Read", "mcp__concede__why", "mcp__concede__record_decision"])
         );
     }
 

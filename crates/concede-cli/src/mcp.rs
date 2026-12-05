@@ -29,7 +29,7 @@ const SESSION_ENV: &str = "CLAUDE_CODE_SESSION_ID";
 
 const INSTRUCTIONS: &str = "Concede keeps a decision log in this repository: why each change was made. \
 After each logical change (one intent, possibly several files), call record_decision with the task, \
-your reasoning, the files you changed and the alternatives you rejected. Before changing code you \
+why you chose this approach, the files you changed and the alternatives you rejected. Before changing code you \
 didn't write, call why on it to see earlier decisions. Edits are also captured automatically by a \
 hook, but only you can say why.";
 
@@ -51,6 +51,16 @@ pub struct AlternativeParam {
     pub rejected_because: String,
 }
 
+/// An alternative as an object, or as one plain sentence. Claude Code sometimes defers a
+/// tool's schema and the model's first guess is a list of strings: take it rather than
+/// fail the call.
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[serde(untagged)]
+pub enum AlternativeArg {
+    Full(AlternativeParam),
+    Plain(String),
+}
+
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct RecordDecisionParams {
     /// The task or user request this change served, in one sentence.
@@ -60,13 +70,15 @@ pub struct RecordDecisionParams {
     /// Changes sharing an intent are grouped into one story for review.
     #[serde(default)]
     pub intent: Option<String>,
-    /// Why you made this change this way: the reasoning a reviewer needs.
-    pub reasoning: String,
+    /// Why the change is made this way, in a sentence or two a reviewer can check
+    /// against the code. Not a transcript of your thinking.
+    #[serde(alias = "reasoning")]
+    pub rationale: String,
     /// The files this change touched.
     pub files: Vec<FileParam>,
     /// Approaches you considered and rejected.
     #[serde(default)]
-    pub alternatives: Vec<AlternativeParam>,
+    pub alternatives: Vec<AlternativeArg>,
     /// The rule or permission that allowed this action, if you were given one.
     #[serde(default)]
     pub allowed_by: Option<String>,
@@ -148,7 +160,7 @@ impl ConcedeServer {
         Ok(reply)
     }
 
-    /// Show the recorded decisions (task, reasoning, rejected alternatives, review status)
+    /// Show the recorded decisions (task, rationale, rejected alternatives, review status)
     /// behind a file or line range. Use it before changing code you didn't write.
     #[tool(name = "why")]
     async fn why(&self, Parameters(params): Parameters<WhyParams>) -> Result<String, String> {
@@ -206,13 +218,19 @@ impl ConcedeServer {
             }),
             task: params.task,
             intent: params.intent.filter(|i| !i.trim().is_empty()),
-            reasoning: params.reasoning,
+            reasoning: params.rationale,
             alternatives: params
                 .alternatives
                 .into_iter()
-                .map(|a| Alternative {
-                    option: a.option,
-                    rejected_because: a.rejected_because,
+                .map(|a| match a {
+                    AlternativeArg::Full(a) => Alternative {
+                        option: a.option,
+                        rejected_because: a.rejected_because,
+                    },
+                    AlternativeArg::Plain(option) => Alternative {
+                        option,
+                        rejected_because: String::new(),
+                    },
                 })
                 .collect(),
             allowed_by: params.allowed_by.filter(|a| !a.trim().is_empty()),
@@ -261,4 +279,29 @@ pub fn serve(concede: Concede) -> anyhow::Result<()> {
             .context("MCP server stopped unexpectedly")?;
         Ok(())
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rationale_is_read_under_its_old_name_too() {
+        let new: RecordDecisionParams =
+            serde_json::from_str(r#"{"task": "t", "rationale": "r", "files": []}"#).expect("new");
+        let old: RecordDecisionParams =
+            serde_json::from_str(r#"{"task": "t", "reasoning": "r", "files": []}"#).expect("old");
+        assert_eq!((new.rationale, old.rationale), ("r".into(), "r".into()));
+    }
+
+    #[test]
+    fn alternatives_can_be_plain_sentences() {
+        let p: RecordDecisionParams = serde_json::from_str(
+            r#"{"task": "t", "rationale": "r", "files": [], "alternatives": [
+                "Use string.Join", {"option": "A record", "rejected_because": "breaks EF"}]}"#,
+        )
+        .expect("mixed");
+        assert!(matches!(&p.alternatives[0], AlternativeArg::Plain(s) if s == "Use string.Join"));
+        assert!(matches!(&p.alternatives[1], AlternativeArg::Full(a) if a.option == "A record"));
+    }
 }

@@ -52,6 +52,10 @@ git merge concede/<id>            # keep them
 git worktree remove .concede/worktrees/<id> && git branch -D concede/<id>   # drop them
 ```
 
+If the repo keeps a Concede decision log (`docs/capture.md`), each sub-agent records its own
+decisions, and the commit includes them, so `concede why` on the run's branch shows who
+changed what and why.
+
 `--here` runs in your checkout instead (nothing is committed then). The run starts from your
 last commit, so commit or stash first if the agents need your uncommitted work.
 

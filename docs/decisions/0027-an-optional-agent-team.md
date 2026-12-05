@@ -38,6 +38,10 @@ message and tool call, with sub-agent messages linked to the call that started t
 7. **TOML for the config** (user agreed): hand-edited, comments allowed. Adds the `toml`
    crate, already in the lockfile through GPUI.
 
+8. **Each sub-agent records its own decisions** (user, 2026-12-05). Every sub-agent gets
+   Concede's `record_decision` and `why` tools on top of its role's tools, and a run commits
+   the decision files with the code. The lead records only what it decides itself.
+
 Small decisions made while building are listed in the plan with their reasons.
 
 ## Alternatives rejected
@@ -47,4 +51,6 @@ Small decisions made while building are listed in the plan with their reasons.
   runner trait.
 - **Always a team**: costs several times the tokens and is slower for small tasks.
 - **Hide the sub-agents and show only the result**: exactly the black box the user wants gone.
+- **The lead records decisions for the team**: the lead only sees the sub-agents' summaries,
+  so the rationale would be second-hand and attached to edits it didn't make.
 - **JSON config**: no new dependency, but clumsy to edit by hand and no comments.
