@@ -157,6 +157,8 @@ pub struct Run {
     pub stray_lines: usize,
     /// The most sub-agents that ran at the same time.
     pub peak_running: usize,
+    /// The last event was the lead's result (with nothing running, the run is over).
+    last_was_result: bool,
     /// Which agent made each tool call, by call id.
     tool_owner: HashMap<String, usize>,
     /// What each tool call was, by call id, to explain a refusal.
@@ -183,6 +185,7 @@ impl Run {
             model_costs: Vec::new(),
             stray_lines: 0,
             peak_running: 0,
+            last_was_result: false,
             tool_owner: HashMap::new(),
             tool_activity: HashMap::new(),
             peak_by_role: HashMap::new(),
@@ -214,6 +217,11 @@ impl Run {
             .iter()
             .filter(|a| a.status == AgentStatus::Running)
             .count()
+    }
+
+    /// The lead gave its final answer and no sub-agent is running.
+    pub fn finished(&self) -> bool {
+        self.last_was_result && self.running() == 0
     }
 
     /// Every file any agent changed, in first-touched order.
@@ -284,7 +292,11 @@ impl Run {
             return Vec::new();
         };
         let mut out = Vec::new();
-        match event.get("type").and_then(Value::as_str) {
+        let kind = event.get("type").and_then(Value::as_str);
+        if matches!(kind, Some("assistant" | "user" | "result")) {
+            self.last_was_result = kind == Some("result");
+        }
+        match kind {
             Some("system") => self.system(&event, &mut out),
             Some("assistant") => self.assistant(&event, &mut out),
             Some("user") => self.user(&event, &mut out),
@@ -608,6 +620,76 @@ impl RunPaths {
             }
         }
         Ok(())
+    }
+}
+
+/// The run saved most recently under `root`'s `.concede/runs/`, if any.
+pub fn latest_run(root: &Path) -> Option<PathBuf> {
+    let dir = root.join(crate::store::DATA_DIR).join("runs");
+    std::fs::read_dir(dir)
+        .ok()?
+        .filter_map(Result::ok)
+        .filter(|e| e.path().extension().is_some_and(|x| x == "jsonl"))
+        .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path())))
+        .max()
+        .map(|(_, path)| path)
+}
+
+/// Follows a saved run as it grows: each [`poll`](Self::poll) reads only what was added.
+#[derive(Debug, Clone)]
+pub struct RunTail {
+    pub path: PathBuf,
+    pub run: Run,
+    /// Bytes read so far.
+    offset: u64,
+    /// The start of a line whose end hasn't been written yet.
+    partial: String,
+    /// When the file last grew.
+    pub last_growth: Option<std::time::SystemTime>,
+}
+
+impl RunTail {
+    pub fn new(path: impl AsRef<Path>) -> Self {
+        Self {
+            path: path.as_ref().to_owned(),
+            run: Run::new(),
+            offset: 0,
+            partial: String::new(),
+            last_growth: None,
+        }
+    }
+
+    /// Read what was added since the last poll. True when the run changed.
+    pub fn poll(&mut self) -> std::io::Result<bool> {
+        use std::io::{Seek, SeekFrom};
+        let mut file = std::fs::File::open(&self.path)?;
+        let meta = file.metadata()?;
+        let len = meta.len();
+        if len < self.offset {
+            // Rewritten from the start: read it again.
+            *self = Self::new(&self.path);
+        }
+        if len == self.offset {
+            return Ok(false);
+        }
+        file.seek(SeekFrom::Start(self.offset))?;
+        let mut added = Vec::new();
+        // `by_ref` lends the file to `take` instead of giving it away.
+        file.by_ref()
+            .take(len - self.offset)
+            .read_to_end(&mut added)?;
+        self.offset = len;
+        self.last_growth = meta.modified().ok();
+        let text = format!("{}{}", self.partial, String::from_utf8_lossy(&added));
+        let (complete, rest) = match text.rfind('\n') {
+            Some(i) => (&text[..=i], &text[i + 1..]),
+            None => ("", text.as_str()),
+        };
+        for line in complete.lines() {
+            self.run.apply_line(line);
+        }
+        self.partial = rest.to_owned();
+        Ok(true)
     }
 }
 
@@ -1014,6 +1096,51 @@ mod tests {
             duplicate_memory(&wt, root).is_empty(),
             "not inside the repo"
         );
+    }
+
+    #[test]
+    fn a_run_is_finished_after_the_last_result_with_nothing_running() {
+        assert!(Run::from_stream(PROBE).finished());
+        let mut run = Run::new();
+        run.apply_line(r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"a1","name":"Agent","input":{"subagent_type":"coder"}}]}}"#);
+        run.apply_line(r#"{"type":"result","subtype":"success","result":"waiting"}"#);
+        assert!(!run.finished(), "the coder still runs");
+    }
+
+    #[test]
+    fn a_tail_reads_only_what_was_added_even_mid_line() {
+        let dir = tempfile::tempdir().expect("dir");
+        let path = dir.path().join("run.jsonl");
+        let lines: Vec<&str> = PROBE.lines().collect();
+        let first = format!("{}\n{}", lines[..10].join("\n"), &lines[10][..20]);
+        std::fs::write(&path, &first).expect("write");
+        let mut tail = RunTail::new(&path);
+        assert!(tail.poll().expect("poll"));
+        assert!(!tail.poll().expect("poll"), "nothing new");
+        let mut rest = lines[10][20..].to_owned();
+        rest.push('\n');
+        rest.push_str(&lines[11..].join("\n"));
+        rest.push('\n');
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .expect("open");
+        std::io::Write::write_all(&mut file, rest.as_bytes()).expect("append");
+        assert!(tail.poll().expect("poll"));
+        assert_eq!(tail.run, Run::from_stream(PROBE));
+    }
+
+    #[test]
+    fn the_latest_run_is_the_newest_file() {
+        let dir = tempfile::tempdir().expect("dir");
+        assert_eq!(latest_run(dir.path()), None);
+        let runs = dir.path().join(".concede/runs");
+        std::fs::create_dir_all(&runs).expect("mkdir");
+        std::fs::write(runs.join("a.jsonl"), "").expect("write");
+        std::thread::sleep(Duration::from_millis(20));
+        std::fs::write(runs.join("b.jsonl"), "").expect("write");
+        std::fs::write(runs.join(".gitignore"), "*").expect("write");
+        assert_eq!(latest_run(dir.path()), Some(runs.join("b.jsonl")));
     }
 
     #[test]

@@ -29,6 +29,7 @@ mod heat;
 mod levels;
 mod map_view;
 mod snapshot;
+mod team_view;
 mod tree_panel;
 mod workspace;
 
@@ -77,7 +78,8 @@ actions!(
         ToggleTree,
         ToggleTask,
         SwitchTreeFocus,
-        StepOut
+        StepOut,
+        ToggleTeam
     ]
 );
 
@@ -212,6 +214,8 @@ fn key_bindings(config: &KeyConfig) -> Vec<KeyBinding> {
         KeyBinding::new("ctrl-b", ToggleTree, CONTEXT),
         KeyBinding::new("cmd-b", ToggleTree, CONTEXT),
         KeyBinding::new("tab", SwitchTreeFocus, CONTEXT),
+        // The agent team's panel (ADR 0027).
+        KeyBinding::new("w", ToggleTeam, CONTEXT),
     ]);
 
     const CODE: Option<&str> = Some("ConcedeCode");
@@ -248,6 +252,7 @@ fn key_bindings(config: &KeyConfig) -> Vec<KeyBinding> {
             "tree_focus" => KeyBinding::new(key, SwitchTreeFocus, CONTEXT),
             "step_out" => KeyBinding::new(key, StepOut, CONTEXT),
             "dependency_lines" => KeyBinding::new(key, ToggleLines, CONTEXT),
+            "agents" => KeyBinding::new(key, ToggleTeam, CONTEXT),
             _ => continue,
         };
         binds.push(bind);
@@ -1503,8 +1508,19 @@ impl Render for ConcedeRoot {
             .flex_col()
             .flex_1()
             .min_h_0()
+            .min_w_0()
             .child(body)
-            .when(show_changes, |d| d.child(self.changes_overlay(cx)))
+            .when(show_changes, |d| d.child(self.changes_overlay(cx)));
+        // The agent team sits beside every map level (ADR 0027).
+        let team = (self.ws.view == View::Map && self.ws.code.is_none())
+            .then(|| self.team_panel(cx))
+            .flatten();
+        let body = div()
+            .flex()
+            .flex_1()
+            .min_h_0()
+            .child(body)
+            .children(team)
             .into_any_element();
 
         // In code mode the root advertises a different key context so the
@@ -1619,6 +1635,12 @@ impl Render for ConcedeRoot {
                     View::Stories => this.ws.focus_area = FocusArea::List,
                 }
                 cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &ToggleTeam, _window, cx| {
+                if this.ws.view == View::Map {
+                    this.ws.team.toggle();
+                    cx.notify();
+                }
             }))
             .on_action(cx.listener(|this, _: &ToggleTree, _window, cx| {
                 if this.ws.view == View::Map && !this.ws.changes_open {
@@ -2497,6 +2519,7 @@ fn main() {
             let view = cx.new(|cx| {
                 let mut view = ConcedeRoot::new(root, data, vim, cx);
                 view.start_map_load(cx);
+                view.start_team_watch(cx);
                 view
             });
             snapshot::press_keys(view.downgrade(), window, cx);

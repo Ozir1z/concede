@@ -115,6 +115,8 @@ pub(crate) struct Workspace {
     pub(crate) tree: TreePanel,
     /// The Changes list's handle; `changes_scroll` is its inner handle, for offsets.
     pub(crate) changes_list_scroll: UniformListScrollHandle,
+    /// The newest agent run and its panel (ADR 0027).
+    pub(crate) team: crate::team_view::TeamWatch,
 }
 
 impl Workspace {
@@ -170,6 +172,7 @@ impl Workspace {
             changes_scroll,
             tree: TreePanel::new(),
             changes_list_scroll,
+            team: crate::team_view::TeamWatch::default(),
         }
     }
 

@@ -294,24 +294,24 @@ impl ArchModel {
             .max_by_key(|&i| (self.into(i).count(), std::cmp::Reverse(i)))
     }
 
+    /// The box that owns a repo-relative file, if a project does.
+    pub(crate) fn node_of_path(&self, path: &str) -> Option<usize> {
+        let owner = self.components.owner_of(path)?;
+        let c = self
+            .components
+            .components
+            .iter()
+            .position(|c| c.id == owner.id)?;
+        self.nodes.iter().position(|n| n.members.contains(&c))
+    }
+
     /// The story lens over these boxes: how many of `files` each box owns, and which
     /// boxes depend (directly or through others) on a touched one: the ripple. Undeclared
     /// uses don't carry it; they are often just two types with one name.
     pub(crate) fn lens(&self, files: &[String]) -> Lens {
         let mut touched = vec![0u32; self.nodes.len()];
         for file in files {
-            let Some(owner) = self.components.owner_of(file) else {
-                continue;
-            };
-            let Some(c) = self
-                .components
-                .components
-                .iter()
-                .position(|c| c.id == owner.id)
-            else {
-                continue;
-            };
-            if let Some(n) = self.nodes.iter().position(|n| n.members.contains(&c)) {
+            if let Some(n) = self.node_of_path(file) {
                 touched[n] += 1;
             }
         }
@@ -987,6 +987,13 @@ impl ConcedeRoot {
         // all of it is unreviewed today, so it reads amber.
         let heat = lens.is_none().then(|| self.ws.heat()).flatten();
         let layer = self.ws.change_layer;
+        // Agents of the newest run, as dots on the projects they read or changed (ADR 0027).
+        let team_touches = self
+            .ws
+            .team
+            .run()
+            .map(|run| crate::team_view::touches(run, arch))
+            .unwrap_or_default();
         let boxes = arch.order.iter().enumerate().filter_map(|(pos, &index)| {
             let placed = rects[index]?;
             let is_selected = selected == Some(index);
@@ -1075,6 +1082,11 @@ impl ConcedeRoot {
                         .child(arch.labels[index].clone()),
                 )
                 .when(undeclared[index] > 0, |d| d.child(undeclared_dot()))
+                .children(
+                    team_touches
+                        .get(index)
+                        .and_then(|t| crate::team_view::touch_dots(t)),
+                )
                 .child(
                     div()
                         .flex_none()

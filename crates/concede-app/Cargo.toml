@@ -17,3 +17,6 @@ gpui_platform.workspace = true
 
 [lints]
 workspace = true
+
+[dev-dependencies]
+tempfile = "3.27.0"
