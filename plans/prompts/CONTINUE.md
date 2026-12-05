@@ -368,3 +368,31 @@ expanding the Tests box, Level 3 restyle to match Level 1, keyboard spatial navi
 - Record design decisions as ADRs. `cargo clippy` and `cargo fmt` before each commit.
 - **At the end of each step, update this file (`plans/prompts/CONTINUE.md`) and
   `docs/STATUS.md`, and commit them**, so the next session can always continue from here.
+
+## Editor step 2 design notes (2026-12-04, before the agent-team detour)
+
+Worked out while reading the code, not built yet:
+- Keep `uniform_list` for scrolling; build rows with `cx.processor(|this, range, window, cx| …)`
+  so rows read the `TextBuffer` in `CodeView` directly (no cloning the text per frame).
+- Each row: the gutter divs as today, plus a small custom `Element` that shapes its line
+  (`window.text_system().shape_line`), paints selection and caret, and records its bounds and
+  `ShapedLine` in a per-frame `Rc<RefCell<…>>` cache on `ConcedeRoot` for mouse hit-testing and
+  the IME's `bounds_for_range` / `character_index_for_point`.
+- `impl EntityInputHandler for ConcedeRoot` (in a new `editor.rs`), registered each frame from a
+  `canvas()` over the code area with `window.handle_input(&editor_focus, ElementInputHandler::new(bounds, cx.entity()), cx)`.
+  UTF-16 offsets over the whole text (lines joined by one `\n`): add per-line UTF-16 prefix sums
+  to `TextBuffer`, invalidated from the first edited line.
+- Tabs: shape a display string with tabs expanded to the indent width; map columns both ways
+  (pure helper in core, tested).
+- Rows keep `number` but take numbered rows' text from the buffer. Add a line-change journal to
+  `TextBuffer` (`take_line_changes() -> Vec<(first_line, old_count, new_count)>`) and apply it to
+  the rows so ghost rows and marks shift with edits until step 5 diffs properly. The buffer has
+  a trailing empty line for a final newline; `build_rows` (via `content.lines()`) doesn't: add it.
+- Contexts: while editing the root reports `ConcedeEditing` (no bindings), the code area
+  `track_focus(&editor_focus).key_context("Editor")` with editor actions (moves, select-moves,
+  word moves, backspace/delete, enter, tab, home/end, page up/down, Esc = stop editing).
+  Typed text arrives through the input handler. Enter (not in the tree) or a click starts
+  editing; clicking the tree stops it.
+- A change-set refresh must not reload over a modified buffer (skip it until step 4's per-file
+  unsaved store).
+- GPUI's `examples/input.rs` is Apache-2.0 (the gpui crate's LICENSE-APACHE); fine as an API reference.
