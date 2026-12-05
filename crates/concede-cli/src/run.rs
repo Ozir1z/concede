@@ -13,7 +13,7 @@ use chrono::Local;
 use concede_core::agent_team::{STARTER_CONFIG, TEAM_CONFIG};
 use concede_core::{
     AgentRunner, AgentStatus, ChangeStore, ClaudeRunner, Concede, GitCli, ReplayRunner, RepoPath,
-    Run, RunEvent, RunPaths, Team, TeamFile, TeamOverrides, duplicate_memory, run_id,
+    Run, RunEvent, RunHeader, RunPaths, Team, TeamFile, TeamOverrides, duplicate_memory, run_id,
 };
 
 use crate::args::RunArgs;
@@ -101,8 +101,11 @@ pub fn run(concede: &Concede<GitCli>, args: RunArgs) -> Result<()> {
             where_label(&root, &workdir, &paths, args.here)
         ))
     );
-    let save = File::create(&paths.stream)
+    let mut save = File::create(&paths.stream)
         .with_context(|| format!("can't write {}", paths.stream.display()))?;
+    let branch = (!args.here).then_some(paths.branch.as_str());
+    let header = RunHeader::new(task, &team.summary(), branch);
+    writeln!(save, "{}", header.to_line())?;
     let run = follow(&ClaudeRunner, &command, Some(save), &team, &style)?;
     // The run's branch is its own: commit what it left, so `git diff` and `git merge` work.
     let committed = if args.here {

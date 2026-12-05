@@ -110,6 +110,37 @@ impl AgentState {
     }
 }
 
+/// The line Concede writes first in a saved run, so a replay or the app knows the task.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct RunHeader {
+    /// Always `"concede"`: Claude Code's events never use it.
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub task: String,
+    /// The team's one-line summary.
+    pub team: String,
+    /// The run's branch, when it has its own worktree.
+    pub branch: Option<String>,
+}
+
+impl RunHeader {
+    pub const TYPE: &'static str = "concede";
+
+    pub fn new(task: &str, team: &str, branch: Option<&str>) -> Self {
+        Self {
+            kind: Self::TYPE.to_owned(),
+            task: task.to_owned(),
+            team: team.to_owned(),
+            branch: branch.map(str::to_owned),
+        }
+    }
+
+    /// The header as one stream line.
+    pub fn to_line(&self) -> String {
+        serde_json::to_string(self).unwrap_or_default()
+    }
+}
+
 /// A moment worth showing, in the order it happened. Agents are indices into [`Run::agents`].
 #[derive(Debug, Clone, PartialEq)]
 pub enum RunEvent {
@@ -145,6 +176,8 @@ pub struct ModelCost {
 pub struct Run {
     /// The run's directory, from `init`; file paths are made relative to it.
     pub cwd: Option<String>,
+    /// What Concede recorded when it started the run (the saved stream's first line).
+    pub header: Option<RunHeader>,
     pub session_id: Option<String>,
     /// Index 0 is the lead.
     pub agents: Vec<AgentState>,
@@ -177,6 +210,7 @@ impl Run {
     pub fn new() -> Self {
         Self {
             cwd: None,
+            header: None,
             session_id: None,
             agents: vec![AgentState::new(LEAD, None, LEAD, "")],
             result: None,
@@ -301,6 +335,9 @@ impl Run {
             Some("assistant") => self.assistant(&event, &mut out),
             Some("user") => self.user(&event, &mut out),
             Some("result") => self.result(&event, &mut out),
+            Some(RunHeader::TYPE) => {
+                self.header = serde_json::from_value(event.clone()).ok();
+            }
             _ => {}
         }
         out
@@ -403,7 +440,10 @@ impl Run {
         let Some(message) = event.get("message") else {
             return;
         };
-        if let Some(model) = message.get("model").and_then(Value::as_str) {
+        // Claude Code marks its own messages (errors, notices) with a `<synthetic>` model.
+        if let Some(model) = message.get("model").and_then(Value::as_str)
+            && !model.starts_with('<')
+        {
             self.agents[agent].model = Some(model.to_owned());
         }
         let Some(content) = message.get("content").and_then(Value::as_array) else {
@@ -1024,6 +1064,25 @@ mod tests {
             Path::new("/r/.concede/worktrees/20261204-1-x")
         );
         assert_eq!(paths.branch, "concede/20261204-1-x");
+    }
+
+    #[test]
+    fn the_header_line_carries_the_task() {
+        let header = RunHeader::new("Add is_even", "pair: coder, reviewer", Some("concede/x"));
+        let mut run = Run::new();
+        assert!(run.apply_line(&header.to_line()).is_empty());
+        assert_eq!(run.header, Some(header));
+        assert_eq!(run.agents.len(), 1);
+    }
+
+    #[test]
+    fn synthetic_messages_dont_replace_the_model() {
+        let mut run = Run::new();
+        run.apply_line(
+            r#"{"type":"assistant","message":{"model":"claude-haiku-5-5","content":[]}}"#,
+        );
+        run.apply_line(r#"{"type":"assistant","message":{"model":"<synthetic>","content":[{"type":"text","text":"API Error"}]}}"#);
+        assert_eq!(run.lead().model.as_deref(), Some("claude-haiku-5-5"));
     }
 
     #[test]

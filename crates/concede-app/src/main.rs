@@ -1428,9 +1428,9 @@ impl Render for ConcedeRoot {
             }
         } else if self.ws.view == View::Map && self.ws.zoom == ZoomLevel::Architecture {
             if self.vim {
-                "j/k project · l or double-click zoom in · ctrl-b files · s story lens · h up"
+                "j/k project · l or double-click zoom in · ctrl-b files · s story lens · w agents · h up"
             } else {
-                "j/k project · enter or double-click zoom in · ctrl-b files · s story lens · esc up"
+                "j/k project · enter or double-click zoom in · ctrl-b files · s story lens · w agents · esc up"
             }
         } else if self.ws.view == View::Map {
             if self.vim {

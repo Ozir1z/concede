@@ -254,7 +254,22 @@ impl ChangeStore for GitCli {
         if self.git_ok(["diff", "--cached", "--quiet"])?.is_some() {
             return Ok(None); // exit 0: nothing staged
         }
-        self.git(["commit", "-q", "-m", message])?;
+        // A machine without a git identity still gets the run committed, as Concede.
+        let has_identity = self.git_ok(["config", "user.email"])?.is_some();
+        if has_identity {
+            self.git(["commit", "-q", "-m", message])?;
+        } else {
+            self.git([
+                "-c",
+                "user.name=Concede",
+                "-c",
+                "user.email=concede@localhost",
+                "commit",
+                "-q",
+                "-m",
+                message,
+            ])?;
+        }
         self.head()
     }
 

@@ -48,6 +48,9 @@ pub const DEFAULT_ALLOW: &[&str] = &[
     "Bash(git diff:*)",
     "Bash(git log:*)",
     "Bash(ls:*)",
+    // Concede's own MCP tools (decision log), when the repo has them set up.
+    "mcp__concede__record_decision",
+    "mcp__concede__why",
 ];
 
 /// A team config that can't be used, with a message meant for the person who wrote it.
@@ -174,7 +177,7 @@ impl Role {
             prompt: "You are the coder. Make the smallest correct change that does what you \
                      were asked, in the style of the surrounding code. Build it if the project \
                      has a build. Don't write tests unless asked. End with the files you \
-                     changed and anything you were unsure of."
+                     changed and any open questions."
                 .into(),
         }
     }

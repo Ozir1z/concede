@@ -260,11 +260,22 @@ impl ConcedeRoot {
                     .child(div().text_xs().text_color(rgb(FAINT)).child(age)),
             )
             .child(
+                div().text_color(rgb(MUTED)).child(
+                    run.header
+                        .as_ref()
+                        .map_or_else(|| run_title(&tail.path), |h| h.task.clone()),
+                ),
+            )
+            .children(run.header.as_ref().map(|h| {
                 div()
-                    .text_color(rgb(MUTED))
+                    .text_xs()
+                    .text_color(rgb(FAINT))
                     .truncate()
-                    .child(run_title(&tail.path)),
-            );
+                    .child(match &h.branch {
+                        Some(branch) => format!("{} · {branch}", h.team),
+                        None => format!("{} · in the checkout", h.team),
+                    })
+            }));
 
         let rows = run.agents.iter().enumerate().map(|(i, agent)| {
             let depth = agent.depth(run);
