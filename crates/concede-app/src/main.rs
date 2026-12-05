@@ -1099,6 +1099,16 @@ impl ConcedeRoot {
         let Some(changes) = self.ws.pending_changes.take() else {
             return;
         };
+        // In a run's workspace, a focused agent narrows the heat to its own files (ADR 0028).
+        let changes = if self.ws.run.is_some() {
+            self.ws.changes_all = Some(changes.clone());
+            match self.team.focus_files() {
+                Some(files) => changes.only_files(&files),
+                None => changes,
+            }
+        } else {
+            changes
+        };
         let components = loaded.arch.as_ref().map(|a| &a.components);
         let heat = map_view::change_heat(changes, components);
         loaded.tree_marks = tree_panel::tree_marks(&loaded.tree, &heat);
@@ -1117,6 +1127,16 @@ impl ConcedeRoot {
             if snap.changes {
                 self.toggle_changes();
             }
+        }
+    }
+
+    /// The focused agent changed: narrow or widen a run workspace's heat to match.
+    pub(crate) fn agent_focus_changed(&mut self) {
+        if self.ws.run.is_some()
+            && let Some(all) = self.ws.changes_all.clone()
+        {
+            self.ws.pending_changes = Some(all);
+            self.project_heat();
         }
     }
 

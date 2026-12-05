@@ -80,6 +80,18 @@ pub struct BranchChanges {
     pub diffs: Arc<BranchDiffs>,
 }
 
+impl BranchChanges {
+    /// Both layers narrowed to `files`; the diffs stay whole (Level 4 still shows a file's
+    /// full diff).
+    pub fn only_files(&self, files: &[String]) -> Self {
+        Self {
+            changes: self.changes.only_files(files),
+            uncommitted: self.uncommitted.only_files(files),
+            ..self.clone()
+        }
+    }
+}
+
 /// A branch's hunks by file, as of one moment.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BranchDiffs {
@@ -162,6 +174,18 @@ fn overlap_len(a: LineRange, b: LineRange) -> u32 {
 }
 
 impl ChangeSet {
+    /// Only the spans in `files`: one agent's share of a run (ADR 0028).
+    pub fn only_files(&self, files: &[String]) -> Self {
+        Self {
+            spans: self
+                .spans
+                .iter()
+                .filter(|s| files.iter().any(|f| f == s.path.as_str()))
+                .cloned()
+                .collect(),
+        }
+    }
+
     /// Changed files' hunks as unreviewed, story-less spans.
     pub(crate) fn from_diffs(files: &[(RepoPath, Vec<DiffHunk>)]) -> Self {
         let spans = files
@@ -301,6 +325,21 @@ namespace Shop
     }
 }
 ";
+
+    #[test]
+    fn a_change_set_narrows_to_some_files() {
+        let set = ChangeSet {
+            spans: vec![
+                span("a.py", 1, 2, false),
+                span("b.py", 3, 3, false),
+                span("a.py", 9, 9, false),
+            ],
+        };
+        let only_a = set.only_files(&["a.py".to_owned()]);
+        assert_eq!(only_a.spans.len(), 2);
+        assert!(only_a.spans.iter().all(|s| s.path.as_str() == "a.py"));
+        assert!(set.only_files(&[]).spans.is_empty());
+    }
 
     #[test]
     fn diffs_go_stale_when_a_file_is_modified_resized_or_removed() {

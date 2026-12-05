@@ -991,7 +991,7 @@ impl ConcedeRoot {
         let team_touches = self
             .team
             .run()
-            .map(|run| crate::team_view::touches(run, arch))
+            .map(|run| crate::team_view::touches(run, arch, self.team.focus()))
             .unwrap_or_default();
         let boxes = arch.order.iter().enumerate().filter_map(|(pos, &index)| {
             let placed = rects[index]?;

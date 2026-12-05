@@ -49,7 +49,10 @@ the app switches to the run's worktree, read-only, with what the run changed lit
 way your own changes would be: on the map, in "show only changed", the Changes list (`g`)
 and the code view. A bar on top names the run; `o` again (or a click on the bar) brings
 you back to your checkout, where you left it. Clicking a file in the panel opens it in the
-run's workspace. A run whose worktree was removed can't be viewed: if it was merged, its
+run's workspace. Each agent has a colour: its dots mark the projects (Level 1) and types
+(Level 3) it changed (filled) or only read (ring), and the files in the Changes list. Click
+an agent to focus it: the map then shows only that agent's work. In the code view, a file
+one agent changed has its change marks in that agent's colour. A run whose worktree was removed can't be viewed: if it was merged, its
 changes are in your checkout; if dropped, they're gone.
 
 ## Where the changes go

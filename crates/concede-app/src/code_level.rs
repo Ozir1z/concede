@@ -313,10 +313,15 @@ pub(crate) fn node_request(
 }
 
 /// One row: line number, change gutter, text.
-fn code_row(row: &CodeRow) -> AnyElement {
+/// `agent_mark` colours the added lines' gutter: the agent that changed the file, in an
+/// agent run's workspace (ADR 0028).
+fn code_row(row: &CodeRow, agent_mark: Option<u32>) -> AnyElement {
     let (mark, bg) = match row.change {
-        RowChange::Added { live: true } => (Some(ADDED_MARK), Some(ADDED_BG)),
-        RowChange::Added { live: false } => (Some(COMMITTED_MARK), Some(COMMITTED_BG)),
+        RowChange::Added { live: true } => (Some(agent_mark.unwrap_or(ADDED_MARK)), Some(ADDED_BG)),
+        RowChange::Added { live: false } => (
+            Some(agent_mark.unwrap_or(COMMITTED_MARK)),
+            Some(COMMITTED_BG),
+        ),
         RowChange::Removed => (Some(REMOVED_MARK), Some(REMOVED_BG)),
         RowChange::None => (None, None),
     };
@@ -648,8 +653,30 @@ impl ConcedeRoot {
         }
         // Only the rows in view are built, so a long file costs no more than a short one.
         let rows = view.rows.clone();
+        // In a run's workspace, a file one agent changed carries that agent's colour.
+        let by = self.ws.run.as_ref().and_then(|_| {
+            let edited: Vec<usize> = self
+                .team
+                .agents_on([view.path.as_str()])
+                .into_iter()
+                .filter(|&(_, edited)| edited)
+                .map(|(i, _)| i)
+                .collect();
+            let run = self.team.run()?;
+            match edited.as_slice() {
+                [one] => Some((
+                    crate::team_view::agent_color(*one),
+                    run.agents[*one].role.clone(),
+                )),
+                _ => None,
+            }
+        });
+        let agent_mark = by.as_ref().map(|(color, _)| *color);
         let code = uniform_list("code-view", rows.len(), move |range, _window, _cx| {
-            rows[range].iter().map(code_row).collect()
+            rows[range]
+                .iter()
+                .map(|r| code_row(r, agent_mark))
+                .collect()
         })
         .with_width_from_item(Some(view.longest))
         .with_horizontal_sizing_behavior(ListHorizontalSizingBehavior::Unconstrained)
@@ -712,6 +739,9 @@ impl ConcedeRoot {
                     .text_sm()
                     .child(div().text_color(rgb(TEXT)).child(view.title.clone()))
                     .child(div().text_color(rgb(FAINT)).child(location))
+                    .children(by.map(|(color, role)| {
+                        div().text_color(rgb(color)).child(format!("by {role}"))
+                    }))
                     .child(div().flex_1())
                     .child(div().text_color(rgb(ADDED_MARK)).child(change_note))
                     .child(

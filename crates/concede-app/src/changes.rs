@@ -83,6 +83,7 @@ fn count(n: usize) -> String {
 /// One row, drawn. `n` is its position in the list.
 fn change_row(
     heat: &ChangeHeat,
+    team: &crate::team_view::TeamWatch,
     n: usize,
     row: Row,
     selected_file: Option<usize>,
@@ -159,6 +160,14 @@ fn change_row(
                         .text_color(rgb(FAINT))
                         .child(dir),
                 )
+                // Which agents of the newest run changed it, in their colours (ADR 0028).
+                .children(crate::team_view::touch_dots(
+                    &team
+                        .agents_on([f.path.as_str()])
+                        .into_iter()
+                        .filter(|&(_, edited)| edited)
+                        .collect::<Vec<_>>(),
+                ))
                 .child(
                     div()
                         .flex_none()
@@ -299,9 +308,12 @@ impl ConcedeRoot {
                     };
                     let mut rows = rows(heat, this.ws.change_layer);
                     let end = range.end.min(rows.len());
+                    let team = &this.team;
                     rows.drain(range.start.min(end)..end)
                         .enumerate()
-                        .map(|(i, row)| change_row(heat, range.start + i, row, selected_file, cx))
+                        .map(|(i, row)| {
+                            change_row(heat, team, range.start + i, row, selected_file, cx)
+                        })
                         .collect()
                 }),
             )

@@ -19,9 +19,10 @@ The user tried it (steps 1–4 of the guide) and asked to click through; done th
 run's version at Level 4. Then a step back against the vision (layered views, the agent as an overlay on all of
 them): the panel is a sidecar and a run isn't a change set yet. **ADR 0028 (proposed)** and
 `plans/run-overlay.md`: viewing a run = opening its worktree as a read-only workspace, agent
-colours on every level, the panel as legend. Accepted; **steps 1-2 done** (several
-workspaces; `o` views the newest run on every level, read-only, bar on top). **Next:
-run-overlay step 3** (agent colours on every level, filter by agent), then 4-6. After that:
+colours on every level, the panel as legend. Accepted; **steps 1-3 done** (several
+workspaces; `o` views the newest run on every level, read-only, bar on top; agent colours
+on Levels 1/3/4 and the Changes list; the expanded agent focuses the map). **Next:
+run-overlay step 4** (live refresh of a viewed run), then 5-6. After that:
 editor step 2** (`plans/editor.md`; design notes at the end of this file), then the grouped
 map's step 6 (Map / Plan / Code switch). Still open from 2026-12-03: is the `d` lines toggle
 worth keeping, and is "may be affected" too wide for `t`?

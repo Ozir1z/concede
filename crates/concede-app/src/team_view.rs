@@ -107,6 +107,42 @@ impl TeamWatch {
         self.counted_at = Some(Instant::now());
     }
 
+    /// The agent the map is narrowed to: the one whose details are open (ADR 0028).
+    pub(crate) fn focus(&self) -> Option<usize> {
+        self.expanded
+    }
+
+    /// The agents of the newest run that touched any of `paths`, as (agent, changed rather
+    /// than only read); only the focused agent while one is.
+    pub(crate) fn agents_on<'a>(
+        &self,
+        paths: impl IntoIterator<Item = &'a str>,
+    ) -> Vec<(usize, bool)> {
+        let Some(run) = self.run() else {
+            return Vec::new();
+        };
+        let paths: Vec<&str> = paths.into_iter().collect();
+        let mut out = Vec::new();
+        for (i, agent) in run.agents.iter().enumerate() {
+            if self.focus().is_some_and(|f| f != i) {
+                continue;
+            }
+            let has = |list: &[String]| list.iter().any(|f| paths.contains(&f.as_str()));
+            if has(&agent.edited) {
+                out.push((i, true));
+            } else if has(&agent.read) {
+                out.push((i, false));
+            }
+        }
+        out
+    }
+
+    /// The files the focused agent changed, while one is focused.
+    pub(crate) fn focus_files(&self) -> Option<Vec<String>> {
+        let agent = self.run()?.agents.get(self.focus()?)?;
+        Some(agent.edited.clone())
+    }
+
     /// A click on an agent: open its details, or close them when they're open.
     pub(crate) fn toggle_agent(&mut self, agent: usize) {
         self.expanded = (self.expanded != Some(agent)).then_some(agent);
@@ -169,9 +205,17 @@ fn count_label(counts: Option<&(u32, u32)>) -> Option<AnyElement> {
 }
 
 /// Per box, the agents that touched it: (agent index, changed rather than only read).
-pub(crate) fn touches(run: &Run, arch: &ArchModel) -> Vec<Vec<(usize, bool)>> {
+/// Only `focus` when set.
+pub(crate) fn touches(
+    run: &Run,
+    arch: &ArchModel,
+    focus: Option<usize>,
+) -> Vec<Vec<(usize, bool)>> {
     let mut out: Vec<Vec<(usize, bool)>> = vec![Vec::new(); arch.nodes.len()];
     for (i, agent) in run.agents.iter().enumerate() {
+        if focus.is_some_and(|f| f != i) {
+            continue;
+        }
         let files = agent.edited.iter().map(|f| (f, true));
         let reads = agent.read.iter().map(|f| (f, false));
         for (file, edited) in files.chain(reads) {
@@ -520,6 +564,7 @@ impl ConcedeRoot {
             self.team.shown = true;
         }
         self.team.expanded = snap.agent;
+        self.agent_focus_changed();
         let Some(run) = self.team.run().cloned() else {
             return;
         };
@@ -724,6 +769,7 @@ impl ConcedeRoot {
                 .when(!open, |d| d.hover(|s| s.bg(rgb(ROW_HOVER))))
                 .on_click(cx.listener(move |this, _: &gpui::ClickEvent, _, cx| {
                     this.team.toggle_agent(i);
+                    this.agent_focus_changed();
                     cx.notify();
                 }))
                 .child(

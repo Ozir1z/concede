@@ -46,6 +46,15 @@ the panel as legend and remote. Builds on the agent team proof of concept
   waited 0.5 s before its first check. Snapshot: `viewrun`, `runfile=<n>`,
   `CONCEDE_SNAPSHOT_LOG`, and the state line says `checkout` or `run`.
   Noticed: the run's own decision and capture files count as changed files ("3 files").
+- **Step 3 done** (2026-12-05): the expanded agent is the focus. Agent dots (filled =
+  changed, ring = read) on Level 1 boxes, Level 3 type cards and Changes list rows, in
+  every workspace; with an agent focused only its dots show, and in a run's workspace the
+  heat, "show only changed", Changes list and footer narrow to its files
+  (`BranchChanges::only_files`; the whole set is kept in `Workspace::changes_all`, so no git
+  on focus). Level 4 in a run's workspace: a file one agent changed has its gutter in that
+  agent's colour and "by <role>" in the footer. Checked on an eShopOnWeb haiku team run
+  (coder → Basket.cs, tester → a new test file; $0.02).
+  Noticed: Level 3 still shows no change heat of its own (only the agent dots).
 
 Later, separate plans: capture hooks as a second live source (hand-started Claude Code
 sessions show too), the ripple along edges, Level 0 lanes for runs, line-level attribution.

@@ -130,6 +130,9 @@ pub(crate) struct Workspace {
     pub(crate) run: Option<crate::run_view::RunView>,
     /// A file to open at Level 4 once the map is read.
     pub(crate) open_after_load: Option<concede_core::RepoPath>,
+    /// A run workspace's whole change set, kept so focusing an agent can narrow the heat
+    /// and widen it again without reading git.
+    pub(crate) changes_all: Option<concede_core::BranchChanges>,
 }
 
 /// Swap the parked workspace `id` with `active`, which is parked in its place. `false`
@@ -207,6 +210,7 @@ impl Workspace {
             loading_since: std::time::Instant::now(),
             run: None,
             open_after_load: None,
+            changes_all: None,
         }
     }
 

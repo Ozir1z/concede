@@ -652,6 +652,12 @@ impl ConcedeRoot {
                     .text_color(rgb(TEXT))
                     .child(node.name.clone()),
             )
+            // The agents of the newest run that touched this type's files (ADR 0028).
+            .children(crate::team_view::touch_dots(
+                &self
+                    .team
+                    .agents_on(node.locations.iter().map(|l| l.path.as_str())),
+            ))
             .when(node.locations.len() > 1, |d| {
                 d.child(
                     div()
