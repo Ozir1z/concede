@@ -609,6 +609,7 @@ impl ConcedeRoot {
                             this.team.set_counts(counts);
                         }
                         this.apply_team_snapshot(cx);
+                        this.follow_live_run(cx);
                         cx.notify();
                     } else if this.team.shown {
                         // Ages ("12s ago") and the live dot change without new events.

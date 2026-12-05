@@ -254,7 +254,7 @@ you can get to work." Order:
     rationale (fixed a haiku safeguard error). Clickable panel the same day: expand an
     agent (task, files with +/−, refusals, report, steps); click a file to open the run's
     version with its diff at Level 4 (worktree, or branch once removed). Then ADR 0028
-    (runs are change sets on every level, `plans/run-overlay.md`): steps 1-3 done, `o` views
+    (runs are change sets on every level, `plans/run-overlay.md`): steps 1-4 done, `o` views
     the newest run as a read-only workspace with every level showing its work, agent
     colours on Levels 1/3/4 and the Changes list, click an agent to focus the map on it. **Next: the user tries it; then editor step 2;
     then the grouped map's step 6 (Map / Plan / Code switch).**

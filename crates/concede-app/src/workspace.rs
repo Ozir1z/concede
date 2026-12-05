@@ -133,6 +133,8 @@ pub(crate) struct Workspace {
     /// A run workspace's whole change set, kept so focusing an agent can narrow the heat
     /// and widen it again without reading git.
     pub(crate) changes_all: Option<concede_core::BranchChanges>,
+    /// When a live run's change set was last asked for again (`run_view::follow_live_run`).
+    pub(crate) refreshed_at: Option<std::time::Instant>,
 }
 
 /// Swap the parked workspace `id` with `active`, which is parked in its place. `false`
@@ -211,6 +213,7 @@ impl Workspace {
             run: None,
             open_after_load: None,
             changes_all: None,
+            refreshed_at: None,
         }
     }
 

@@ -5,12 +5,16 @@
 //! work it is; `o` (or a click on the bar) goes back to your checkout, where you left it.
 
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use concede_core::{BranchBase, CommitId, RepoPath, Run};
 use gpui::{AnyElement, Context, div, prelude::*, rgb};
 
 use crate::workspace::Workspace;
 use crate::{ConcedeRoot, DIVIDER, FAINT, TEXT, load_app};
+
+/// A live run's change set is read again at most this often while it's on screen.
+const LIVE_REFRESH: Duration = Duration::from_secs(2);
 
 /// The bar's colours: the change amber on a dark warm ground, like the run's own heat.
 const BAR_BG: u32 = 0x2a2620;
@@ -141,6 +145,26 @@ impl ConcedeRoot {
             self.open_file(file);
         } else {
             self.ws.open_after_load = Some(file);
+        }
+    }
+
+    /// New events from the newest run: if it's the run on screen, read its change set
+    /// again so the footprint grows as the agents edit. At most every [`LIVE_REFRESH`],
+    /// and once more when the run has finished; the read runs off the UI thread.
+    pub(crate) fn follow_live_run(&mut self, cx: &mut Context<Self>) {
+        let Some(run) = self.team.run() else { return };
+        let ours =
+            self.ws.run.is_some() && run_dir(run).is_some_and(|d| same_dir(&d, &self.ws.root));
+        if !ours || self.ws.changes_loading {
+            return;
+        }
+        let due = self
+            .ws
+            .refreshed_at
+            .is_none_or(|t| t.elapsed() >= LIVE_REFRESH);
+        if due || run.finished() {
+            self.ws.refreshed_at = Some(Instant::now());
+            self.start_changes_load(cx);
         }
     }
 

@@ -55,6 +55,14 @@ the panel as legend and remote. Builds on the agent team proof of concept
   agent's colour and "by <role>" in the footer. Checked on an eShopOnWeb haiku team run
   (coder → Basket.cs, tester → a new test file; $0.02).
   Noticed: Level 3 still shows no change heat of its own (only the agent dots).
+- **Step 4 done** (2026-12-05): while the newest run is the workspace on screen, new
+  events re-read its change set (at most every 2 s, and once when it finishes;
+  `run_view::follow_live_run`), keeping the reader's place. Checked live on eShopOnWeb: the
+  app opened before any edit, and ApplicationCore and the tests lit up as the coder worked.
+  Gaps: the map (Level 3 types, the tree) isn't re-read, so files an agent creates show in
+  the Changes list but not as new types until the run is viewed again; Concede's commit
+  after the run doesn't grow the stream, so the last refresh can still call the work
+  "uncommitted".
 
 Later, separate plans: capture hooks as a second live source (hand-started Claude Code
 sessions show too), the ripple along edges, Level 0 lanes for runs, line-level attribution.
