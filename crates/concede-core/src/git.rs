@@ -218,6 +218,24 @@ impl ChangeStore for GitCli {
         &self.root
     }
 
+    fn has_uncommitted_changes(&self) -> Result<bool> {
+        let status = self.git(["status", "--porcelain", "--untracked-files=no"])?;
+        Ok(!status.trim().is_empty())
+    }
+
+    fn add_worktree(&self, path: &Path, branch: &str) -> Result<()> {
+        let path = path.as_os_str();
+        self.git([
+            OsStr::new("worktree"),
+            OsStr::new("add"),
+            OsStr::new("--quiet"),
+            OsStr::new("-b"),
+            OsStr::new(branch),
+            path,
+        ])?;
+        Ok(())
+    }
+
     fn head(&self) -> Result<Option<CommitId>> {
         self.git_ok(["rev-parse", "--verify", "--quiet", "HEAD^{commit}"])?
             .map(|id| parse_object_id(&id))
@@ -690,6 +708,32 @@ pub(crate) mod tests {
 
     fn p(path: &str) -> RepoPath {
         RepoPath::new(path).unwrap()
+    }
+
+    #[test]
+    fn uncommitted_changes_ignore_untracked_files() {
+        let repo = TestRepo::new();
+        repo.write("a.txt", "a\n");
+        repo.commit_all("base");
+        let git = repo.store();
+        assert!(!git.has_uncommitted_changes().unwrap());
+        repo.write("new.txt", "n\n");
+        assert!(!git.has_uncommitted_changes().unwrap());
+        repo.write("a.txt", "changed\n");
+        assert!(git.has_uncommitted_changes().unwrap());
+    }
+
+    #[test]
+    fn add_worktree_checks_out_head_on_a_new_branch() {
+        let repo = TestRepo::new();
+        repo.write("a.txt", "a\n");
+        repo.commit_all("base");
+        let other = tempfile::tempdir().unwrap();
+        let path = other.path().join("wt");
+        repo.store().add_worktree(&path, "concede/try").unwrap();
+        assert_eq!(fs::read_to_string(path.join("a.txt")).unwrap(), "a\n");
+        assert!(repo.git(&["branch", "--list"]).contains("concede/try"));
+        assert!(repo.store().add_worktree(&path, "concede/try").is_err());
     }
 
     #[test]

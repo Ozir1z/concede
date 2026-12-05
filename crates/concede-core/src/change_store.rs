@@ -134,6 +134,22 @@ pub trait ChangeStore {
         Ok(None)
     }
 
+    /// Whether tracked files have changes that aren't committed (untracked files don't
+    /// count). An agent run in a new worktree starts from HEAD and wouldn't see them.
+    fn has_uncommitted_changes(&self) -> Result<bool> {
+        Ok(!self.working_tree_changes(self.head()?.as_ref())?.is_empty())
+    }
+
+    /// Check out HEAD on a new branch `branch` in a new working tree at `path`, so an agent
+    /// can work without touching this one (ADR 0027). The default backend can't.
+    fn add_worktree(&self, path: &Path, branch: &str) -> Result<()> {
+        let _ = (path, branch);
+        Err(crate::Error::Git {
+            command: "worktree add".to_owned(),
+            stderr: "this backend has no worktrees".to_owned(),
+        })
+    }
+
     /// One file's diff from `base` (an empty file when `None`) to the working tree, with
     /// removed text. The default has no removed text; `GitCli` fills it in.
     fn file_diff(&self, base: Option<&CommitId>, path: &RepoPath) -> Result<Vec<DiffHunk>> {

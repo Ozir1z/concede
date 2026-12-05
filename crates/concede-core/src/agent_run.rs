@@ -1,0 +1,876 @@
+//! Following an agent run live (ADR 0027).
+//!
+//! Claude Code's `--output-format stream-json` prints one JSON event per line. [`Run`] folds
+//! those into a tree of agents: the lead, every sub-agent it starts (and any they start),
+//! with what each is doing now, the files it read and changed, its tool calls, tokens,
+//! denials and final report. [`Run::apply_line`] also returns [`RunEvent`]s, the moments a
+//! live view prints.
+//!
+//! Unknown events and fields are skipped, so a newer Claude Code doesn't break a run.
+//!
+//! [`AgentRunner`] starts a run: [`ClaudeRunner`] starts `claude`, [`ReplayRunner`] reads a
+//! saved stream (tests, demos, and the "fake agent" of step D).
+
+use std::collections::HashMap;
+use std::io::{BufRead, BufReader, Read};
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdout, Command, Stdio};
+use std::thread::JoinHandle;
+use std::time::Duration;
+
+use serde_json::Value;
+
+use crate::agent_team::ClaudeCommand;
+
+/// The lead agent's id in [`Run::agents`]; sub-agents use the id of the call that started them.
+pub const LEAD: &str = "lead";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AgentStatus {
+    Running,
+    Done,
+    Failed,
+    /// Stopped by the lead, the user or the system.
+    Stopped,
+}
+
+impl AgentStatus {
+    pub fn label(self) -> &'static str {
+        match self {
+            AgentStatus::Running => "running",
+            AgentStatus::Done => "done",
+            AgentStatus::Failed => "failed",
+            AgentStatus::Stopped => "stopped",
+        }
+    }
+}
+
+/// One agent in a run.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AgentState {
+    /// [`LEAD`], or the id of the tool call that started it.
+    pub id: String,
+    /// The agent that started it; `None` for the lead.
+    pub parent: Option<usize>,
+    /// The sub-agent type (`coder`), or `lead`.
+    pub role: String,
+    /// The short task it was given.
+    pub task: String,
+    /// The model its messages came from, once one arrived.
+    pub model: Option<String>,
+    pub status: AgentStatus,
+    /// What it is doing now, e.g. `Edit src/calc.py`.
+    pub activity: Option<String>,
+    pub tool_uses: u32,
+    /// Tokens used, as Claude Code reports them for sub-agents.
+    pub tokens: Option<u64>,
+    pub duration_ms: Option<u64>,
+    /// Files it changed, relative to the run's directory, in first-touched order.
+    pub edited: Vec<String>,
+    /// Files it read.
+    pub read: Vec<String>,
+    /// Tools it was refused.
+    pub denied: Vec<String>,
+    /// Its final report.
+    pub summary: Option<String>,
+    /// Ran in the background (its finish comes as a task notification).
+    background: bool,
+}
+
+impl AgentState {
+    fn new(id: &str, parent: Option<usize>, role: &str, task: &str) -> Self {
+        Self {
+            id: id.to_owned(),
+            parent,
+            role: role.to_owned(),
+            task: task.to_owned(),
+            model: None,
+            status: AgentStatus::Running,
+            activity: None,
+            tool_uses: 0,
+            tokens: None,
+            duration_ms: None,
+            edited: Vec::new(),
+            read: Vec::new(),
+            denied: Vec::new(),
+            summary: None,
+            background: false,
+        }
+    }
+
+    /// How deep in the tree: 0 for the lead.
+    pub fn depth(&self, run: &Run) -> usize {
+        let mut depth = 0;
+        let mut at = self.parent;
+        while let Some(i) = at {
+            depth += 1;
+            at = run.agents.get(i).and_then(|a| a.parent);
+        }
+        depth
+    }
+}
+
+/// A moment worth showing, in the order it happened. Agents are indices into [`Run::agents`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum RunEvent {
+    /// The session started (first `init`).
+    Started { model: Option<String> },
+    /// A sub-agent was started.
+    AgentStarted { agent: usize },
+    /// An agent called a tool; `activity` is the short description.
+    Tool { agent: usize, activity: String },
+    /// An agent wrote text.
+    Said { agent: usize, text: String },
+    /// A tool call was refused.
+    Denied { agent: usize, tool: String },
+    /// A sub-agent finished.
+    AgentFinished { agent: usize },
+    /// The lead finished a turn. A run with background sub-agents has several.
+    Result { text: String, is_error: bool },
+}
+
+/// Cost per model, from the last result.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ModelCost {
+    pub model: String,
+    pub cost_usd: f64,
+}
+
+/// The state of a run, built from its event stream.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Run {
+    /// The run's directory, from `init`; file paths are made relative to it.
+    pub cwd: Option<String>,
+    pub session_id: Option<String>,
+    /// Index 0 is the lead.
+    pub agents: Vec<AgentState>,
+    /// The lead's last result text.
+    pub result: Option<String>,
+    pub is_error: bool,
+    pub cost_usd: Option<f64>,
+    pub model_costs: Vec<ModelCost>,
+    /// Lines that weren't JSON (Claude Code prints none; kept to show if it does).
+    pub stray_lines: usize,
+    /// Which agent made each tool call, by call id.
+    tool_owner: HashMap<String, usize>,
+    started: bool,
+}
+
+impl Default for Run {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Run {
+    pub fn new() -> Self {
+        Self {
+            cwd: None,
+            session_id: None,
+            agents: vec![AgentState::new(LEAD, None, LEAD, "")],
+            result: None,
+            is_error: false,
+            cost_usd: None,
+            model_costs: Vec::new(),
+            stray_lines: 0,
+            tool_owner: HashMap::new(),
+            started: false,
+        }
+    }
+
+    /// A run from a whole saved stream.
+    pub fn from_stream(text: &str) -> Self {
+        let mut run = Self::new();
+        for line in text.lines() {
+            run.apply_line(line);
+        }
+        run
+    }
+
+    pub fn lead(&self) -> &AgentState {
+        &self.agents[0]
+    }
+
+    /// Sub-agents, in the order they started.
+    pub fn sub_agents(&self) -> &[AgentState] {
+        &self.agents[1..]
+    }
+
+    /// Sub-agents still running.
+    pub fn running(&self) -> usize {
+        self.sub_agents()
+            .iter()
+            .filter(|a| a.status == AgentStatus::Running)
+            .count()
+    }
+
+    /// Every file any agent changed, in first-touched order.
+    pub fn files_edited(&self) -> Vec<String> {
+        let mut files: Vec<String> = Vec::new();
+        for agent in &self.agents {
+            for f in &agent.edited {
+                if !files.contains(f) {
+                    files.push(f.clone());
+                }
+            }
+        }
+        files
+    }
+
+    fn agent_by_id(&self, id: &str) -> Option<usize> {
+        self.agents.iter().position(|a| a.id == id)
+    }
+
+    /// The agent a message belongs to: its `parent_tool_use_id`, or the lead.
+    fn owner(&mut self, event: &Value) -> usize {
+        match event.get("parent_tool_use_id").and_then(Value::as_str) {
+            Some(id) => match self.agent_by_id(id) {
+                Some(i) => i,
+                // A message from a sub-agent we didn't see start: add it.
+                None => self.add_agent(id, Some(0), "agent", ""),
+            },
+            None => 0,
+        }
+    }
+
+    fn add_agent(&mut self, id: &str, parent: Option<usize>, role: &str, task: &str) -> usize {
+        self.agents.push(AgentState::new(id, parent, role, task));
+        self.agents.len() - 1
+    }
+
+    fn relative(&self, path: &str) -> String {
+        if let Some(cwd) = &self.cwd {
+            let prefix = format!("{}/", cwd.trim_end_matches('/'));
+            if let Some(rest) = path.strip_prefix(&prefix) {
+                return rest.to_owned();
+            }
+        }
+        path.to_owned()
+    }
+
+    /// Fold one stream line into the run and return what is worth showing.
+    pub fn apply_line(&mut self, line: &str) -> Vec<RunEvent> {
+        let line = line.trim();
+        if line.is_empty() {
+            return Vec::new();
+        }
+        let Ok(event) = serde_json::from_str::<Value>(line) else {
+            self.stray_lines += 1;
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        match event.get("type").and_then(Value::as_str) {
+            Some("system") => self.system(&event, &mut out),
+            Some("assistant") => self.assistant(&event, &mut out),
+            Some("user") => self.user(&event, &mut out),
+            Some("result") => self.result(&event, &mut out),
+            _ => {}
+        }
+        out
+    }
+
+    fn system(&mut self, event: &Value, out: &mut Vec<RunEvent>) {
+        let s = |key: &str| event.get(key).and_then(Value::as_str);
+        match s("subtype") {
+            Some("init") => {
+                if let Some(cwd) = s("cwd") {
+                    self.cwd = Some(cwd.to_owned());
+                }
+                if let Some(id) = s("session_id") {
+                    self.session_id = Some(id.to_owned());
+                }
+                if !self.started {
+                    self.started = true;
+                    let model = s("model").map(str::to_owned);
+                    self.agents[0].model = model.clone();
+                    out.push(RunEvent::Started { model });
+                }
+            }
+            Some("task_started") => {
+                let Some(id) = s("tool_use_id") else { return };
+                let i = match self.agent_by_id(id) {
+                    Some(i) => i,
+                    None => {
+                        let role = s("subagent_type").unwrap_or("agent");
+                        let task = s("description").unwrap_or("");
+                        let i = self.add_agent(id, Some(0), role, task);
+                        out.push(RunEvent::AgentStarted { agent: i });
+                        i
+                    }
+                };
+                self.agents[i].background = event
+                    .get("is_backgrounded")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true);
+            }
+            Some("task_progress") => {
+                if let Some(i) = s("tool_use_id").and_then(|id| self.agent_by_id(id)) {
+                    self.usage(i, event);
+                }
+            }
+            Some("task_notification") => {
+                let Some(i) = s("tool_use_id").and_then(|id| self.agent_by_id(id)) else {
+                    return;
+                };
+                self.usage(i, event);
+                if let Some(summary) = s("summary") {
+                    self.agents[i].summary = Some(summary.to_owned());
+                }
+                let status = match s("status") {
+                    Some("completed") => AgentStatus::Done,
+                    Some("failed") => AgentStatus::Failed,
+                    Some(_) => AgentStatus::Stopped,
+                    None => AgentStatus::Done,
+                };
+                self.finish(i, status, out);
+            }
+            Some("permission_denied") => {
+                let tool = s("tool_name").unwrap_or("a tool").to_owned();
+                let agent = s("tool_use_id")
+                    .and_then(|id| self.tool_owner.get(id).copied())
+                    .unwrap_or(0);
+                self.agents[agent].denied.push(tool.clone());
+                out.push(RunEvent::Denied { agent, tool });
+            }
+            _ => {}
+        }
+    }
+
+    fn usage(&mut self, i: usize, event: &Value) {
+        let Some(usage) = event.get("usage") else {
+            return;
+        };
+        let agent = &mut self.agents[i];
+        if let Some(t) = usage.get("total_tokens").and_then(Value::as_u64) {
+            agent.tokens = Some(t);
+        }
+        if let Some(d) = usage.get("duration_ms").and_then(Value::as_u64) {
+            agent.duration_ms = Some(d);
+        }
+    }
+
+    fn finish(&mut self, i: usize, status: AgentStatus, out: &mut Vec<RunEvent>) {
+        if self.agents[i].status == AgentStatus::Running {
+            self.agents[i].status = status;
+            self.agents[i].activity = None;
+            out.push(RunEvent::AgentFinished { agent: i });
+        }
+    }
+
+    fn assistant(&mut self, event: &Value, out: &mut Vec<RunEvent>) {
+        let agent = self.owner(event);
+        let Some(message) = event.get("message") else {
+            return;
+        };
+        if let Some(model) = message.get("model").and_then(Value::as_str) {
+            self.agents[agent].model = Some(model.to_owned());
+        }
+        let Some(content) = message.get("content").and_then(Value::as_array) else {
+            return;
+        };
+        for block in content {
+            match block.get("type").and_then(Value::as_str) {
+                Some("text") => {
+                    let text = block.get("text").and_then(Value::as_str).unwrap_or("");
+                    if !text.trim().is_empty() {
+                        out.push(RunEvent::Said {
+                            agent,
+                            text: text.trim().to_owned(),
+                        });
+                    }
+                }
+                Some("tool_use") => self.tool_use(agent, block, out),
+                _ => {}
+            }
+        }
+    }
+
+    fn tool_use(&mut self, agent: usize, block: &Value, out: &mut Vec<RunEvent>) {
+        let id = block.get("id").and_then(Value::as_str).unwrap_or("");
+        // The same message can arrive in several events; count each call once.
+        if !id.is_empty() && self.tool_owner.contains_key(id) {
+            return;
+        }
+        self.tool_owner.insert(id.to_owned(), agent);
+        let name = block.get("name").and_then(Value::as_str).unwrap_or("tool");
+        let input = block.get("input").cloned().unwrap_or(Value::Null);
+        let field = |key: &str| input.get(key).and_then(Value::as_str).unwrap_or("");
+        let path = |s: &Self| {
+            let p = [field("file_path"), field("notebook_path"), field("path")]
+                .into_iter()
+                .find(|p| !p.is_empty())
+                .unwrap_or("");
+            s.relative(p)
+        };
+        let activity = match name {
+            "Agent" | "Task" => {
+                let role = match field("subagent_type") {
+                    "" => "general-purpose",
+                    r => r,
+                };
+                let child = self.add_agent(id, Some(agent), role, field("description"));
+                out.push(RunEvent::AgentStarted { agent: child });
+                format!("→ {role}: {}", field("description"))
+            }
+            "Edit" | "MultiEdit" | "Write" | "NotebookEdit" => {
+                let file = path(self);
+                let edited = &mut self.agents[agent].edited;
+                if !file.is_empty() && !edited.contains(&file) {
+                    edited.push(file.clone());
+                }
+                format!("{name} {file}")
+            }
+            "Read" => {
+                let file = path(self);
+                let read = &mut self.agents[agent].read;
+                if !file.is_empty() && !read.contains(&file) {
+                    read.push(file.clone());
+                }
+                format!("Read {file}")
+            }
+            "Bash" => format!("$ {}", first_line(field("command"))),
+            "Grep" | "Glob" => format!("{name} {}", field("pattern")),
+            "TodoWrite" => "updated its plan".to_owned(),
+            "WebSearch" => format!("search: {}", field("query")),
+            "WebFetch" => format!("fetch {}", field("url")),
+            other => other.to_owned(),
+        };
+        let a = &mut self.agents[agent];
+        a.tool_uses += 1;
+        a.activity = Some(activity.clone());
+        out.push(RunEvent::Tool { agent, activity });
+    }
+
+    fn user(&mut self, event: &Value, out: &mut Vec<RunEvent>) {
+        // A foreground sub-agent ends when its call's result comes back to its parent.
+        let Some(content) = event
+            .get("message")
+            .and_then(|m| m.get("content"))
+            .and_then(Value::as_array)
+        else {
+            return;
+        };
+        for block in content {
+            if block.get("type").and_then(Value::as_str) != Some("tool_result") {
+                continue;
+            }
+            let Some(id) = block.get("tool_use_id").and_then(Value::as_str) else {
+                continue;
+            };
+            if let Some(i) = self.agent_by_id(id)
+                && !self.agents[i].background
+            {
+                let failed = block.get("is_error").and_then(Value::as_bool) == Some(true);
+                if self.agents[i].summary.is_none() {
+                    self.agents[i].summary = tool_result_text(block);
+                }
+                let status = if failed {
+                    AgentStatus::Failed
+                } else {
+                    AgentStatus::Done
+                };
+                self.finish(i, status, out);
+            }
+        }
+    }
+
+    fn result(&mut self, event: &Value, out: &mut Vec<RunEvent>) {
+        let text = event
+            .get("result")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        let is_error = event.get("is_error").and_then(Value::as_bool) == Some(true)
+            || event
+                .get("subtype")
+                .and_then(Value::as_str)
+                .is_some_and(|s| s != "success");
+        self.result = Some(text.clone());
+        self.is_error = is_error;
+        if let Some(cost) = event.get("total_cost_usd").and_then(Value::as_f64) {
+            self.cost_usd = Some(cost);
+        }
+        if let Some(models) = event.get("modelUsage").and_then(Value::as_object) {
+            self.model_costs = models
+                .iter()
+                .map(|(model, usage)| ModelCost {
+                    model: model.clone(),
+                    cost_usd: usage.get("costUSD").and_then(Value::as_f64).unwrap_or(0.0),
+                })
+                .collect();
+        }
+        self.agents[0].activity = None;
+        out.push(RunEvent::Result { text, is_error });
+    }
+}
+
+fn first_line(text: &str) -> String {
+    let line = text.lines().next().unwrap_or("");
+    let mut short: String = line.chars().take(100).collect();
+    if short.len() < line.len() || text.lines().nth(1).is_some() {
+        short.push('…');
+    }
+    short
+}
+
+fn tool_result_text(block: &Value) -> Option<String> {
+    match block.get("content")? {
+        Value::String(s) => Some(s.clone()),
+        Value::Array(parts) => {
+            let text: Vec<&str> = parts
+                .iter()
+                .filter_map(|p| p.get("text").and_then(Value::as_str))
+                .collect();
+            (!text.is_empty()).then(|| text.join("\n"))
+        }
+        _ => None,
+    }
+}
+
+/// How a run's process ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunExit {
+    pub success: bool,
+    pub code: Option<i32>,
+    /// What it printed to stderr, for when it failed.
+    pub stderr: String,
+}
+
+/// A started run: its stream, line by line, then how it ended.
+pub trait AgentProcess: Send {
+    /// The next stream line; `None` when the stream ended.
+    fn next_line(&mut self) -> Option<std::io::Result<String>>;
+    /// Wait for the process to end.
+    fn finish(&mut self) -> std::io::Result<RunExit>;
+}
+
+/// Starts runs. Tests and demos replay saved streams instead of starting `claude`.
+pub trait AgentRunner {
+    fn start(&self, command: &ClaudeCommand) -> std::io::Result<Box<dyn AgentProcess>>;
+}
+
+/// Starts the real `claude`.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ClaudeRunner;
+
+impl AgentRunner for ClaudeRunner {
+    fn start(&self, command: &ClaudeCommand) -> std::io::Result<Box<dyn AgentProcess>> {
+        let mut child = Command::new(&command.program)
+            .args(&command.args)
+            .current_dir(&command.cwd)
+            // The task is an argument; an open stdin makes claude wait for more.
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| {
+                if e.kind() == std::io::ErrorKind::NotFound {
+                    std::io::Error::new(
+                        e.kind(),
+                        format!(
+                            "`{}` was not found: install Claude Code and sign in \
+                             (see docs/capture.md)",
+                            command.program
+                        ),
+                    )
+                } else {
+                    e
+                }
+            })?;
+        let stdout = child.stdout.take().map(BufReader::new);
+        // Read stderr on its own thread, so a chatty stderr can't fill its pipe and stall
+        // the process while we are reading stdout.
+        let stderr = child.stderr.take().map(|mut pipe| {
+            std::thread::spawn(move || {
+                let mut text = String::new();
+                let _ = pipe.read_to_string(&mut text);
+                text
+            })
+        });
+        Ok(Box::new(ClaudeProcess {
+            child,
+            stdout,
+            stderr,
+        }))
+    }
+}
+
+struct ClaudeProcess {
+    child: Child,
+    stdout: Option<BufReader<ChildStdout>>,
+    stderr: Option<JoinHandle<String>>,
+}
+
+impl AgentProcess for ClaudeProcess {
+    fn next_line(&mut self) -> Option<std::io::Result<String>> {
+        let reader = self.stdout.as_mut()?;
+        let mut line = String::new();
+        match reader.read_line(&mut line) {
+            Ok(0) => None,
+            Ok(_) => Some(Ok(line)),
+            Err(e) => Some(Err(e)),
+        }
+    }
+
+    fn finish(&mut self) -> std::io::Result<RunExit> {
+        self.stdout = None;
+        let status = self.child.wait()?;
+        let stderr = self
+            .stderr
+            .take()
+            .and_then(|h| h.join().ok())
+            .unwrap_or_default();
+        Ok(RunExit {
+            success: status.success(),
+            code: status.code(),
+            stderr,
+        })
+    }
+}
+
+/// Replays a saved stream instead of starting anything, optionally paced like a live run.
+#[derive(Debug, Clone)]
+pub struct ReplayRunner {
+    pub path: PathBuf,
+    /// Pause between lines.
+    pub delay: Duration,
+}
+
+impl ReplayRunner {
+    pub fn new(path: impl AsRef<Path>) -> Self {
+        Self {
+            path: path.as_ref().to_owned(),
+            delay: Duration::ZERO,
+        }
+    }
+}
+
+impl AgentRunner for ReplayRunner {
+    fn start(&self, _command: &ClaudeCommand) -> std::io::Result<Box<dyn AgentProcess>> {
+        let text = std::fs::read_to_string(&self.path)?;
+        let lines: Vec<String> = text.lines().map(str::to_owned).collect();
+        Ok(Box::new(Replay {
+            lines: lines.into_iter(),
+            delay: self.delay,
+        }))
+    }
+}
+
+struct Replay {
+    lines: std::vec::IntoIter<String>,
+    delay: Duration,
+}
+
+impl AgentProcess for Replay {
+    fn next_line(&mut self) -> Option<std::io::Result<String>> {
+        let line = self.lines.next()?;
+        if !self.delay.is_zero() {
+            std::thread::sleep(self.delay);
+        }
+        Some(Ok(line))
+    }
+
+    fn finish(&mut self) -> std::io::Result<RunExit> {
+        Ok(RunExit {
+            success: true,
+            code: Some(0),
+            stderr: String::new(),
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const PROBE: &str = include_str!("../tests/fixtures/claude-code/team-run.jsonl");
+
+    fn by_role<'a>(run: &'a Run, role: &str) -> &'a AgentState {
+        run.agents
+            .iter()
+            .find(|a| a.role == role)
+            .unwrap_or_else(|| panic!("no {role}"))
+    }
+
+    #[test]
+    fn the_probe_run_has_a_lead_and_two_sub_agents() {
+        let run = Run::from_stream(PROBE);
+        assert_eq!(run.cwd.as_deref(), Some("/work/acme"));
+        assert_eq!(run.agents.len(), 3);
+        assert_eq!(run.lead().model.as_deref(), Some("claude-haiku-5-5"));
+        let coder = by_role(&run, "coder");
+        let tester = by_role(&run, "tester");
+        assert_eq!(coder.model.as_deref(), Some("claude-sonnet-5-5"));
+        assert_eq!(tester.model.as_deref(), Some("claude-haiku-5-5"));
+        assert_eq!(coder.parent, Some(0));
+        assert_eq!(coder.depth(&run), 1);
+        assert_eq!(coder.task, "Add is_even to calc.py");
+    }
+
+    #[test]
+    fn files_are_relative_and_split_into_read_and_edited() {
+        let run = Run::from_stream(PROBE);
+        let coder = by_role(&run, "coder");
+        assert_eq!(coder.read, ["calc.py"]);
+        assert_eq!(coder.edited, ["calc.py"]);
+        assert_eq!(by_role(&run, "tester").edited, ["test_calc.py"]);
+        assert_eq!(run.files_edited(), ["calc.py", "test_calc.py"]);
+    }
+
+    #[test]
+    fn sub_agents_finish_with_usage_and_a_summary() {
+        let run = Run::from_stream(PROBE);
+        assert_eq!(run.running(), 0);
+        let coder = by_role(&run, "coder");
+        assert_eq!(coder.status, AgentStatus::Done);
+        assert_eq!(coder.tokens, Some(7002));
+        assert_eq!(coder.duration_ms, Some(4172));
+        assert_eq!(coder.tool_uses, 2);
+        assert!(
+            coder
+                .summary
+                .as_deref()
+                .is_some_and(|s| s.contains("is_even"))
+        );
+        assert_eq!(coder.activity, None, "a finished agent is doing nothing");
+    }
+
+    #[test]
+    fn a_denied_tool_is_charged_to_the_agent_that_asked() {
+        let run = Run::from_stream(PROBE);
+        assert_eq!(by_role(&run, "tester").denied, ["Bash"]);
+        assert!(run.lead().denied.is_empty());
+    }
+
+    #[test]
+    fn the_last_result_and_cost_per_model_win() {
+        let run = Run::from_stream(PROBE);
+        assert!(!run.is_error);
+        assert!(
+            run.result
+                .as_deref()
+                .is_some_and(|r| r.contains("5 tests pass"))
+        );
+        let cost = run.cost_usd.expect("cost");
+        assert!(cost > 0.02 && cost < 0.04, "{cost}");
+        assert_eq!(run.model_costs.len(), 2);
+        let sum: f64 = run.model_costs.iter().map(|m| m.cost_usd).sum();
+        assert!((sum - cost).abs() < 1e-9);
+    }
+
+    #[test]
+    fn events_come_in_order_for_a_live_view() {
+        let mut run = Run::new();
+        let events: Vec<RunEvent> = PROBE.lines().flat_map(|l| run.apply_line(l)).collect();
+        assert!(matches!(events[0], RunEvent::Started { .. }));
+        let started: Vec<&str> = events
+            .iter()
+            .filter_map(|e| match e {
+                RunEvent::AgentStarted { agent } => Some(run.agents[*agent].role.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(started, ["coder", "tester"], "each start reported once");
+        let finished = events
+            .iter()
+            .filter(|e| matches!(e, RunEvent::AgentFinished { .. }))
+            .count();
+        assert_eq!(finished, 2);
+        let results = events
+            .iter()
+            .filter(|e| matches!(e, RunEvent::Result { .. }))
+            .count();
+        assert_eq!(results, 3, "one per lead turn");
+        assert!(events.iter().any(|e| matches!(
+            e,
+            RunEvent::Tool { activity, .. } if activity == "Edit calc.py"
+        )));
+    }
+
+    #[test]
+    fn repeated_message_events_count_a_tool_call_once() {
+        let line = r#"{"type":"assistant","message":{"model":"m","content":[{"type":"tool_use","id":"t1","name":"Read","input":{"file_path":"/x/a.rs"}}]}}"#;
+        let mut run = Run::new();
+        run.apply_line(line);
+        run.apply_line(line);
+        assert_eq!(run.lead().tool_uses, 1);
+    }
+
+    #[test]
+    fn a_foreground_sub_agent_ends_with_its_tool_result() {
+        let mut run = Run::new();
+        run.apply_line(r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"a1","name":"Task","input":{"subagent_type":"coder","description":"do it"}}]}}"#);
+        assert_eq!(run.running(), 1);
+        let events = run.apply_line(r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"a1","content":[{"type":"text","text":"Done: changed a.rs"}]}]}}"#);
+        assert_eq!(events, [RunEvent::AgentFinished { agent: 1 }]);
+        assert_eq!(run.agents[1].summary.as_deref(), Some("Done: changed a.rs"));
+    }
+
+    #[test]
+    fn nested_sub_agents_hang_under_their_parent() {
+        let mut run = Run::new();
+        run.apply_line(r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"a1","name":"Agent","input":{"subagent_type":"coder"}}]}}"#);
+        run.apply_line(r#"{"type":"assistant","parent_tool_use_id":"a1","message":{"content":[{"type":"tool_use","id":"a2","name":"Agent","input":{"subagent_type":"Explore"}}]}}"#);
+        let explore = by_role(&run, "Explore");
+        assert_eq!(explore.parent, Some(1));
+        assert_eq!(explore.depth(&run), 2);
+    }
+
+    #[test]
+    fn junk_and_unknown_events_are_skipped() {
+        let mut run = Run::new();
+        assert!(run.apply_line("not json").is_empty());
+        assert!(
+            run.apply_line(r#"{"type":"something_new","x":1}"#)
+                .is_empty()
+        );
+        assert!(run.apply_line("").is_empty());
+        assert_eq!(run.stray_lines, 1);
+    }
+
+    #[test]
+    fn an_error_result_is_an_error() {
+        let mut run = Run::new();
+        run.apply_line(
+            r#"{"type":"result","subtype":"error_max_turns","is_error":false,"result":""}"#,
+        );
+        assert!(run.is_error);
+    }
+
+    #[test]
+    fn long_commands_are_shortened() {
+        assert_eq!(first_line("cargo test"), "cargo test");
+        assert_eq!(first_line("a\nb"), "a…");
+        assert_eq!(first_line(&"x".repeat(150)).chars().count(), 101);
+    }
+
+    #[test]
+    fn replay_runner_gives_back_the_stream() {
+        let dir = tempfile::tempdir().expect("dir");
+        let path = dir.path().join("run.jsonl");
+        std::fs::write(&path, PROBE).expect("write");
+        let command = ClaudeCommand {
+            program: "claude".into(),
+            args: Vec::new(),
+            cwd: dir.path().to_owned(),
+        };
+        let mut process = ReplayRunner::new(&path).start(&command).expect("start");
+        let mut run = Run::new();
+        while let Some(line) = process.next_line() {
+            run.apply_line(&line.expect("line"));
+        }
+        assert!(process.finish().expect("exit").success);
+        assert_eq!(run.agents.len(), 3);
+    }
+
+    #[test]
+    fn a_missing_program_says_how_to_get_it() {
+        let command = ClaudeCommand {
+            program: "concede-no-such-program".into(),
+            args: Vec::new(),
+            cwd: std::env::temp_dir(),
+        };
+        let error = ClaudeRunner.start(&command).err().expect("fails");
+        assert!(error.to_string().contains("install Claude Code"));
+    }
+}
