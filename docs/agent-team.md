@@ -42,11 +42,15 @@ touched gets a dot in that agent's colour: filled when it changed files there, a
 it only read them. Start runs in a terminal; the app follows the newest one.
 
 Click an agent to see its details: the task it got, its numbers, the files it changed (with
-lines added and removed), refused commands and why, its report, and its last steps. Click
-any file to open the run's version of it in the code view, with what the run changed
-marked; a strip on top says it isn't your checkout, and Esc goes back. While the run is
-live the file updates as the agents edit it. After the run, it is read from the run's
-branch even when the worktree has been removed.
+lines added and removed), refused commands and why, its report, and its last steps.
+
+Press `o` (or "View this run on the map" in the panel) to look at the run on every level:
+the app switches to the run's worktree, read-only, with what the run changed lit up the
+way your own changes would be: on the map, in "show only changed", the Changes list (`g`)
+and the code view. A bar on top names the run; `o` again (or a click on the bar) brings
+you back to your checkout, where you left it. Clicking a file in the panel opens it in the
+run's workspace. A run whose worktree was removed can't be viewed: if it was merged, its
+changes are in your checkout; if dropped, they're gone.
 
 ## Where the changes go
 

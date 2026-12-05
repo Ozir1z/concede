@@ -50,8 +50,8 @@ the panel as legend and remote. Builds on the agent team proof of concept
 Later, separate plans: capture hooks as a second live source (hand-started Claude Code
 sessions show too), the ripple along edges, Level 0 lanes for runs, line-level attribution.
 
-## Decisions to confirm
+## Decisions (confirmed by the user, 2026-12-05)
 
-- Viewing a run = switching to its worktree workspace (ADR 0028 §1). Recommended.
+- Viewing a run = switching to its worktree workspace (ADR 0028 §1).
 - File-level agent attribution first.
 - A starting run never switches the view by itself.
