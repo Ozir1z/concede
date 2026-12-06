@@ -744,11 +744,11 @@ impl ConcedeRoot {
                     }))
                     .child(div().flex_1())
                     .child(div().text_color(rgb(ADDED_MARK)).child(change_note))
-                    .child(
-                        div()
-                            .text_color(rgb(FAINT))
-                            .child("read-only · editing arrives with the editor".to_owned()),
-                    ),
+                    .child(div().text_color(rgb(FAINT)).child(if self.viewing_run() {
+                        "read-only: an agent run"
+                    } else {
+                        "read-only · editing arrives with the editor"
+                    })),
             )
             .into_any_element()
     }

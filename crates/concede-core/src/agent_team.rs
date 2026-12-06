@@ -535,12 +535,13 @@ impl Team {
         }
         let order = match self.preset {
             Preset::Pair => {
-                "Order: the coder makes the change. When it has reported, the reviewer reviews \
-                 it. If the reviewer finds real problems, the coder fixes them, once."
+                "Order: the coder makes the change. Start the reviewer only after the coder has \
+                 reported. If the reviewer finds real problems, the coder fixes them, once."
             }
             Preset::Team => {
                 "Order: the coder makes the change. Then the tester adds and runs tests; if \
-                 they fail because of the code, the coder fixes it. The docs writer goes last."
+                 they fail because of the code, the coder fixes it. The docs writer always goes \
+                 last, even for a small change: it decides whether anything needs updating."
             }
             Preset::Solo | Preset::Custom => {
                 "Decide the order yourself from the roles' descriptions."
@@ -560,7 +561,7 @@ impl Team {
              Sub-agents record their own decisions in the decision log; record only the \
              decisions you make yourself, and don't repeat theirs.\n\
              End with a short summary: what changed, what each sub-agent did, and what is \
-             still open.",
+             still open. Don't call the work uncommitted: Concede commits it when you finish.",
             self.max_agents
         ));
         if let Some(rule) = self.intent_rule() {
@@ -874,7 +875,8 @@ mod tests {
         assert!(text.contains("at most 1 sub-agents at the same time"));
         assert!(text.contains("on its own and plainly"));
         assert!(text.contains("don't start an agent to wait"));
-        assert!(text.contains("Order: the coder makes the change. When it has reported"));
+        assert!(text.contains("Start the reviewer only after the coder has reported"));
+        assert!(text.contains("Don't call the work uncommitted"));
         assert!(text.contains("Don't commit"));
     }
 

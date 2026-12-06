@@ -232,7 +232,7 @@ impl ConcedeRoot {
                     div()
                         .flex_none()
                         .text_color(rgb(FAINT))
-                        .child("read-only · o back to your checkout"),
+                        .child("read-only · [ ] agents · o back to your checkout"),
                 )
                 .into_any_element(),
         )

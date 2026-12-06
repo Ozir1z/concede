@@ -148,6 +148,24 @@ impl TeamWatch {
         self.expanded = (self.expanded != Some(agent)).then_some(agent);
     }
 
+    /// `]` / `[`: focus the next or previous agent, going round through "everyone" (no
+    /// focus) between the last agent and the lead. Shows the panel, the focus's legend.
+    pub(crate) fn step_focus(&mut self, forward: bool) {
+        let Some(n) = self.run().map(|r| r.agents.len()).filter(|&n| n > 0) else {
+            return;
+        };
+        // Positions 0..n are the agents, n is "everyone".
+        let at = self.expanded.unwrap_or(n);
+        let next = if forward {
+            (at + 1) % (n + 1)
+        } else {
+            (at + n) % (n + 1)
+        };
+        self.expanded = (next < n).then_some(next);
+        self.shown = true;
+        self.hidden_for = None;
+    }
+
     /// `w`: show or hide the panel.
     pub(crate) fn toggle(&mut self) {
         self.shown = !self.shown;
@@ -326,7 +344,12 @@ fn step_text(text: &str, cwd: Option<&str>) -> String {
         Some(tool) => tool.replacen("__", ": ", 1),
         None => first.to_owned(),
     };
-    relative_to(&first, cwd)
+    let text = relative_to(&first, cwd);
+    // An agent can still reach outside its worktree, into the checkout it came from.
+    match cwd.and_then(|d| d.split_once("/.concede/worktrees/")) {
+        Some((checkout, _)) => text.replace(&format!("{checkout}/"), "(checkout)/"),
+        None => text,
+    }
 }
 
 /// A report as plain text for a narrow panel: markdown emphasis and code marks dropped,
@@ -474,7 +497,11 @@ impl ConcedeRoot {
                         .flex()
                         .flex_col()
                         .text_xs()
-                        .child(div().text_color(rgb(FAILED)).child(cut(what, 120)))
+                        .child(
+                            div()
+                                .text_color(rgb(FAILED))
+                                .child(cut(&step_text(what, run.cwd.as_deref()), 120)),
+                        )
                         .child(div().pl_2().text_color(rgb(FAINT)).child(why))
                 }))
         });
@@ -520,12 +547,14 @@ impl ConcedeRoot {
             .pl(px(17.0))
             .pt_1()
             .gap_1()
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(rgb(TEXT))
-                    .child(agent.task.clone()),
-            )
+            .when(!agent.task.is_empty(), |d| {
+                d.child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(TEXT))
+                        .child(agent.task.clone()),
+                )
+            })
             .child(
                 div()
                     .text_xs()
@@ -761,7 +790,7 @@ impl ConcedeRoot {
                 .flex()
                 .flex_col()
                 .px_4()
-                .py_2()
+                .py(px(6.0))
                 .pl(px(16.0 + 14.0 * depth as f32))
                 .border_b_1()
                 .border_color(rgb(DIVIDER))
@@ -790,7 +819,15 @@ impl ConcedeRoot {
                                     .to_owned(),
                             ),
                         )
-                        .child(div().flex_1())
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_xs()
+                                .text_color(rgb(if running { MUTED } else { FAINT }))
+                                .truncate()
+                                .when(!open, |d| d.child(detail)),
+                        )
                         .when(!agent.denied.is_empty(), |d| {
                             d.child(
                                 div()
@@ -801,57 +838,15 @@ impl ConcedeRoot {
                         })
                         .child(div().text_color(rgb(mark_color)).child(mark)),
                 )
-                .when(!open, |d| {
-                    d.child(
-                        div()
-                            .pl(px(17.0))
-                            .text_xs()
-                            .text_color(rgb(if running { MUTED } else { FAINT }))
-                            .truncate()
-                            .child(detail),
-                    )
-                })
                 .when(open, |d| d.child(self.agent_details(run, i, cx)))
         });
-        // Built now: the rows and the Changed list below both need `cx`.
-        let rows: Vec<_> = rows.collect();
-
-        let files = run.files_edited();
-        let changed =
-            (!files.is_empty()).then(|| {
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .px_4()
-                    .py_3()
-                    .child(div().text_xs().text_color(rgb(MUTED)).child("Changed"))
-                    .children(files.iter().take(12).enumerate().map(|(n, file)| {
-                        let who: Vec<usize> = run
-                            .agents
-                            .iter()
-                            .enumerate()
-                            .filter(|(_, a)| a.edited.contains(file))
-                            .map(|(i, _)| i)
-                            .collect();
-                        self.file_link(("team-changed", n), file, cx)
-                            .children(who.into_iter().map(|i| {
-                                div().size(px(7.0)).rounded_full().bg(rgb(agent_color(i)))
-                            }))
-                            .child(file_name(file))
-                            .children(count_label(self.team.counts.get(file)))
-                    }))
-                    .when(files.len() > 12, |d| {
-                        d.child(
-                            div()
-                                .text_xs()
-                                .text_color(rgb(FAINT))
-                                .child(format!("and {} more", files.len() - 12)),
-                        )
-                    })
-            });
-
+        let changed = match run.files_edited().len() {
+            0 => String::new(),
+            1 => "1 file · ".to_owned(),
+            n => format!("{n} files · "),
+        };
         let cost = run.cost_usd.map(|c| format!("${c:.3}")).unwrap_or_default();
+        let cost = format!("{changed}{cost}");
         let footer = div()
             .flex()
             .gap_2()
@@ -863,7 +858,11 @@ impl ConcedeRoot {
             .text_color(rgb(FAINT))
             .child(cost)
             .child(div().flex_1())
-            .child("w hide");
+            .child(if self.viewing_run() {
+                "[ ] agents · o back · w hide"
+            } else {
+                "[ ] agents · o view · w hide"
+            });
 
         Some(
             panel
@@ -876,8 +875,7 @@ impl ConcedeRoot {
                         .flex_1()
                         .min_h_0()
                         .overflow_y_scroll()
-                        .children(rows)
-                        .children(changed),
+                        .children(rows),
                 )
                 .child(footer)
                 .on_click(cx.listener(|_, _: &gpui::ClickEvent, _, cx| cx.stop_propagation()))
@@ -905,6 +903,13 @@ mod tests {
             "$ grep -rn x ."
         );
         assert_eq!(step_text("mcp__concede__why", None), "concede: why");
+        assert_eq!(
+            step_text(
+                "$ find /r/.concede/worktrees/1-a/src /r/.concede -name x",
+                Some("/r/.concede/worktrees/1-a")
+            ),
+            "$ find src (checkout)/.concede -name x"
+        );
         assert_eq!(cut("abcdef", 3), "abc…");
         assert_eq!(cut("abc", 3), "abc");
     }
@@ -950,6 +955,32 @@ mod tests {
         watch.toggle();
         watch.update(tail);
         assert!(!watch.shown, "closing sticks for this run");
+    }
+
+    #[test]
+    fn agent_keys_go_round_through_everyone() {
+        let dir = tempfile::tempdir().expect("dir");
+        let path = dir.path().join("run.jsonl");
+        std::fs::write(&path, PROBE).expect("write");
+        let mut tail = RunTail::new(&path);
+        tail.poll().expect("poll");
+        let mut watch = TeamWatch::default();
+        watch.step_focus(true);
+        assert_eq!(watch.focus(), None, "no run, nothing to focus");
+        watch.update(tail);
+        let mut seen = Vec::new();
+        for _ in 0..4 {
+            watch.step_focus(true);
+            seen.push(watch.focus());
+        }
+        assert_eq!(seen, [Some(0), Some(1), Some(2), None]);
+        assert!(watch.shown, "the panel shows with the focus");
+        watch.step_focus(false);
+        assert_eq!(
+            watch.focus(),
+            Some(2),
+            "back from everyone is the last agent"
+        );
     }
 
     #[test]

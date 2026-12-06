@@ -68,6 +68,25 @@ the panel as legend and remote. Builds on the agent team proof of concept
   Checked live: a haiku pair run's two decisions (coder, then its fix pass) both carry
   `add-a-clear-method-to-basket`, and the run workspace's story inbox shows them as one
   story. Noticed: the story inbox still hints review/edit keys, which are off in a run.
+- **Step 6 done** (2026-12-06): agent rows are one line (colour, role, model, what it's
+  doing or changed, status); only the focused agent shows its details; the run-wide
+  "Changed" list is gone (the Changes list and the map carry it), the footer counts the
+  run's files. `]` / `[` step the focus through the agents and back to everyone (keymap:
+  `next_agent`, `prev_agent`). In a run's workspace the story inbox's hints drop review
+  and edit, the bar and footer show the agent keys, and Level 4 says "read-only: an agent
+  run". Refused commands show relative paths, `(checkout)/` for the checkout's own. The
+  lead's text: start the reviewer only after the coder has reported, the docs writer always
+  goes last, and don't call the work uncommitted (Concede commits it).
+
+## Follow-ups (small, noticed along the way)
+
+- The run's own decision and capture files (`.concede/*.json`) count as changed files.
+- Level 3 has no change heat of its own, only the agent dots.
+- During a live run the map isn't re-read, so new files show as types only on a new view.
+- The last refresh after a run can still call the work "uncommitted" (Concede's commit
+  doesn't grow the stream).
+- The coder's colour (amber) is the change heat's colour: its dot next to "on branch" on a
+  Level 1 box reads as heat. Pick agent colours that avoid the heat's amber.
 
 Later, separate plans: capture hooks as a second live source (hand-started Claude Code
 sessions show too), the ripple along edges, Level 0 lanes for runs, line-level attribution.

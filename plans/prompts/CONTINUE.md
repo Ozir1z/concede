@@ -23,10 +23,12 @@ colours on every level, the panel as legend. Accepted; **steps 1-3 done** (sever
 workspaces; `o` views the newest run on every level, read-only, bar on top; agent colours
 on Levels 1/3/4 and the Changes list; the expanded agent focuses the map). Step 4
 done too (a viewed live run refreshes). Step 5 done (one intent per run, so a run is one
-story). **Next: the user tries steps 1-5** (`o` on a repo with a run, click agents, `v` in a
-run). Then step 6 (the panel as legend; keys for agents; hints that drop review/edit in a
-run's workspace). After that:
-editor step 2** (`plans/editor.md`; design notes at the end of this file), then the grouped
+story). The user tried steps 1-5 ("looks pretty good so far"). **Step 6 done** (2026-12-06:
+slim one-line agent rows, details only for the focused agent, `]`/`[` step the focus,
+run-aware hints, lead text: reviewer only after the coder, docs always last, don't call
+the work uncommitted). **Next: the user tries step 6.** Then the run-overlay follow-ups in
+`plans/run-overlay.md` ("Follow-ups"), then
+**editor step 2** (`plans/editor.md`; design notes at the end of this file), then the grouped
 map's step 6 (Map / Plan / Code switch). Still open from 2026-12-03: is the `d` lines toggle
 worth keeping, and is "may be affected" too wide for `t`?
 

@@ -52,8 +52,11 @@ you back to your checkout, where you left it. Clicking a file in the panel opens
 run's workspace. Each agent has a colour: its dots mark the projects (Level 1) and types
 (Level 3) it changed (filled) or only read (ring), and the files in the Changes list. Click
 an agent to focus it: the map then shows only that agent's work. In the code view, a file
-one agent changed has its change marks in that agent's colour. A run whose worktree was removed can't be viewed: if it was merged, its
-changes are in your checkout; if dropped, they're gone.
+one agent changed has its change marks in that agent's colour. `]` and `[` step the focus
+through the agents and back to everyone, from the keyboard. A run's workspace is
+read-only: its hints leave out the review and edit keys. A run whose worktree was removed
+can't be viewed: if it was merged, its changes are in your checkout; if dropped, they're
+gone.
 
 ## Where the changes go
 

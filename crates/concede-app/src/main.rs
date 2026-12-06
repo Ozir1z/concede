@@ -81,7 +81,9 @@ actions!(
         SwitchTreeFocus,
         StepOut,
         ToggleTeam,
-        ToggleRunView
+        ToggleRunView,
+        NextAgent,
+        PrevAgent
     ]
 );
 
@@ -220,6 +222,9 @@ fn key_bindings(config: &KeyConfig) -> Vec<KeyBinding> {
         KeyBinding::new("w", ToggleTeam, CONTEXT),
         // An agent run on every level, and back (ADR 0028).
         KeyBinding::new("o", ToggleRunView, CONTEXT),
+        // Step the agent focus (ADR 0028 step 6).
+        KeyBinding::new("]", NextAgent, CONTEXT),
+        KeyBinding::new("[", PrevAgent, CONTEXT),
     ]);
 
     const CODE: Option<&str> = Some("ConcedeCode");
@@ -258,6 +263,8 @@ fn key_bindings(config: &KeyConfig) -> Vec<KeyBinding> {
             "dependency_lines" => KeyBinding::new(key, ToggleLines, CONTEXT),
             "agents" => KeyBinding::new(key, ToggleTeam, CONTEXT),
             "agent_run" => KeyBinding::new(key, ToggleRunView, CONTEXT),
+            "next_agent" => KeyBinding::new(key, NextAgent, CONTEXT),
+            "prev_agent" => KeyBinding::new(key, PrevAgent, CONTEXT),
             _ => continue,
         };
         binds.push(bind);
@@ -1131,6 +1138,16 @@ impl ConcedeRoot {
     }
 
     /// The focused agent changed: narrow or widen a run workspace's heat to match.
+    /// `]` / `[`: the next or previous agent's work on every level.
+    fn step_agent(&mut self, forward: bool, cx: &mut Context<Self>) {
+        if self.ws.code.is_some() {
+            return;
+        }
+        self.team.step_focus(forward);
+        self.agent_focus_changed();
+        cx.notify();
+    }
+
     pub(crate) fn agent_focus_changed(&mut self) {
         if self.ws.run.is_some()
             && let Some(all) = self.ws.changes_all.clone()
@@ -1519,6 +1536,13 @@ impl Render for ConcedeRoot {
             } else {
                 "j/k sibling · enter or double-click: code · → into · esc up"
             }
+        } else if self.viewing_run() {
+            // An agent run is read-only: no review or edit keys (ADR 0028).
+            if self.vim {
+                "j/k move · l detail · h list · [ ] agents · o back"
+            } else {
+                "↑/↓ move · enter detail · esc list · [ ] agents · o back"
+            }
         } else if self.vim {
             "j/k move · l detail · h list · a/r review · ⇧A/⇧R story · c edit"
         } else {
@@ -1724,6 +1748,12 @@ impl Render for ConcedeRoot {
                 if this.ws.code.is_none() {
                     this.toggle_run_view(cx);
                 }
+            }))
+            .on_action(cx.listener(|this, _: &NextAgent, _window, cx| {
+                this.step_agent(true, cx);
+            }))
+            .on_action(cx.listener(|this, _: &PrevAgent, _window, cx| {
+                this.step_agent(false, cx);
             }))
             .on_action(cx.listener(|this, _: &ToggleTeam, _window, cx| {
                 if this.ws.view == View::Map {
