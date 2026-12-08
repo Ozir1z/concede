@@ -77,7 +77,7 @@ pub use model::{
     LineRange, RepoPath, ReviewStatus, SCHEMA_VERSION, Source,
 };
 pub use store::{LoadWarning, Loaded, Store};
-pub use text_buffer::{Indent, LineEnding, NotText, Pos, Selection, TextBuffer};
+pub use text_buffer::{Indent, LineChange, LineEnding, NotText, Pos, Selection, TextBuffer};
 
 /// The product name shown in the UI and CLI.
 pub const PRODUCT_NAME: &str = "Concede";

@@ -130,6 +130,20 @@ enum Group {
     DeleteForward,
 }
 
+/// A range of lines that an edit replaced, so a view can shift the diff marks and ghost
+/// rows it keeps alongside the text (ADR 0026). Lines `first..first + removed` became
+/// `first..first + inserted`. Recorded for every edit, undo and redo; drained by
+/// [`TextBuffer::take_line_changes`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LineChange {
+    /// The first line the edit touched.
+    pub first: usize,
+    /// How many lines were there before.
+    pub removed: usize,
+    /// How many are there now.
+    pub inserted: usize,
+}
+
 /// Edits undone and redone together, with the selection before and after.
 #[derive(Debug, Clone)]
 struct Transaction {
@@ -163,6 +177,8 @@ pub struct TextBuffer {
     revision: u64,
     /// The text the last `replace_raw` removed, picked up by `record`.
     removed: String,
+    /// Line edits since the view last drained them (see [`LineChange`]).
+    line_changes: Vec<LineChange>,
 }
 
 impl Default for TextBuffer {
@@ -203,6 +219,7 @@ impl TextBuffer {
             saved_id: 0,
             revision: 0,
             removed: String::new(),
+            line_changes: Vec::new(),
         }
     }
 
@@ -264,6 +281,13 @@ impl TextBuffer {
         self.revision
     }
 
+    /// Take the line edits since this was last called, oldest first (see [`LineChange`]).
+    /// A view applies them in order to the diff marks and ghost rows it keeps alongside the
+    /// text, so those shift with edits until step 5 diffs the text properly.
+    pub fn take_line_changes(&mut self) -> Vec<LineChange> {
+        std::mem::take(&mut self.line_changes)
+    }
+
     /// True when the text differs from the last save (or the load).
     pub fn is_modified(&self) -> bool {
         self.top_id() != self.saved_id
@@ -321,6 +345,43 @@ impl TextBuffer {
             }
         }
         out
+    }
+
+    // ---- UTF-16 offsets ------------------------------------------------------------------
+    //
+    // GPUI's input handler addresses the text as UTF-16 code-unit offsets. The logical text
+    // it counts is the lines joined by a single `\n` (one unit per line break), whatever the
+    // file's real endings are; the buffer keeps the real endings for writing back. These walk
+    // the lines, which is fine up to tens of thousands of lines; add a per-line prefix sum if
+    // a profile ever says otherwise.
+
+    /// The whole text's length in UTF-16 code units.
+    pub fn len_utf16(&self) -> usize {
+        let chars: usize = self.lines.iter().map(|l| utf16_len(l)).sum();
+        chars + self.lines.len().saturating_sub(1)
+    }
+
+    /// A position as a UTF-16 offset into the logical text.
+    pub fn pos_to_offset(&self, pos: Pos) -> usize {
+        let pos = self.clip(pos);
+        let before: usize = self.lines[..pos.line]
+            .iter()
+            .map(|l| utf16_len(l) + 1)
+            .sum();
+        before + utf16_len(&self.lines[pos.line][..pos.col])
+    }
+
+    /// A UTF-16 offset back to a position, clamped to the end of the text.
+    pub fn offset_to_pos(&self, offset: usize) -> Pos {
+        let mut acc = 0;
+        for (i, line) in self.lines.iter().enumerate() {
+            let len = utf16_len(line);
+            if offset <= acc + len {
+                return Pos::new(i, byte_col_for_utf16(line, offset - acc));
+            }
+            acc += len + 1; // the line's units and the `\n` after it
+        }
+        self.end()
     }
 
     /// The position after `text` if it were inserted at `start`.
@@ -853,11 +914,102 @@ impl TextBuffer {
         let mut lines = Vec::new();
         let mut endings = Vec::new();
         split_lines(&format!("{prefix}{text}{suffix}"), &mut lines, &mut endings);
+        self.line_changes.push(LineChange {
+            first: start.line,
+            removed: end.line - start.line + 1,
+            inserted: lines.len(),
+        });
         self.lines.splice(start.line..=end.line, lines);
         self.endings.splice(start.line..end.line, endings);
         self.removed = removed;
         Self::end_of(start, &text.replace('\r', ""))
     }
+}
+
+/// UTF-16 code units in `s`.
+fn utf16_len(s: &str) -> usize {
+    s.chars().map(char::len_utf16).sum()
+}
+
+/// The byte offset in `line` at UTF-16 unit `target`, on a `char` boundary. An offset that
+/// falls inside a surrogate pair snaps to the start of that character.
+fn byte_col_for_utf16(line: &str, target: usize) -> usize {
+    let mut units = 0;
+    for (byte, ch) in line.char_indices() {
+        if units >= target {
+            return byte;
+        }
+        units += ch.len_utf16();
+        if units > target {
+            return byte;
+        }
+    }
+    line.len()
+}
+
+/// `line` with each tab expanded to spaces up to the next multiple of `tab_width`, so the
+/// app can shape and measure a monospace row. Pure; the editor shapes the result.
+pub fn expand_tabs(line: &str, tab_width: usize) -> String {
+    let tab = tab_width.max(1);
+    let mut out = String::with_capacity(line.len());
+    let mut col = 0;
+    for ch in line.chars() {
+        if ch == '\t' {
+            let n = tab - col % tab;
+            out.extend(std::iter::repeat_n(' ', n));
+            col += n;
+        } else {
+            out.push(ch);
+            col += 1;
+        }
+    }
+    out
+}
+
+/// The visual column (character cells) at byte offset `byte_col` of `line`: a tab advances
+/// to the next multiple of `tab_width`, every other character is one cell. `byte_col` must
+/// be on a `char` boundary.
+pub fn visual_column(line: &str, byte_col: usize, tab_width: usize) -> usize {
+    let tab = tab_width.max(1);
+    let mut col = 0;
+    for (byte, ch) in line.char_indices() {
+        if byte >= byte_col {
+            break;
+        }
+        col = if ch == '\t' {
+            (col / tab + 1) * tab
+        } else {
+            col + 1
+        };
+    }
+    col
+}
+
+/// The byte offset in `line`, on a `char` boundary, whose visual column is nearest
+/// `visual_col` — the inverse of [`visual_column`], snapping to the closer side of a tab.
+pub fn byte_column(line: &str, visual_col: usize, tab_width: usize) -> usize {
+    let tab = tab_width.max(1);
+    let mut col = 0;
+    for (byte, ch) in line.char_indices() {
+        if col >= visual_col {
+            return byte;
+        }
+        let next = if ch == '\t' {
+            (col / tab + 1) * tab
+        } else {
+            col + 1
+        };
+        if next > visual_col {
+            let (before, after) = (visual_col - col, next - visual_col);
+            return if after < before {
+                byte + ch.len_utf8()
+            } else {
+                byte
+            };
+        }
+        col = next;
+    }
+    line.len()
 }
 
 /// Split text into lines and the terminators between them; always at least one line.
@@ -1313,6 +1465,70 @@ mod tests {
         assert_eq!(buf("ÉCOLE école").find_all("école", false).len(), 2);
     }
 
+    #[test]
+    fn utf16_offsets_count_astral_chars_as_pairs() {
+        // "😀" is one char, two UTF-16 units; "é" is one of each.
+        let b = buf("a😀é\nb");
+        assert_eq!(
+            b.len_utf16(),
+            4 /* a,😀×2,é */ + 1 /* \n */ + 1 /* b */
+        );
+        // Byte col 5 is after "a😀é" (1 + 4 + 2 bytes): UTF-16 offset 4.
+        assert_eq!(b.pos_to_offset(Pos::new(0, 7)), 4);
+        assert_eq!(b.offset_to_pos(4), Pos::new(0, 7));
+        // Start of line 1 is just past the `\n`.
+        assert_eq!(b.pos_to_offset(Pos::new(1, 0)), 5);
+        assert_eq!(b.offset_to_pos(5), Pos::new(1, 0));
+        // An offset inside the surrogate pair snaps to the char's start.
+        assert_eq!(b.offset_to_pos(2), Pos::new(0, 1));
+        // Past the end clamps.
+        assert_eq!(b.offset_to_pos(999), b.end());
+    }
+
+    #[test]
+    fn line_endings_count_as_one_utf16_unit() {
+        // A CRLF file still counts one unit per line break in the logical text.
+        let b = buf("ab\r\ncd");
+        assert_eq!(b.len_utf16(), 5);
+        assert_eq!(b.pos_to_offset(Pos::new(1, 0)), 3);
+    }
+
+    #[test]
+    fn tab_columns_map_both_ways() {
+        // "\tx" with width 4: the tab fills column 0..4, x is at column 4.
+        assert_eq!(expand_tabs("\tx", 4), "    x");
+        assert_eq!(visual_column("\tx", 0, 4), 0);
+        assert_eq!(visual_column("\tx", 1, 4), 4); // after the tab (1 byte)
+        assert_eq!(visual_column("\tx", 2, 4), 5); // after x
+        // Inverse, snapping to the nearer side of the tab.
+        assert_eq!(byte_column("\tx", 0, 4), 0);
+        assert_eq!(byte_column("\tx", 1, 4), 0); // nearer the tab's start
+        assert_eq!(byte_column("\tx", 3, 4), 1); // nearer its end
+        assert_eq!(byte_column("\tx", 4, 4), 1); // start of x
+        assert_eq!(byte_column("\tx", 5, 4), 2); // after x
+        // A tab mid-line goes to the next stop, not a fixed width.
+        assert_eq!(visual_column("ab\tc", 3, 4), 4);
+    }
+
+    #[test]
+    fn the_line_change_journal_drains_each_call() {
+        let mut b = buf("one\ntwo\nthree");
+        b.take_line_changes(); // nothing from construction
+        b.set_selection(Selection::caret(Pos::new(0, 3)));
+        b.insert("\nsplit"); // one line became two
+        let changes = b.take_line_changes();
+        assert_eq!(
+            changes,
+            vec![LineChange {
+                first: 0,
+                removed: 1,
+                inserted: 2
+            }]
+        );
+        // Draining leaves it empty.
+        assert!(b.take_line_changes().is_empty());
+    }
+
     /// A tiny deterministic generator, so the property test needs no dependency.
     struct Rng(u64);
 
@@ -1353,6 +1569,7 @@ mod tests {
             };
             let mut b = buf(&original);
             let mut states = vec![b.to_bytes()];
+            let mut tracked_lines = b.line_count();
             for _ in 0..40 {
                 let anchor = rng.pos(&b);
                 let head = rng.pos(&b);
@@ -1369,7 +1586,16 @@ mod tests {
                 }
                 states.push(b.to_bytes());
                 assert_eq!(b.clip(b.caret()), b.caret());
+                // The line-change journal reconstructs the line count exactly.
+                for ch in b.take_line_changes() {
+                    tracked_lines = tracked_lines - ch.removed + ch.inserted;
+                }
+                assert_eq!(tracked_lines, b.line_count());
+                // Offsets and positions round-trip through the caret.
+                let caret = b.caret();
+                assert_eq!(b.offset_to_pos(b.pos_to_offset(caret)), caret);
             }
+            assert_eq!(b.pos_to_offset(b.end()), b.len_utf16());
             let final_bytes = b.to_bytes();
             while b.undo() {}
             assert_eq!(b.to_bytes(), original.as_bytes(), "round {round}");
