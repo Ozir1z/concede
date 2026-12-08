@@ -204,7 +204,8 @@ impl<C: ChangeStore> Concede<C> {
     /// Does file I/O and runs git; keep it off the UI thread.
     pub fn working_change_set(&self) -> Result<ChangeSet> {
         let head = self.vcs.head()?;
-        let files = self.vcs.working_tree_changes(head.as_ref())?;
+        let mut files = self.vcs.working_tree_changes(head.as_ref())?;
+        strip_concede(&mut files);
         Ok(ChangeSet::from_diffs(&files))
     }
 
@@ -229,7 +230,12 @@ impl<C: ChangeStore> Concede<C> {
         Ok(self.change_set_of(diff, taken))
     }
 
-    fn change_set_of(&self, diff: BranchDiff, taken: SystemTime) -> BranchChanges {
+    fn change_set_of(&self, mut diff: BranchDiff, taken: SystemTime) -> BranchChanges {
+        // Concede commits a run's own decision/capture files into `.concede/`; they are
+        // bookkeeping, not code, so keep them out of the change set the map and Changes list
+        // show (heat, line counts and files all follow from this one filter).
+        strip_concede(&mut diff.changes);
+        strip_concede(&mut diff.uncommitted);
         BranchChanges {
             base: match &diff.base {
                 Some(branch) => ChangeBase::Branch(branch.clone()),
@@ -609,6 +615,14 @@ fn wrap_capture(capture: &Capture) -> Decision {
     decision
 }
 
+/// Drop everything under `.concede/` from a diff. That directory is Concede's own
+/// bookkeeping — the decision log, captures and run artefacts — which a run commits
+/// alongside the code; it is not code to surface as a change on the map or in the
+/// Changes list. `retain` mutates in place, so no reallocation.
+fn strip_concede(files: &mut crate::change_store::FileDiffs) {
+    files.retain(|(path, _)| !path.as_str().starts_with(".concede/"));
+}
+
 /// Canonicalise a path that may not exist (a deleted file): canonicalise the deepest
 /// existing ancestor and append the rest.
 fn canonicalize_lenient(path: &Path) -> std::path::PathBuf {
@@ -701,6 +715,31 @@ mod tests {
         );
         // Working-tree edits carry no story and are unreviewed.
         assert!(cs.spans.iter().all(|s| !s.reviewed && s.story.is_none()));
+    }
+
+    #[test]
+    fn the_change_set_leaves_out_concede_bookkeeping() {
+        let (repo, concede) = setup();
+        // A real code edit, plus the kind of decision file a run commits into `.concede/`.
+        repo.write("src/Order.cs", &replace_line(&lines(30), 10, "retry()"));
+        repo.write(
+            ".concede/decisions/d1.json",
+            "{\"intent\":\"cancel order\"}\n",
+        );
+
+        let working = concede.working_change_set().unwrap();
+        assert_eq!(
+            working.files(),
+            vec![RepoPath::new("src/Order.cs").unwrap()],
+            "the working change set skips `.concede/`"
+        );
+
+        let branch = concede.branch_change_set().unwrap();
+        assert_eq!(
+            branch.changes.files(),
+            vec![RepoPath::new("src/Order.cs").unwrap()],
+            "the branch change set skips `.concede/`"
+        );
     }
 
     #[test]
