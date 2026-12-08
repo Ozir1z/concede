@@ -80,13 +80,20 @@ the panel as legend and remote. Builds on the agent team proof of concept
 
 ## Follow-ups (small, noticed along the way)
 
-- The run's own decision and capture files (`.concede/*.json`) count as changed files.
+- ~~The run's own decision and capture files (`.concede/*.json`) count as changed files.~~
+  **Done 2026-12-07:** `strip_concede` in `concede.rs` drops everything under `.concede/`
+  from the displayed change set (both layers), so run bookkeeping no longer shows as changed
+  files, line counts or heat. Core test.
 - Level 3 has no change heat of its own, only the agent dots.
 - During a live run the map isn't re-read, so new files show as types only on a new view.
 - The last refresh after a run can still call the work "uncommitted" (Concede's commit
-  doesn't grow the stream).
-- The coder's colour (amber) is the change heat's colour: its dot next to "on branch" on a
-  Level 1 box reads as heat. Pick agent colours that avoid the heat's amber.
+  doesn't grow the stream). **Not wording but staleness:** after Concede commits a run, the
+  work moves to the committed layer but nothing triggers a re-read, so the stale set still
+  attributes it to "uncommitted". Fix = trigger a fresh change-set read when a run
+  finishes/commits, in the live-run refresh path (step 4). Still open.
+- ~~The coder's colour (amber) is the change heat's colour: its dot next to "on branch" on a
+  Level 1 box reads as heat.~~ **Done 2026-12-07:** the agent palette (app + CLI, kept in
+  sync) now skips the amber band — grey lead, then blue, green, magenta, violet, red.
 
 Later, separate plans: capture hooks as a second live source (hand-started Claude Code
 sessions show too), the ripple along edges, Level 0 lanes for runs, line-level attribution.
