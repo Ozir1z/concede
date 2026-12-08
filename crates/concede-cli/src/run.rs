@@ -13,8 +13,8 @@ use chrono::Local;
 use concede_core::agent_team::{STARTER_CONFIG, TEAM_CONFIG};
 use concede_core::{
     AgentRunner, AgentStatus, ChangeStore, ClaudeRunner, Concede, GitCli, ReplayRunner, RepoPath,
-    Run, RunEvent, RunHeader, RunPaths, Team, TeamFile, TeamOverrides, duplicate_memory,
-    is_decision_log_file, run_id, run_slug,
+    Run, RunEvent, RunHeader, RunPaths, Team, TeamFile, TeamOverrides, committed_line,
+    duplicate_memory, is_decision_log_file, run_id, run_slug,
 };
 
 use crate::args::RunArgs;
@@ -134,6 +134,15 @@ pub fn run(concede: &Concede<GitCli>, args: RunArgs) -> Result<()> {
         });
         match commit {
             Ok((commit, left_out)) => {
+                // Tell a live viewer the work is now committed: the agents' stream stopped
+                // growing when they finished, so without this line the app would re-read the
+                // still-uncommitted worktree once and call the work uncommitted forever.
+                if let Some(id) = &commit
+                    && let Ok(mut stream) =
+                        std::fs::OpenOptions::new().append(true).open(&paths.stream)
+                {
+                    let _ = writeln!(stream, "{}", committed_line(id.as_str()));
+                }
                 if left_out > 0 {
                     println!(
                         "{}",

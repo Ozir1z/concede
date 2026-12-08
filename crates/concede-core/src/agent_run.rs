@@ -152,6 +152,13 @@ impl RunHeader {
     }
 }
 
+/// The stream line Concede appends after it commits a finished run's work. It shares the
+/// `"concede"` type with the header (Claude Code never uses it) and carries the commit id.
+/// Writing it grows the stream, so a live viewer re-reads and sees the work committed.
+pub fn committed_line(commit: &str) -> String {
+    serde_json::json!({ "type": RunHeader::TYPE, "committed": commit }).to_string()
+}
+
 /// A moment worth showing, in the order it happened. Agents are indices into [`Run::agents`].
 #[derive(Debug, Clone, PartialEq)]
 pub enum RunEvent {
@@ -208,6 +215,10 @@ pub struct Run {
     /// What Concede recorded when it started the run (the saved stream's first line).
     pub header: Option<RunHeader>,
     pub session_id: Option<String>,
+    /// The commit Concede made on the run's branch once it finished, when it did. Written to
+    /// the stream *after* the agents stop (Concede's own line), so a live viewer re-reads and
+    /// sees the work as committed rather than uncommitted.
+    pub committed: Option<String>,
     /// Index 0 is the lead.
     pub agents: Vec<AgentState>,
     /// The lead's last result text.
@@ -241,6 +252,7 @@ impl Run {
             cwd: None,
             header: None,
             session_id: None,
+            committed: None,
             agents: vec![AgentState::new(LEAD, None, LEAD, "")],
             result: None,
             is_error: false,
@@ -365,7 +377,14 @@ impl Run {
             Some("user") => self.user(&event, &mut out),
             Some("result") => self.result(&event, &mut out),
             Some(RunHeader::TYPE) => {
-                self.header = serde_json::from_value(event.clone()).ok();
+                // Two kinds of Concede line share the type: the header (first line) and the
+                // committed marker (last). Tell them apart by shape so one never clobbers the
+                // other, and never null out a header already read.
+                if let Some(commit) = event.get("committed").and_then(Value::as_str) {
+                    self.committed = Some(commit.to_owned());
+                } else if let Ok(header) = serde_json::from_value::<RunHeader>(event.clone()) {
+                    self.header = Some(header);
+                }
             }
             _ => {}
         }
@@ -1398,6 +1417,19 @@ mod tests {
         assert!(run.apply_line(&header.to_line()).is_empty());
         assert_eq!(run.header, Some(header));
         assert_eq!(run.agents.len(), 1);
+    }
+
+    #[test]
+    fn the_committed_marker_records_the_commit_and_keeps_the_header() {
+        let header = RunHeader::new("Add is_even", "pair: coder, reviewer", Some("concede/x"));
+        let mut run = Run::new();
+        run.apply_line(&header.to_line());
+        // Concede appends this after the agents stop and it commits their work.
+        let events = run.apply_line(&committed_line("abc1234"));
+        assert!(events.is_empty(), "the marker isn't an agent step");
+        assert_eq!(run.committed.as_deref(), Some("abc1234"));
+        // It shares the "concede" type with the header but must not overwrite it.
+        assert_eq!(run.header, Some(header));
     }
 
     #[test]
