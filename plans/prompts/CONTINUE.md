@@ -26,15 +26,17 @@ done too (a viewed live run refreshes). Step 5 done (one intent per run, so a ru
 story). The user tried steps 1-5 ("looks pretty good so far"). **Step 6 done** (2026-12-06:
 slim one-line agent rows, details only for the focused agent, `]`/`[` step the focus,
 run-aware hints, lead text: reviewer only after the coder, docs always last, don't call
-the work uncommitted). The user tried step 6. **Two run-overlay follow-ups done 2026-12-07:**
-`.concede/` bookkeeping is kept out of the change set (`strip_concede`), and the agent palette
+the work uncommitted). The user tried step 6. **Three run-overlay follow-ups done 2026-12-07:**
+`.concede/` bookkeeping is kept out of the change set (`strip_concede`); the agent palette
 (app + CLI) now skips the amber band so a coder's dot isn't read as change heat (grey lead,
-then blue, green, magenta, violet, red). **Next: the remaining run-overlay follow-ups in
-`plans/run-overlay.md` ("Follow-ups")** — the biggest is the "uncommitted after a run commits"
-staleness (trigger a fresh change-set read when a run finishes/commits) — then
-**editor step 2** (`plans/editor.md`; design notes at the end of this file), then the grouped
-map's step 6 (Map / Plan / Code switch). Still open from 2026-12-03: is the `d` lines toggle
-worth keeping, and is "may be affected" too wide for `t`?
+then blue, green, magenta, violet, red); and a committed run no longer reads as uncommitted in
+a live view (Concede appends a `committed` line to the run stream so the app re-reads the
+committed worktree). **Two run-overlay follow-ups left** (both bigger, see
+`plans/run-overlay.md`): Level 3 has no change heat of its own, and a live run doesn't re-read
+the map so new files show as types only on a new view. **Next: editor step 2**
+(`plans/editor.md`; design notes at the end of this file), then the grouped map's step 6 (Map /
+Plan / Code switch). Still open from 2026-12-03: is the `d` lines toggle worth keeping, and is
+"may be affected" too wide for `t`?
 
 **Note (2026-12-07):** this Mac's local `main` had diverged from a force-pushed remote (the
 remote history was rewritten from another machine); reset local to `origin/main`, nothing

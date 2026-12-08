@@ -86,11 +86,12 @@ the panel as legend and remote. Builds on the agent team proof of concept
   files, line counts or heat. Core test.
 - Level 3 has no change heat of its own, only the agent dots.
 - During a live run the map isn't re-read, so new files show as types only on a new view.
-- The last refresh after a run can still call the work "uncommitted" (Concede's commit
-  doesn't grow the stream). **Not wording but staleness:** after Concede commits a run, the
-  work moves to the committed layer but nothing triggers a re-read, so the stale set still
-  attributes it to "uncommitted". Fix = trigger a fresh change-set read when a run
-  finishes/commits, in the live-run refresh path (step 4). Still open.
+- ~~The last refresh after a run can still call the work "uncommitted" (Concede's commit
+  doesn't grow the stream).~~ **Done 2026-12-07:** Concede appends a terminal `committed`
+  line to the run stream right after it commits (its own `"concede"`-typed line, carrying the
+  commit id). The stream grows, so the app's poll loop re-reads the now-committed worktree and
+  the work moves from "uncommitted" to "on the branch". Robust to a slow commit — the re-read
+  is driven by the line landing, not by timing. `Run` gained a `committed` field.
 - ~~The coder's colour (amber) is the change heat's colour: its dot next to "on branch" on a
   Level 1 box reads as heat.~~ **Done 2026-12-07:** the agent palette (app + CLI, kept in
   sync) now skips the amber band — grey lead, then blue, green, magenta, violet, red.

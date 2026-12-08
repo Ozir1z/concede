@@ -257,11 +257,13 @@ you can get to work." Order:
     (runs are change sets on every level, `plans/run-overlay.md`): all 6 steps done (2026-12-06): `o` views
     the newest run as a read-only workspace with every level showing its work, agent
     colours on Levels 1/3/4 and the Changes list, click an agent or `]`/`[` to focus the
-    map on it, a run is one story, and the panel is a slim legend. Two follow-ups done
-    2026-12-07: `.concede/` bookkeeping stays out of the change set, and the agent palette
-    (app + CLI) skips the amber band so a coder's dot isn't read as change heat. **Next: the
-    remaining run-overlay follow-ups (the "uncommitted after a commit" staleness is the
-    biggest); then editor step 2; then the grouped map's step 6 (Map / Plan / Code switch).**
+    map on it, a run is one story, and the panel is a slim legend. Three follow-ups done
+    2026-12-07: `.concede/` bookkeeping stays out of the change set; the agent palette (app +
+    CLI) skips the amber band so a coder's dot isn't read as change heat; and a committed run
+    no longer reads as uncommitted in a live view (a `committed` stream line makes the app
+    re-read). **Next: the two remaining run-overlay follow-ups (Level 3 heat of its own; a
+    live run re-reading the map for new files); then editor step 2; then the grouped map's
+    step 6 (Map / Plan / Code switch).**
 - **D.** Run an agent from a node: in-context prompt → Claude Code headless → live heat and
   decision-log capture (live presence v1).
 - **LLM-structured repos (ADR 0023):** after the fake agent, a one-off headless run proposes
