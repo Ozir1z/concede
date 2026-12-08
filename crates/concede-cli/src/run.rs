@@ -585,8 +585,10 @@ struct Style {
     color: bool,
 }
 
-/// Distinct, readable colours for agents (ANSI 256), the lead first.
-const AGENT_COLORS: [u8; 6] = [252, 214, 75, 114, 176, 209];
+/// Distinct, readable colours for agents (ANSI 256), the lead first; the same order as
+/// the app's. Skips the amber/gold band so a coder's dot isn't mistaken for change heat
+/// (run-overlay follow-up). Grey lead, then blue, green, magenta, violet, red.
+const AGENT_COLORS: [u8; 6] = [252, 75, 114, 176, 141, 203];
 
 impl Style {
     fn detect() -> Self {

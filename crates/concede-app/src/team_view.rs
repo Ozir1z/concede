@@ -27,9 +27,12 @@ const POLL: Duration = Duration::from_millis(500);
 const LIVE_FOR: Duration = Duration::from_secs(30);
 const PANEL_WIDTH: f32 = 320.0;
 
-/// One colour per agent, the lead first; the same order as the CLI's.
+/// One colour per agent, the lead first; the same order as the CLI's (ANSI 256 there,
+/// these exact hex). Deliberately skips the amber/gold band: the change heat is amber
+/// (`heat::WARM`), so an amber agent dot next to a Level 1 box read as heat (run-overlay
+/// follow-up). Grey lead, then blue, green, magenta, violet, red.
 pub(crate) const AGENT_COLORS: [u32; 6] =
-    [0xd0d0d0, 0xffaf00, 0x5fafff, 0x87d787, 0xd787d7, 0xff875f];
+    [0xd0d0d0, 0x5fafff, 0x87d787, 0xd787d7, 0xaf87ff, 0xff5f5f];
 const LIVE: u32 = 0x87d787;
 const FAILED: u32 = 0xd7625f;
 /// Behind an expanded agent.
