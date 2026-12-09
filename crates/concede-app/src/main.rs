@@ -24,6 +24,7 @@
 mod arch_view;
 mod changes;
 mod code_level;
+mod colors;
 mod editor;
 mod heat;
 mod intent;
@@ -1336,6 +1337,7 @@ impl Render for ConcedeRoot {
         self.start_code_load(cx);
         self.measure_cell(window);
         self.update_live_marks(cx);
+        self.update_colors(cx);
         // Keyboard-first: focus the root so key bindings reach it from the start.
         if !self.focused_once {
             self.focused_once = true;

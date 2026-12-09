@@ -119,6 +119,11 @@ pub(crate) struct CodeView {
     pub(crate) marks_revision: u64,
     /// A marks update is running in the background.
     pub(crate) marks_job: bool,
+    /// Syntax colours (C# only), as of `colors_revision`.
+    pub(crate) colors: Option<Arc<crate::colors::Colors>>,
+    pub(crate) colors_revision: u64,
+    /// A colour update is running in the background.
+    pub(crate) colors_job: bool,
 }
 
 /// A file's earlier versions, for diffing the buffer against in memory.
@@ -399,6 +404,9 @@ fn load_code(root: &Path, request: CodeRequest) -> CodeView {
         live_hunks: 0,
         marks_revision: 0,
         marks_job: false,
+        colors: None,
+        colors_revision: 0,
+        colors_job: false,
     };
     let file = root.join(request.path.as_str());
     // The stamp first: an edit landing during the read then shows as a change on disk.
@@ -417,6 +425,7 @@ fn load_code(root: &Path, request: CodeRequest) -> CodeView {
         }
     };
     view.buffer = Some(TextBuffer::new(&content));
+    view.colors = crate::colors::Colors::of(Path::new(&view.path), &content).map(Arc::new);
     let (mut hunks, mut live): (&[DiffHunk], Option<&[DiffHunk]>) = (&[], None);
     if let Some(diffs) = &request.diffs {
         // Checked after reading the text, so an edit in between is caught too. Marks that
@@ -495,7 +504,11 @@ pub(crate) fn node_request(
 /// One row: line number, change gutter, text.
 /// `agent_mark` colours the added lines' gutter: the agent that changed the file, in an
 /// agent run's workspace (ADR 0028).
-fn code_row(row: &CodeRow, agent_mark: Option<u32>) -> AnyElement {
+fn code_row(
+    row: &CodeRow,
+    agent_mark: Option<u32>,
+    spans: Option<&[concede_core::highlight::StyleSpan]>,
+) -> AnyElement {
     let (mark, bg) = match row.change {
         RowChange::Added { live: true } => (Some(agent_mark.unwrap_or(ADDED_MARK)), Some(ADDED_BG)),
         RowChange::Added { live: false } => (
@@ -543,7 +556,7 @@ fn code_row(row: &CodeRow, agent_mark: Option<u32>) -> AnyElement {
                 .pr_4()
                 .whitespace_nowrap()
                 .text_color(rgb(text_color))
-                .child(row.text.clone()),
+                .child(crate::colors::styled(row.text.clone(), spans, None)),
         )
         .into_any_element()
 }
@@ -985,6 +998,7 @@ impl ConcedeRoot {
             }
         });
         let agent_mark = by.as_ref().map(|(color, _)| *color);
+        let colors = view.colors.clone();
         // Typing, or holding unsaved changes: the rows come from the buffer (no ghosts).
         let editing_rows = view.editing || self.code_modified();
         let code = if editing_rows {
@@ -1001,7 +1015,12 @@ impl ConcedeRoot {
             uniform_list("code-view", rows.len(), move |range, _window, _cx| {
                 rows[range]
                     .iter()
-                    .map(|r| code_row(r, agent_mark))
+                    .map(|r| {
+                        let spans = r
+                            .number
+                            .and_then(|n| colors.as_ref()?.spans(n as usize - 1, None));
+                        code_row(r, agent_mark, spans)
+                    })
                     .collect()
             })
             .with_width_from_item(Some(view.longest))

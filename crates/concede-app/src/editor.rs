@@ -694,6 +694,8 @@ impl ConcedeRoot {
                 let focus = view
                     .focus
                     .is_some_and(|(a, b)| (a as usize..=b as usize).contains(&(i + 1)));
+                let spans = view.colors.as_ref().and_then(|c| c.spans(i, Some(line)));
+                let tabs = line.contains('\t').then_some(line);
                 let text = expand_tabs(line, TAB);
                 div()
                     .flex()
@@ -745,11 +747,15 @@ impl ConcedeRoot {
                                     .w(px((to.saturating_sub(from)) as f32 * cell))
                                     .bg(rgb(SELECTION))
                             }))
-                            .child(if text.is_empty() {
-                                " ".to_owned()
-                            } else {
-                                text
-                            })
+                            .child(crate::colors::styled(
+                                if text.is_empty() {
+                                    " ".to_owned()
+                                } else {
+                                    text
+                                },
+                                spans,
+                                tabs,
+                            ))
                             .children(caret.filter(|c| c.line == i).map(|c| {
                                 let x = visual_column(line, c.col, TAB) as f32 * cell;
                                 div()
@@ -824,6 +830,56 @@ impl ConcedeRoot {
                 if std::env::var_os("CONCEDE_FRAME_TRACE").is_some() {
                     eprintln!(
                         "concede: live marks in {:.1}ms",
+                        crate::millis(started.elapsed())
+                    );
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// After an edit, colour the text again in the background (a full tree-sitter parse).
+    /// Until it's back, lines keep the colours of the same text (`Colors::spans`).
+    pub(crate) fn update_colors(&mut self, cx: &mut Context<Self>) {
+        let ws_id = self.ws.id;
+        let Some(view) = self.ws.code_view.as_mut() else {
+            return;
+        };
+        let (Some(buffer), Some(_)) = (&view.buffer, &view.colors) else {
+            return;
+        };
+        if view.colors_job || buffer.revision() == view.colors_revision {
+            return;
+        }
+        let revision = buffer.revision();
+        let text = buffer.lines().collect::<Vec<_>>().join("\n");
+        let path = view.path.clone();
+        view.colors_job = true;
+        cx.spawn(async move |this, cx| {
+            let started = std::time::Instant::now();
+            let for_path = path.clone();
+            let colors =
+                cx.background_executor()
+                    .spawn(async move {
+                        crate::colors::Colors::of(std::path::Path::new(&for_path), &text)
+                    })
+                    .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.ws.id != ws_id {
+                    return;
+                }
+                let Some(view) = this.ws.code_view.as_mut().filter(|v| v.path == path) else {
+                    return;
+                };
+                view.colors_job = false;
+                if let Some(colors) = colors {
+                    view.colors = Some(std::sync::Arc::new(colors));
+                }
+                view.colors_revision = revision;
+                if std::env::var_os("CONCEDE_FRAME_TRACE").is_some() {
+                    eprintln!(
+                        "concede: colours in {:.1}ms",
                         crate::millis(started.elapsed())
                     );
                 }

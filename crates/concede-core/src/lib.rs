@@ -27,6 +27,7 @@ pub mod file_tree;
 pub mod flow;
 pub mod git;
 pub mod groups;
+pub mod highlight;
 pub mod hooks;
 pub mod id;
 pub mod line_diff;
