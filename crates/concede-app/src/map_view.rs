@@ -99,6 +99,26 @@ pub(crate) enum ChangeLayer {
 }
 
 impl ChangeHeat {
+    /// The components whose heat is different in `self` than in `before` and still there:
+    /// where new change just landed (a rewrite of changed lines counts, a revert to clean
+    /// doesn't). They pulse once (`live`).
+    pub(crate) fn stirred(&self, before: &ChangeHeat) -> Vec<String> {
+        let mut ids: Vec<String> = [
+            (&self.live, &before.live),
+            (&self.components, &before.components),
+        ]
+        .into_iter()
+        .flat_map(|(now, then)| {
+            now.iter()
+                .filter(move |(id, heat)| then.get(*id) != Some(heat))
+                .map(|(id, _)| id.clone())
+        })
+        .collect();
+        ids.sort();
+        ids.dedup();
+        ids
+    }
+
     /// A component's heat as drawn under `layer`: `(heat, loud)`. Loud is uncommitted work;
     /// quiet is change the branch already committed. `None` when it shows no change.
     pub(crate) fn component(&self, id: &str, layer: ChangeLayer) -> Option<(Heat, bool)> {
@@ -867,6 +887,34 @@ fn badge(glyph: &'static str, color: u32) -> AnyElement {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn components_stir_when_their_heat_changes_but_not_when_it_goes() {
+        let heat = |lines: u32| Heat {
+            changed_lines: lines,
+            unreviewed: true,
+        };
+        let of = |live: &[(&str, u32)], all: &[(&str, u32)]| ChangeHeat {
+            live: live
+                .iter()
+                .map(|&(id, n)| (id.to_owned(), heat(n)))
+                .collect(),
+            components: all
+                .iter()
+                .map(|&(id, n)| (id.to_owned(), heat(n)))
+                .collect(),
+            ..ChangeHeat::default()
+        };
+        let before = of(&[("Core", 3)], &[("Core", 3), ("Web", 10)]);
+        // Core grew, Infra is new, Web's committed work is unchanged, Api was reverted.
+        let after = of(
+            &[("Core", 5), ("Infra", 1)],
+            &[("Core", 5), ("Infra", 1), ("Web", 10)],
+        );
+        assert_eq!(after.stirred(&before), ["Core", "Infra"]);
+        assert!(after.stirred(&after).is_empty());
+        assert!(ChangeHeat::default().stirred(&before).is_empty());
+    }
 
     #[test]
     fn size_bar_grows_sublinearly_and_caps() {

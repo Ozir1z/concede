@@ -151,6 +151,12 @@ pub(crate) struct Workspace {
     pub(crate) watch_starting: bool,
     /// What the watcher saw that hasn't been read again yet.
     pub(crate) stale: concede_core::Refresh,
+    /// The next projected heat came from a read the watcher asked for: pulse what changed.
+    pub(crate) pulse_next: bool,
+    /// Per component id, the pulse it last got; each pulse's number makes its animation's
+    /// element id new, so it plays once from the start.
+    pub(crate) pulses: std::collections::BTreeMap<String, u64>,
+    pub(crate) pulse_seq: u64,
 }
 
 /// Swap the parked workspace `id` with `active`, which is parked in its place. `false`
@@ -237,6 +243,9 @@ impl Workspace {
             watcher: None,
             watch_starting: false,
             stale: concede_core::Refresh::default(),
+            pulse_next: false,
+            pulses: std::collections::BTreeMap::new(),
+            pulse_seq: 0,
         }
     }
 

@@ -1136,6 +1136,18 @@ impl ConcedeRoot {
         };
         let components = loaded.arch.as_ref().map(|a| &a.components);
         let heat = map_view::change_heat(changes, components);
+        // A read the watcher asked for: where change just landed pulses once.
+        if std::mem::take(&mut self.ws.pulse_next)
+            && let Some(before) = &loaded.heat
+        {
+            let stirred = heat.stirred(before);
+            if !stirred.is_empty() {
+                self.ws.pulse_seq += 1;
+                for id in stirred {
+                    self.ws.pulses.insert(id, self.ws.pulse_seq);
+                }
+            }
+        }
         loaded.tree_marks = tree_panel::tree_marks(&loaded.tree, &heat);
         loaded.heat = Some(heat);
         self.primed = false;

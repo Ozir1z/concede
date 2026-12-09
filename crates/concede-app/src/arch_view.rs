@@ -11,8 +11,8 @@ use concede_core::{
     CodeMap, ComponentMap, DepStatus, Flow, FlowOptions, FlowRect, Heat, flow, redundant_edges,
 };
 use gpui::{
-    AnyElement, Bounds, Context, Hsla, PathBuilder, Pixels, Point, canvas, div, point, prelude::*,
-    px, rgb,
+    Animation, AnimationExt, AnyElement, Bounds, Context, ElementId, Hsla, PathBuilder, Pixels,
+    Point, canvas, div, point, prelude::*, px, rgb,
 };
 
 use crate::heat;
@@ -23,6 +23,9 @@ use crate::{
     ACCENT, ConcedeRoot, DIVIDER, FAINT, MUTED, PANEL, ROW_HOVER, ROW_SELECTED, TEXT,
     centered_message, horizontal_scrollbar, vertical_scrollbar,
 };
+
+/// How long a box glows after change lands in it (`live`).
+const PULSE: std::time::Duration = std::time::Duration::from_millis(1400);
 
 /// The width the map is laid out for before the view has been measured.
 const FALLBACK_WIDTH: f32 = 1200.0;
@@ -1039,6 +1042,15 @@ impl ConcedeRoot {
                     None => ROW_BG,
                 }
             };
+            // Where change just landed (`live`): the box lights up and fades back.
+            let pulse = hot.and_then(|(h, _)| {
+                arch.nodes[index]
+                    .members
+                    .iter()
+                    .filter_map(|&m| self.ws.pulses.get(&arch.components.components[m].id))
+                    .max()
+                    .map(|&seq| (seq, h))
+            });
             let row = div()
                 .id(("arch-box", index))
                 .absolute()
@@ -1090,7 +1102,17 @@ impl ConcedeRoot {
                         .text_color(rgb(if is_selected { TEXT } else { tag_color }))
                         .child(tag),
                 );
-            Some(row)
+            Some(match pulse {
+                Some((seq, h)) => row
+                    .with_animation(
+                        ElementId::NamedInteger(format!("arch-pulse-{seq}").into(), index as u64),
+                        // Squared: the glow holds a moment, then fades.
+                        Animation::new(PULSE).with_easing(|t| t * t),
+                        move |row, delta| row.bg(rgb(heat::pulse_bg(background, h, 1.0 - delta))),
+                    )
+                    .into_any_element(),
+                None => row.into_any_element(),
+            })
         });
 
         let graph = div()

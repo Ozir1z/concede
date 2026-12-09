@@ -78,12 +78,14 @@ impl ConcedeRoot {
             self.ws.stale.map = false;
             self.ws.stale.changes = false;
         } else if stale.map {
+            self.ws.pulse_next = true;
             self.ws.stale.map = false;
             self.ws.stale.changes = false;
             self.start_map_reload(cx);
         } else if stale.changes {
             // A read already running just reads once more after it (`changes_again`).
             self.ws.stale.changes = false;
+            self.ws.pulse_next = true;
             self.start_changes_load(cx);
         }
         // An inbox read under way may predate the new record: wait for it, then read again.

@@ -66,6 +66,15 @@ pub(crate) fn quiet_border(heat: Heat) -> u32 {
     blend(DIVIDER, heat_color(heat), QUIET_BORDER_BLEND)
 }
 
+/// How far a pulse lifts a box toward its change colour at its brightest.
+const PULSE_BLEND: f32 = 0.55;
+
+/// A pulsing box's background, `t` from 1.0 (brightest, as the change lands) fading to 0.0
+/// (back to `base`).
+pub(crate) fn pulse_bg(base: u32, heat: Heat, t: f32) -> u32 {
+    blend(base, heat_color(heat), PULSE_BLEND * t)
+}
+
 /// Linearly blend two `0xRRGGBB` colours, `t` in `0.0..=1.0` (0 = `base`, 1 = `target`).
 fn blend(base: u32, target: u32, t: f32) -> u32 {
     let t = t.clamp(0.0, 1.0);
