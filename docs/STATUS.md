@@ -19,7 +19,10 @@ disturb the agent. The single ordered list lives in `plans/close-the-loop.md`; i
 3. ✅ Run lifecycle into core (2026-12-09): `RunSession` / `follow_run` / `prune_runs`,
    `agent_run` split into stream, files, process and session; the layered layout engine
    deleted (only `redundant_edges` lived on, now in `components`).
-4. ⏳ Live presence for the checkout (`notify` file watcher) + `e` opens your editor.
+4. ✅ Live presence for the checkout (2026-12-09, ADR 0030): `notify` watcher in core with
+   classified, debounced batches and ignored paths dropped; the app re-reads the change set,
+   map (keeping your place) and inbox as files land; a project pulses when change lands in
+   it; `e` opens the selection in your editor. Awaiting the user's live check with Claude Code.
 5. Step D: an agent from a node, with a replaying fake agent.
 6. Reads capture and blind spots (ADR 0024).
 7. Level 3 heat and the story lens on the core projection, then the editor from step 2b.

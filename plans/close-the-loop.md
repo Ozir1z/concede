@@ -42,29 +42,32 @@ Three commits (`bd7ccf7`, `758133f`, `1c8d9da`), behaviour unchanged:
 - Not done, on purpose: the worktree side still opens `GitCli` directly (a `ChangeStore` for
   the root can't open another worktree; worth a trait method only with a second backend).
 
-## 4. Live presence for the checkout (plan accepted 2026-12-09, next)
+## 4. Live presence for the checkout ✅ built 2026-12-09 (awaiting the user's live check)
 
-`notify` approved (not in the lockfile yet: a new dependency). Four commits:
+Four commits (`64a7ba9`, `512d4b8`, `8d31fe0`, `bf3a0d2`), ADR 0030:
 
-1. **Core watcher** (`concede_core::watch`): one recursive `notify` watcher on the repo;
-   events batched until ~250 ms quiet (at most 1 s). Each batch is classified into
-   `Refresh { changes, map, inbox }`: source edits or `.git/HEAD` / index / refs moves →
-   change set; an added or removed `.cs` / `.csproj` → map; `.concede/{decisions,captures,
-   events}` → inbox. `.concede/runs`, `.concede/worktrees` and other `.git/` internals are
-   skipped; ignored paths (build output) dropped with one `git check-ignore --stdin` per batch
-   via a new `ChangeStore::ignored`. Classifier and debouncer are pure and unit-tested.
-2. **App wiring:** a task drains the watcher's channel every 100 ms (in memory, no disk) and
-   starts the existing background reads (the dirty flag covers reads in flight). New: a map
-   reload that keeps zoom and selection instead of resetting to home. Level 4 refreshes its
-   file when it changes on disk.
-3. **Showing it land:** a node whose heat rose pulses briefly (transient `with_animation`).
-4. **`e` key:** open the selected file at its line (Level 4, Level 3, tree, Changes list) in
-   `$CONCEDE_EDITOR` (template, e.g. `code -g {file}:{line}`), else `code -g` if on PATH,
-   else the OS default opener (no line). Spawned off the UI thread. Command building is a pure,
-   tested helper in core.
+1. **Core watcher** `concede_core::watch`: one recursive `notify` watcher; batches after 250 ms
+   quiet (max 1 s) classified into `Refresh { changes, map, inbox }`; ignored paths dropped via
+   `ChangeStore::ignored` (`git check-ignore -z --stdin`). `run_git` writes stdin on a thread
+   (large inputs deadlocked).
+2. **App wiring** (`live.rs`): every workspace starts a watcher; a 100 ms tick drains it and
+   starts the existing reads. A map re-read keeps the old map on screen and restores level,
+   selection and tree folds by name (`MapPlace`, `FileTree::keys`). Level 4 follows through
+   `refresh_code`. Parked workspaces keep stale marks until shown.
+3. **Pulse:** a Level 1 box whose heat changed from a watcher read glows and fades (1.4 s).
+4. **`e`:** opens the Changes list / tree / Level 4 / Level 3 selection at its line in
+   `$CONCEDE_EDITOR` (template), else `code -g`, else the OS opener (`concede_core::editor`).
 
-Done when: Claude Code edits eShopOnWeb from a terminal and the map changes as it works (the
-user checks this in the app).
+Checked by Claude on eShopOnWeb (Windows, snapshots): shell edits light the project within
+~1.5 s, ignored `obj/` files don't count, a map re-read keeps Level 3 and the selection, an
+idle app stays quiet, frames under 5 ms, the pulse caught mid-glow, `e` hands over the right
+file and line (a fake editor recorded them).
+
+**Done when (the user):** Claude Code edits eShopOnWeb from a terminal and the map changes as
+it works. Also worth a look: `e` with your real editor, and how the pulse feels.
+
+Not done, on purpose: a `.cs` content edit doesn't re-read the map (a new type in an existing
+file shows after the next added/removed file); Level 3 doesn't pulse (Level 3 heat is step 7).
 
 ## 5. Step D: an agent from a node
 
