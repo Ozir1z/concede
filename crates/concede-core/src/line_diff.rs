@@ -191,6 +191,61 @@ pub fn unapply<S: AsRef<str>>(current: &[S], hunks: &[DiffHunk]) -> Option<Vec<S
     Some(old)
 }
 
+/// A file's change marks, line by line, against the version its change set starts from
+/// (the branch base) and HEAD.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LiveMarks {
+    /// Per line: `None` unchanged, `Some(live)` added or changed, `live` when it differs
+    /// from HEAD too (uncommitted).
+    pub added: Vec<Option<bool>>,
+    /// Per gap (`lines + 1` of them, gap `i` is just above line `i`): lines were removed
+    /// there.
+    pub removed_above: Vec<bool>,
+    /// How many separate changes (hunks) against the base.
+    pub changes: usize,
+}
+
+/// The marks for `lines` against `base` and, when the base isn't HEAD, against `head`
+/// (`None`: the base is HEAD, so every change is uncommitted).
+pub fn live_marks<S: AsRef<str>>(
+    lines: &[S],
+    base: &[String],
+    head: Option<&[String]>,
+) -> LiveMarks {
+    let n = lines.len();
+    let changes = diff_lines(base, lines);
+    let mut live = vec![head.is_none(); n];
+    if let Some(head) = head {
+        for h in diff_lines(head, lines) {
+            let from = (h.hunk.new_start as usize).saturating_sub(1);
+            for slot in live.iter_mut().skip(from).take(h.hunk.new_lines as usize) {
+                *slot = true;
+            }
+        }
+    }
+    let mut marks = LiveMarks {
+        added: vec![None; n],
+        removed_above: vec![false; n + 1],
+        changes: changes.len(),
+    };
+    for h in &changes {
+        let (start, count) = (h.hunk.new_start as usize, h.hunk.new_lines as usize);
+        if count == 0 {
+            // A pure deletion after line `start`: the gap above line index `start`.
+            marks.removed_above[start.min(n)] = true;
+            continue;
+        }
+        for i in start - 1..(start - 1 + count).min(n) {
+            marks.added[i] = Some(live[i]);
+        }
+        if h.hunk.old_lines > h.hunk.new_lines {
+            // More removed than put back: show it below the block.
+            marks.removed_above[(start - 1 + count).min(n)] = true;
+        }
+    }
+    marks
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -295,6 +350,30 @@ mod tests {
                 "same unchanged count"
             );
         }
+    }
+
+    #[test]
+    fn live_marks_split_branch_and_uncommitted_changes() {
+        let owned = |t: &str| t.split('\n').map(str::to_owned).collect::<Vec<_>>();
+        // The branch changed "b" (committed); the working tree then changed "d" and
+        // removed "e".
+        let base = owned("a\nb\nc\nd\ne\nf");
+        let head = owned("a\nB\nc\nd\ne\nf");
+        let now = lines("a\nB\nc\nD\nf");
+        let marks = live_marks(&now, &base, Some(&head));
+        assert_eq!(marks.added, [None, Some(false), None, Some(true), None]);
+        // "e" went missing below "D", above "f".
+        assert_eq!(
+            marks.removed_above,
+            [false, false, false, false, true, false]
+        );
+        assert_eq!(marks.changes, 2);
+        // With the base at HEAD, every change is live.
+        let marks = live_marks(&now, &head, None);
+        assert_eq!(marks.added, [None, None, None, Some(true), None]);
+        // A deletion at the very end marks the gap after the last line.
+        let marks = live_marks(&lines("a"), &owned("a\nb"), None);
+        assert_eq!(marks.removed_above, [false, true]);
     }
 
     #[test]

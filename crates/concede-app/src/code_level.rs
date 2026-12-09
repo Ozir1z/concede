@@ -15,6 +15,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
+use concede_core::line_diff::{LiveMarks, live_marks, unapply};
 use concede_core::{BranchDiffs, CodeMap, DiffHunk, FileStamp, RepoPath, TextBuffer};
 use gpui::{
     AnyElement, Context, ListHorizontalSizingBehavior, div, point, prelude::*, px, rgb,
@@ -107,6 +108,25 @@ pub(crate) struct CodeView {
     pub(crate) saving: bool,
     /// How the last save went, for the footer.
     pub(crate) save_note: Option<SaveNote>,
+    /// The file at the branch base and at HEAD, rebuilt from the change set, so the marks
+    /// follow typing (`live_marks`). `None` while there are no fitting marks.
+    pub(crate) old_texts: Option<Arc<OldTexts>>,
+    /// Per gap above each line (and one after the last): lines were removed there.
+    pub(crate) removed_above: Vec<bool>,
+    /// Separate changes against the base, as of `marks_revision`.
+    pub(crate) live_hunks: usize,
+    /// The buffer revision `line_marks` were worked out for.
+    pub(crate) marks_revision: u64,
+    /// A marks update is running in the background.
+    pub(crate) marks_job: bool,
+}
+
+/// A file's earlier versions, for diffing the buffer against in memory.
+pub(crate) struct OldTexts {
+    /// Where the change set starts: the branch base, or HEAD.
+    pub(crate) base: Vec<String>,
+    /// HEAD, when the base isn't HEAD.
+    pub(crate) head: Option<Vec<String>>,
 }
 
 /// A file's unsaved changes while it's off screen: put aside when another file opens or
@@ -220,6 +240,20 @@ fn same_place(old: &[CodeRow], top: usize, new: &[CodeRow]) -> usize {
 }
 
 impl CodeView {
+    /// Take marks worked out by `live_marks` as the editing view's.
+    pub(crate) fn apply_marks(&mut self, marks: &LiveMarks) {
+        self.line_marks = marks
+            .added
+            .iter()
+            .map(|added| match added {
+                Some(live) => RowChange::Added { live: *live },
+                None => RowChange::None,
+            })
+            .collect();
+        self.removed_above.clone_from(&marks.removed_above);
+        self.live_hunks = marks.changes;
+    }
+
     /// The row to scroll to on open: the focus's first line, else the first change.
     fn landing_row(&self) -> usize {
         let focus_row = self.focus.and_then(|(start, _)| {
@@ -360,6 +394,11 @@ fn load_code(root: &Path, request: CodeRequest) -> CodeView {
         line_marks: Vec::new(),
         saving: false,
         save_note: None,
+        old_texts: None,
+        removed_above: Vec::new(),
+        live_hunks: 0,
+        marks_revision: 0,
+        marks_job: false,
     };
     let file = root.join(request.path.as_str());
     // The stamp first: an edit landing during the read then shows as a change on disk.
@@ -396,14 +435,26 @@ fn load_code(root: &Path, request: CodeRequest) -> CodeView {
         }
     }
     let (rows, hunk_rows) = build_rows(&content, hunks, live, request.focus);
-    let lines = view.buffer.as_ref().map_or(0, TextBuffer::line_count);
-    let mut line_marks = vec![RowChange::None; lines];
-    for row in &rows {
-        if let Some(slot) = row.number.and_then(|n| line_marks.get_mut(n as usize - 1)) {
-            *slot = row.change;
-        }
+    // The file as it was, rebuilt from the hunks: the editing view diffs against it.
+    let rebuilt = view
+        .buffer
+        .as_ref()
+        .filter(|_| view.marks == Marks::Shown)
+        .and_then(|buffer| {
+            let current: Vec<&str> = buffer.lines().collect();
+            let base = unapply(&current, hunks)?;
+            let head = match live {
+                Some(live) => Some(unapply(&current, live)?),
+                None => None,
+            };
+            let marks = live_marks(&current, &base, head.as_deref());
+            Some((OldTexts { base, head }, marks, buffer.revision()))
+        });
+    if let Some((old, marks, revision)) = rebuilt {
+        view.apply_marks(&marks);
+        view.marks_revision = revision;
+        view.old_texts = Some(Arc::new(old));
     }
-    view.line_marks = line_marks;
     view.live_changes = rows
         .iter()
         .filter(|r| r.change == RowChange::Added { live: true })
@@ -1010,7 +1061,13 @@ impl ConcedeRoot {
             )
             .child(code)
             .child(measure);
-        let changes = view.hunk_rows.len();
+        let editing_rows =
+            view.editing || view.buffer.as_ref().is_some_and(TextBuffer::is_modified);
+        let changes = if editing_rows {
+            view.live_hunks
+        } else {
+            view.hunk_rows.len()
+        };
         let live_note = match view.live_changes {
             0 => String::new(),
             n => format!(" · {n} line{} uncommitted", if n == 1 { "" } else { "s" }),
@@ -1030,6 +1087,11 @@ impl ConcedeRoot {
             }
             0 if view.base_label.is_empty() => String::new(),
             0 => format!("no changes ({})", view.base_label),
+            n if editing_rows => format!(
+                "{n} change{} ({})",
+                if n == 1 { "" } else { "s" },
+                view.base_label
+            ),
             n => format!(
                 "change {} of {n} ({}){live_note} · n/p: next/prev",
                 (self.ws.code_hunk + 1).min(n),

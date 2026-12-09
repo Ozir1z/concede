@@ -1335,6 +1335,7 @@ impl Render for ConcedeRoot {
         // A Level 4 read queued by a key or click since the last frame starts now.
         self.start_code_load(cx);
         self.measure_cell(window);
+        self.update_live_marks(cx);
         // Keyboard-first: focus the root so key bindings reach it from the start.
         if !self.focused_once {
             self.focused_once = true;

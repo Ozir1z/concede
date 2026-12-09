@@ -33,6 +33,7 @@ const CARET: u32 = 0xf0f0f0;
 const SELECTION: u32 = 0x33406a;
 const ADDED_MARK: u32 = 0xe5b567;
 const COMMITTED_MARK: u32 = 0x7a6a4c;
+const REMOVED_MARK: u32 = 0xc9625b;
 
 /// An editing command from the keymap (`undo`, `redo`, `cut`, `copy`, `paste_text`,
 /// `select_all`).
@@ -666,7 +667,6 @@ impl ConcedeRoot {
         let cell = self.edit_geom.get().cell;
         let (start, end) = buffer.selection().range();
         let caret = view.editing.then(|| buffer.caret());
-        let marks = !buffer.is_modified();
         range
             .filter(|&i| i < buffer.line_count())
             .map(|i| {
@@ -685,7 +685,8 @@ impl ConcedeRoot {
                     };
                     (from, to)
                 });
-                let mark = match view.line_marks.get(i).filter(|_| marks) {
+                let removed = view.removed_above.get(i).copied().unwrap_or(false);
+                let mark = match view.line_marks.get(i) {
                     Some(RowChange::Added { live: true }) => Some(ADDED_MARK),
                     Some(RowChange::Added { live: false }) => Some(COMMITTED_MARK),
                     _ => None,
@@ -710,10 +711,23 @@ impl ConcedeRoot {
                     )
                     .child(
                         div()
+                            .relative()
                             .w(px(3.0))
                             .flex_none()
                             .mr_3()
-                            .when_some(mark, |d, mark| d.bg(rgb(mark))),
+                            .when_some(mark, |d, mark| d.bg(rgb(mark)))
+                            // Lines removed just above: a short red tick across the gutter.
+                            .when(removed, |d| {
+                                d.child(
+                                    div()
+                                        .absolute()
+                                        .top(px(-1.0))
+                                        .left(px(-4.0))
+                                        .w(px(10.0))
+                                        .h(px(2.0))
+                                        .bg(rgb(REMOVED_MARK)),
+                                )
+                            }),
                     )
                     .child(
                         div()
@@ -760,6 +774,63 @@ impl ConcedeRoot {
         (0..buffer.line_count())
             .max_by_key(|&i| buffer.line(i).len())
             .unwrap_or(0)
+    }
+
+    /// After an edit, work the change marks out again in the background (a line diff of the
+    /// buffer against the file at the base and HEAD). One update at a time; one that comes
+    /// back to an older buffer is followed by the next at the following frame.
+    pub(crate) fn update_live_marks(&mut self, cx: &mut Context<Self>) {
+        let ws_id = self.ws.id;
+        let Some(view) = self.ws.code_view.as_mut() else {
+            return;
+        };
+        let (Some(buffer), Some(old)) = (&view.buffer, &view.old_texts) else {
+            return;
+        };
+        if view.marks_job || buffer.revision() == view.marks_revision {
+            return;
+        }
+        let revision = buffer.revision();
+        let lines: Vec<String> = buffer.lines().map(str::to_owned).collect();
+        let old = old.clone();
+        let for_texts = old.clone();
+        view.marks_job = true;
+        cx.spawn(async move |this, cx| {
+            let started = std::time::Instant::now();
+            let marks = cx
+                .background_executor()
+                .spawn(async move {
+                    concede_core::line_diff::live_marks(&lines, &old.base, old.head.as_deref())
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.ws.id != ws_id {
+                    return;
+                }
+                let Some(view) = this.ws.code_view.as_mut() else {
+                    return;
+                };
+                // Only for the versions it diffed against (a re-read brings new ones).
+                if !view
+                    .old_texts
+                    .as_ref()
+                    .is_some_and(|o| std::sync::Arc::ptr_eq(o, &for_texts))
+                {
+                    return;
+                }
+                view.marks_job = false;
+                view.apply_marks(&marks);
+                view.marks_revision = revision;
+                if std::env::var_os("CONCEDE_FRAME_TRACE").is_some() {
+                    eprintln!(
+                        "concede: live marks in {:.1}ms",
+                        crate::millis(started.elapsed())
+                    );
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     /// Measure the code font's cell width once (it's monospace).
