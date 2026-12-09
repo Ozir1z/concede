@@ -12,6 +12,12 @@ Concede records two things while an agent works (ADR 0007):
 Captures that no decision claims show up in `concede inbox` as **unexplained changes**,
 so nothing goes unrecorded when an agent forgets to log.
 
+The same hook also records **reads** (ADR 0024): what a `Read` or `Grep` showed the agent.
+They go to `.concede/reads/<session>.jsonl`, which is git-ignored because reads are many
+and local. The app sets them against the dependency map: code the change affects that the
+agent never opened is a blind spot. A read is a lower bound: a shell command such as `cat`
+shows code without a read event.
+
 ## Setup
 
 1. Install the CLI so `concede` is on your PATH:
@@ -69,3 +75,10 @@ The parser was written against real payloads (sanitised copies in
 - A `Write` that creates a file sends an empty `structuredPatch`; Concede then diffs the
   file with git instead.
 - The payload has no model name; agents pass theirs to `record_decision`.
+- `Read`: `tool_response.file` has `startLine`, `numLines` and `totalLines`, so a partial
+  read records its lines.
+- `Grep`: in `files_with_matches` mode, `tool_response.filenames` lists files relative to
+  the payload's `cwd` (with `\` on Windows); those count as searched, not opened. In
+  `content` mode `filenames` is empty, and `content` holds `path:line:text` lines; those
+  lines count as opened.
+- `Glob` returns names only and isn't recorded.

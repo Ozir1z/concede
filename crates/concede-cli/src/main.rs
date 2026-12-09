@@ -241,6 +241,24 @@ fn capture(repo: Option<&Path>) {
         eprintln!("concede capture: can't read stdin: {e}");
         return;
     }
+    // Reads (ADR 0024): what a Read or Grep showed the agent, kept git-ignored.
+    if let Ok(Some(reads)) = hooks::claude_code_reads(&payload) {
+        let Some(first) = reads.files.first() else {
+            return;
+        };
+        let start = repo
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| existing_parent(&first.path));
+        let Ok(concede) = Concede::discover(&start) else {
+            return;
+        };
+        if let Err(e) = concede.record_reads(reads) {
+            let message = format!("recording reads: {e:#}");
+            eprintln!("concede capture: {message}");
+            let _ = concede.store().log_capture_error(&message);
+        }
+        return;
+    }
     let input = match hooks::claude_code_capture(&payload) {
         Ok(Some(input)) => input,
         Ok(None) => return,

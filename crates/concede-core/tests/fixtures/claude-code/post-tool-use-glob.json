@@ -1,0 +1,28 @@
+{
+  "session_id": "00000000-0000-4000-8000-000000000002",
+  "transcript_path": "C:/Users/user/.claude/projects/C--repo/00000000-0000-4000-8000-000000000002.jsonl",
+  "cwd": "C:\\repo",
+  "prompt_id": "00000000-0000-4000-8000-0000000000aa",
+  "permission_mode": "default",
+  "effort": {
+    "level": "medium"
+  },
+  "hook_event_name": "PostToolUse",
+  "tool_name": "Glob",
+  "tool_input": {
+    "pattern": "**/CatalogItem.cs"
+  },
+  "tool_response": {
+    "filenames": [
+      "src\\ApplicationCore\\Entities\\CatalogItem.cs",
+      "src\\BlazorShared\\Models\\CatalogItem.cs"
+    ],
+    "durationMs": 156,
+    "numFiles": 2,
+    "truncated": false,
+    "totalMatches": 2,
+    "countIsComplete": true
+  },
+  "tool_use_id": "toolu_fixture",
+  "duration_ms": 157
+}

@@ -1,0 +1,29 @@
+{
+  "session_id": "00000000-0000-4000-8000-000000000002",
+  "transcript_path": "C:/Users/user/.claude/projects/C--repo/00000000-0000-4000-8000-000000000002.jsonl",
+  "cwd": "C:\\repo",
+  "prompt_id": "00000000-0000-4000-8000-0000000000aa",
+  "permission_mode": "default",
+  "effort": {
+    "level": "medium"
+  },
+  "hook_event_name": "PostToolUse",
+  "tool_name": "Read",
+  "tool_input": {
+    "file_path": "C:\\repo\\src\\ApplicationCore\\Entities\\CatalogItem.cs",
+    "offset": 30,
+    "limit": 16
+  },
+  "tool_response": {
+    "type": "text",
+    "file": {
+      "filePath": "C:\\repo\\src\\ApplicationCore\\Entities\\CatalogItem.cs",
+      "content": "        PictureUri = pictureUri;\n    }\n\n    public void UpdateDetails(CatalogItemDetails details)\n    {\n        Guard.Against.NullOrEmpty(details.Name, nameof(details.Name));\n        Guard.Against.NullOrEmpty(details.Description, nameof(details.Description));\n        Guard.Against.NegativeOrZero(details.Price, nameof(details.Price));\n\n        Name = details.Name;\n        Description = details.Description;\n        Price = details.Price;\n    }\n\n    public void UpdateBrand(int catalogBrandId)\n    {",
+      "numLines": 16,
+      "startLine": 30,
+      "totalLines": 80
+    }
+  },
+  "tool_use_id": "toolu_fixture",
+  "duration_ms": 21
+}

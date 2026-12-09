@@ -285,6 +285,39 @@ fn capture_never_fails_the_agent() {
 }
 
 #[test]
+fn capture_records_reads_out_of_git() {
+    let repo = Repo::new();
+    std::fs::create_dir_all(repo.path().join("src")).unwrap();
+    repo.write("src/A.cs", "class A {}\n");
+    repo.write("src/B.cs", "class B { A a; }\n");
+    let read = json!({ "session_id": "s-1", "cwd": repo.path(), "tool_name": "Read",
+        "tool_input": { "file_path": repo.path().join("src/A.cs") },
+        "tool_response": { "type": "text", "file": { "startLine": 1, "numLines": 1, "totalLines": 1 } } });
+    let grep = json!({ "session_id": "s-1", "cwd": repo.path(), "tool_name": "Grep",
+        "tool_input": { "pattern": "A", "output_mode": "files_with_matches" },
+        "tool_response": { "mode": "files_with_matches", "filenames": ["src/B.cs", "src/Gone.cs"] } });
+    for payload in [read, grep] {
+        let out = repo.run(&["capture"], Some(&payload.to_string()));
+        assert!(out.status.success());
+    }
+    let text = std::fs::read_to_string(repo.path().join(".concede/reads/s-1.jsonl")).unwrap();
+    let lines: Vec<Value> = text
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(lines.len(), 2, "{text}");
+    assert_eq!(lines[0]["path"], "src/A.cs");
+    assert_eq!(lines[0]["kind"], "opened");
+    assert!(lines[0].get("lines").is_none(), "the whole file");
+    assert_eq!(lines[1]["path"], "src/B.cs");
+    assert_eq!(lines[1]["kind"], "searched");
+    let ignore = std::fs::read_to_string(repo.path().join(".concede/.gitignore")).unwrap();
+    assert!(ignore.lines().any(|l| l == "reads/"), "{ignore}");
+    // A read is not an edit: no capture.
+    assert!(!repo.path().join(".concede/captures").exists());
+}
+
+#[test]
 fn log_reads_json_from_stdin_and_reports_bad_input() {
     let repo = Repo::new();
     repo.write("a.txt", "one\n");

@@ -109,6 +109,31 @@ impl Store {
         })
     }
 
+    /// Make sure `.concede/.gitignore` has the line `entry`, creating the folder and the
+    /// file as needed (local-only files: the capture error log, the reads).
+    pub fn ensure_ignored(&self, entry: &str) -> Result<()> {
+        let io = |path: &Path| {
+            let path = path.to_path_buf();
+            move |source| Error::Io { path, source }
+        };
+        fs::create_dir_all(&self.dir).map_err(io(&self.dir))?;
+        let ignore = self.dir.join(".gitignore");
+        let mut text = match fs::read_to_string(&ignore) {
+            Ok(text) => text,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(e) => return Err(io(&ignore)(e)),
+        };
+        if text.lines().any(|l| l.trim() == entry) {
+            return Ok(());
+        }
+        if !text.is_empty() && !text.ends_with('\n') {
+            text.push('\n');
+        }
+        text.push_str(entry);
+        text.push('\n');
+        fs::write(&ignore, text).map_err(io(&ignore))
+    }
+
     /// Append a line to `.concede/capture-errors.log`, which is kept out of git by a
     /// `.concede/.gitignore` created on first use. Hooks must never fail the agent, so
     /// capture problems land here instead (ADR 0007).
@@ -117,12 +142,7 @@ impl Store {
             let path = path.to_path_buf();
             move |source| Error::Io { path, source }
         };
-        fs::create_dir_all(&self.dir).map_err(io(&self.dir))?;
-
-        let ignore = self.dir.join(".gitignore");
-        if !ignore.exists() {
-            fs::write(&ignore, format!("{CAPTURE_ERRORS}\n")).map_err(io(&ignore))?;
-        }
+        self.ensure_ignored(CAPTURE_ERRORS)?;
 
         let path = self.dir.join(CAPTURE_ERRORS);
         let mut file = fs::OpenOptions::new()

@@ -311,6 +311,40 @@ impl<C: ChangeStore> Concede<C> {
         }
     }
 
+    /// Record what a `Read` or `Grep` showed the agent (ADR 0024) under
+    /// `.concede/reads/`, which is git-ignored. Paths outside the repository, and names that
+    /// aren't files (a search's context lines), are dropped. Returns how many were recorded.
+    pub fn record_reads(&self, input: crate::hooks::HookReads) -> Result<usize> {
+        let at = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let root = self.vcs.root();
+        let records: Vec<crate::reads::ReadRecord> = input
+            .files
+            .iter()
+            .filter_map(|file| {
+                let path = self.repo_path(&file.path).ok()?;
+                root.join(path.as_str()).is_file().then_some(())?;
+                let lines = file
+                    .lines
+                    .filter(|&(start, end)| start >= 1 && start <= end)
+                    .map(|(start, end)| [start, end]);
+                Some(crate::reads::ReadRecord {
+                    at: at.clone(),
+                    session: input.session.clone(),
+                    tool: input.tool.clone(),
+                    path,
+                    kind: file.kind,
+                    lines,
+                })
+            })
+            .collect();
+        if records.is_empty() {
+            return Ok(0);
+        }
+        self.store.ensure_ignored(crate::reads::READS_DIR_IGNORE)?;
+        crate::reads::append_reads(self.store.dir(), &records)?;
+        Ok(records.len())
+    }
+
     /// Record a hook capture (ADR 0007). Returns `None` when the path is outside the
     /// repository or the edit changed nothing.
     pub fn record_capture(&self, input: NewCapture) -> Result<Option<Capture>> {

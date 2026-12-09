@@ -17,6 +17,7 @@ use serde_json::Value;
 
 use crate::concede::NewCapture;
 use crate::model::{AgentInfo, Hunk};
+use crate::reads::ReadKind;
 
 /// The agent tool name recorded for Claude Code captures.
 pub const CLAUDE_CODE: &str = "claude-code";
@@ -30,6 +31,9 @@ const EDIT_TOOLS: [&str; 4] = ["Edit", "Write", "MultiEdit", "NotebookEdit"];
 struct PostToolUse {
     #[serde(default)]
     session_id: Option<String>,
+    /// The agent's working directory: search results name files relative to it.
+    #[serde(default)]
+    cwd: Option<String>,
     tool_name: String,
     #[serde(default)]
     tool_input: Value,
@@ -84,6 +88,159 @@ pub fn claude_code_capture(payload: &str) -> Result<Option<NewCapture>, serde_js
         path: PathBuf::from(path),
         hunks,
     }))
+}
+
+/// Claude Code's tools that show the agent code (ADR 0024). `Glob` only lists names.
+const READ_TOOLS: [&str; 2] = ["Read", "Grep"];
+
+/// One file a read-type tool showed the agent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HookRead {
+    /// As the payload names it: absolute, or relative to `cwd` (search results).
+    pub path: PathBuf,
+    pub kind: ReadKind,
+    /// The lines it saw (1-based, inclusive), when not the whole file.
+    pub lines: Option<(u32, u32)>,
+}
+
+/// What a `Read` or `Grep` showed the agent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HookReads {
+    pub session: Option<String>,
+    pub tool: String,
+    pub files: Vec<HookRead>,
+}
+
+/// Parse a Claude Code PostToolUse payload of a tool that shows code: `Read` (the file,
+/// and its lines when only part was read) and `Grep` (files whose names it listed as
+/// searched; files whose lines it printed as opened at those lines). `Ok(None)` for
+/// other tools. Checked against real payloads (`post-tool-use-read-range.json`,
+/// `-grep-files.json`, `-grep-content.json`).
+pub fn claude_code_reads(payload: &str) -> Result<Option<HookReads>, serde_json::Error> {
+    let event: PostToolUse = serde_json::from_str(payload)?;
+    if !READ_TOOLS.contains(&event.tool_name.as_str()) {
+        return Ok(None);
+    }
+    let cwd = event.cwd.as_deref().map(PathBuf::from);
+    let resolve = |name: &str| match &cwd {
+        Some(cwd) if !std::path::Path::new(name).is_absolute() => cwd.join(name),
+        _ => PathBuf::from(name),
+    };
+    let response = &event.tool_response;
+    let mut files = Vec::new();
+    if event.tool_name == "Read" {
+        let path = event
+            .tool_input
+            .get("file_path")
+            .and_then(Value::as_str)
+            .filter(|p| !p.is_empty());
+        if let Some(path) = path {
+            files.push(HookRead {
+                path: resolve(path),
+                kind: ReadKind::Opened,
+                lines: read_lines(response.get("file").unwrap_or(&Value::Null)),
+            });
+        }
+    } else if response.get("mode").and_then(Value::as_str) == Some("content") {
+        let text = response
+            .get("content")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let mut by_file: Vec<(String, Vec<u32>)> = Vec::new();
+        for (name, line) in text.lines().filter_map(grep_line) {
+            let at = match by_file.iter().position(|(n, _)| n == name) {
+                Some(i) => i,
+                None => {
+                    by_file.push((name.to_owned(), Vec::new()));
+                    by_file.len() - 1
+                }
+            };
+            by_file[at].1.extend(line);
+        }
+        for (name, mut lines) in by_file {
+            lines.sort_unstable();
+            lines.dedup();
+            let path = resolve(&name);
+            if lines.is_empty() {
+                // Printed without line numbers: it saw some of the text, not where.
+                files.push(HookRead {
+                    path,
+                    kind: ReadKind::Opened,
+                    lines: None,
+                });
+                continue;
+            }
+            for (start, end) in runs(&lines) {
+                files.push(HookRead {
+                    path: path.clone(),
+                    kind: ReadKind::Opened,
+                    lines: Some((start, end)),
+                });
+            }
+        }
+    } else {
+        for name in response
+            .get("filenames")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+        {
+            files.push(HookRead {
+                path: resolve(name),
+                kind: ReadKind::Searched,
+                lines: None,
+            });
+        }
+    }
+    Ok(Some(HookReads {
+        session: event.session_id,
+        tool: event.tool_name,
+        files,
+    }))
+}
+
+/// The lines a `Read` returned (`file.startLine`, `numLines`, `totalLines`); `None` when
+/// it was the whole file or the payload doesn't say.
+fn read_lines(file: &Value) -> Option<(u32, u32)> {
+    let n = |key: &str| file.get(key).and_then(Value::as_u64).map(|v| v as u32);
+    let (start, count) = (n("startLine")?, n("numLines")?);
+    let whole = start <= 1 && n("totalLines").is_some_and(|total| count >= total);
+    (count > 0 && !whole).then(|| (start.max(1), start.max(1) + count - 1))
+}
+
+/// A `Grep` content line, `path:12:text` (with `-n`) or `path:text`: the path and the
+/// line number if there is one. Context lines (`path-12-text`) and separators are skipped
+/// by the caller finding no file there.
+fn grep_line(line: &str) -> Option<(&str, Option<u32>)> {
+    // A Windows drive (`C:\…`) isn't the separator.
+    let skip = if line.as_bytes().get(1) == Some(&b':') {
+        2
+    } else {
+        0
+    };
+    let colon = line[skip..].find(':')? + skip;
+    let (name, rest) = (&line[..colon], &line[colon + 1..]);
+    if name.is_empty() {
+        return None;
+    }
+    let number = rest
+        .split_once(':')
+        .and_then(|(n, _)| n.parse::<u32>().ok())
+        .filter(|&n| n > 0);
+    Some((name, number))
+}
+
+/// Sorted line numbers as runs of consecutive lines.
+fn runs(lines: &[u32]) -> Vec<(u32, u32)> {
+    let mut out: Vec<(u32, u32)> = Vec::new();
+    for &line in lines {
+        match out.last_mut() {
+            Some((_, end)) if *end + 1 == line => *end = line,
+            _ => out.push((line, line)),
+        }
+    }
+    out
 }
 
 /// Split one context hunk into `-U0` hunks: each run of consecutive `-`/`+` lines is one
@@ -193,6 +350,67 @@ mod tests {
             "a read isn't an edit"
         );
         assert!(claude_code_capture("not json").is_err());
+    }
+
+    const READ_RANGE: &str =
+        include_str!("../tests/fixtures/claude-code/post-tool-use-read-range.json");
+    const GREP_FILES: &str =
+        include_str!("../tests/fixtures/claude-code/post-tool-use-grep-files.json");
+    const GREP_CONTENT: &str =
+        include_str!("../tests/fixtures/claude-code/post-tool-use-grep-content.json");
+    const GLOB: &str = include_str!("../tests/fixtures/claude-code/post-tool-use-glob.json");
+
+    #[test]
+    fn a_partial_read_records_its_lines() {
+        let reads = claude_code_reads(READ_RANGE).unwrap().unwrap();
+        assert_eq!(reads.tool, "Read");
+        assert_eq!(
+            reads.session.as_deref(),
+            Some("00000000-0000-4000-8000-000000000002")
+        );
+        assert_eq!(reads.files.len(), 1);
+        let file = &reads.files[0];
+        assert!(file.path.ends_with("CatalogItem.cs"), "{:?}", file.path);
+        assert_eq!(file.kind, ReadKind::Opened);
+        assert_eq!(file.lines, Some((30, 45)));
+    }
+
+    #[test]
+    fn grep_lists_searched_files_or_opens_the_lines_it_printed() {
+        let reads = claude_code_reads(GREP_FILES).unwrap().unwrap();
+        assert_eq!(reads.files.len(), 3);
+        assert!(reads.files.iter().all(|f| f.kind == ReadKind::Searched));
+        // Relative names are resolved against the payload's cwd.
+        assert!(
+            reads.files[1]
+                .path
+                .ends_with("UpdateCatalogItemEndpoint.cs")
+        );
+        assert!(reads.files[1].path.starts_with("C:"));
+
+        let reads = claude_code_reads(GREP_CONTENT).unwrap().unwrap();
+        assert_eq!(reads.files.len(), 3, "{:?}", reads.files);
+        assert!(reads.files.iter().all(|f| f.kind == ReadKind::Opened));
+        assert_eq!(reads.files[0].lines, Some((7, 7)));
+        assert!(reads.files[0].path.ends_with("CatalogItem.cs"));
+        assert!(claude_code_reads(GLOB).unwrap().is_none(), "names only");
+        assert!(claude_code_reads(EDIT).unwrap().is_none());
+    }
+
+    #[test]
+    fn grep_lines_and_runs() {
+        assert_eq!(
+            grep_line("src/A.cs:12:x = a ? b : c"),
+            Some(("src/A.cs", Some(12)))
+        );
+        assert_eq!(grep_line("src/A.cs:var x"), Some(("src/A.cs", None)));
+        assert_eq!(grep_line("C:/r/A.cs:3:x"), Some(("C:/r/A.cs", Some(3))));
+        assert_eq!(grep_line("--"), None);
+        assert_eq!(runs(&[1, 2, 3, 7, 9, 10]), [(1, 3), (7, 7), (9, 10)]);
+        let whole = serde_json::json!({"startLine": 1, "numLines": 80, "totalLines": 80});
+        assert_eq!(read_lines(&whole), None);
+        let part = serde_json::json!({"startLine": 1, "numLines": 20, "totalLines": 80});
+        assert_eq!(read_lines(&part), Some((1, 20)));
     }
 
     #[test]

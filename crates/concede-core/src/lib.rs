@@ -31,6 +31,7 @@ pub mod id;
 pub mod linemap;
 pub mod log;
 pub mod model;
+pub mod reads;
 pub mod schema;
 pub mod store;
 pub mod text_buffer;
