@@ -47,7 +47,7 @@ pub use change_set::{
     BranchChanges, BranchDiffs, ChangeBase, ChangeFacts, ChangeSet, ChangeSpan, FACT_CHANGED_LINES,
     FACT_UNREVIEWED, Heat,
 };
-pub use change_store::{BranchBase, BranchDiff, ChangeStore, DiffHunk, FileDiffs};
+pub use change_store::{BranchBase, BranchDiff, ChangeStore, DiffHunk, FileDiffs, WorktreeCleanup};
 pub use code_map::{CodeMap, Edge, Language, Location, MapNode, MapProblem, MapStep, NodeKind};
 pub use components::{Component, ComponentEdge, ComponentMap, DepStatus};
 pub use concede::{
@@ -76,7 +76,7 @@ pub use model::{
     AgentInfo, Alternative, BlobId, Capture, Change, CommitId, Decision, Event, EventKind, Hunk,
     LineRange, RepoPath, ReviewStatus, SCHEMA_VERSION, Source,
 };
-pub use store::{LoadWarning, Loaded, Store};
+pub use store::{DATA_DIR, LoadWarning, Loaded, Store};
 pub use text_buffer::{Indent, LineChange, LineEnding, NotText, Pos, Selection, TextBuffer};
 
 /// The product name shown in the UI and CLI.

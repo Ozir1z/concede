@@ -69,6 +69,12 @@ git merge concede/<id>            # keep them
 git worktree remove .concede/worktrees/<id> && git branch -D concede/<id>   # drop them
 ```
 
+The commit includes new files made by commands (`dotnet new`, a script), not only those the
+edit tools wrote; ignored files (build output) stay out. A run that changed nothing removes
+its worktree and branch. Concede never deletes a worktree with uncommitted files or a branch
+with commits: `concede run --prune` removes finished runs that carry no work (after a crash or
+Ctrl-C, say) and lists what it kept.
+
 If the repo keeps a Concede decision log (`docs/capture.md`), each sub-agent records its own
 decisions, all under one intent named after the run (so the run is one story), and the commit includes them, so `concede why` on the run's branch shows who
 changed what and why.

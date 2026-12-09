@@ -148,6 +148,9 @@ pub struct RunArgs {
     /// Write a commented starter .concede/agents.toml and exit.
     #[arg(long)]
     pub init: bool,
+    /// Remove finished runs' worktrees and branches that carry no work, and exit.
+    #[arg(long, conflicts_with_all = ["task", "here", "dry_run", "replay", "init"])]
+    pub prune: bool,
 }
 
 #[derive(Debug, Args)]

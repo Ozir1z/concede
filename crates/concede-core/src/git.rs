@@ -9,8 +9,8 @@ use std::sync::{Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Duration;
 
 use crate::change_store::{
-    BranchBase, BranchDiff, ChangeStore, DiffHunk, FileDiffs, parse_diff_hunks, parse_file_diffs,
-    parse_hunk_headers,
+    BranchBase, BranchDiff, ChangeStore, DiffHunk, FileDiffs, WorktreeCleanup, parse_diff_hunks,
+    parse_file_diffs, parse_hunk_headers,
 };
 use crate::error::{Error, Result};
 use crate::model::{BlobId, CommitId, Hunk, RepoPath};
@@ -219,16 +219,36 @@ impl ChangeStore for GitCli {
         self.untracked_files()
     }
 
-    fn remove_worktree(&self, path: &Path, branch: &str) -> Result<()> {
-        let path = path.as_os_str();
-        self.git([
-            OsStr::new("worktree"),
-            OsStr::new("remove"),
-            OsStr::new("--force"),
-            path,
-        ])?;
+    fn remove_empty_worktree(
+        &self,
+        path: &Path,
+        branch: &str,
+        base: &CommitId,
+    ) -> Result<WorktreeCleanup> {
+        if path.exists() {
+            let status =
+                GitCli::open(path)?.git(["status", "--porcelain", "--untracked-files=all"])?;
+            if !status.trim().is_empty() {
+                return Ok(WorktreeCleanup::HasChanges);
+            }
+        }
+        if self.resolve(&format!("refs/heads/{branch}"))?.as_ref() != Some(base) {
+            return Ok(WorktreeCleanup::HasCommits);
+        }
+        if path.exists() {
+            // No --force: git itself refuses again if anything appeared since the check.
+            self.git([
+                OsStr::new("worktree"),
+                OsStr::new("remove"),
+                path.as_os_str(),
+            ])?;
+        } else {
+            self.git(["worktree", "prune"])?; // the folder was deleted by hand
+        }
+        // -D, not -d: `-d` asks whether the branch is merged into *this* checkout's HEAD,
+        // which may have moved on. The branch was just checked to point at `base`.
         self.git(["branch", "-D", "--quiet", branch])?;
-        Ok(())
+        Ok(WorktreeCleanup::Removed)
     }
 
     fn commit_changes(&self, message: &str, new_files: &[RepoPath]) -> Result<Option<CommitId>> {
@@ -870,16 +890,54 @@ pub(crate) mod tests {
     fn add_worktree_checks_out_head_on_a_new_branch() {
         let repo = TestRepo::new();
         repo.write("a.txt", "a\n");
-        repo.commit_all("base");
+        let base = repo.commit_all("base");
         let other = tempfile::tempdir().unwrap();
         let path = other.path().join("wt");
         repo.store().add_worktree(&path, "concede/try").unwrap();
         assert_eq!(fs::read_to_string(path.join("a.txt")).unwrap(), "a\n");
         assert!(repo.git(&["branch", "--list"]).contains("concede/try"));
         assert!(repo.store().add_worktree(&path, "concede/try").is_err());
-        repo.store().remove_worktree(&path, "concede/try").unwrap();
+        // Ignored files (build output) don't count as work.
+        fs::write(repo.path().join(".git/info/exclude"), "bin/\n").unwrap();
+        fs::create_dir_all(path.join("bin")).unwrap();
+        fs::write(path.join("bin/out.dll"), "build output").unwrap();
+        let cleanup = repo
+            .store()
+            .remove_empty_worktree(&path, "concede/try", &base);
+        assert_eq!(cleanup.unwrap(), WorktreeCleanup::Removed);
         assert!(!path.exists());
         assert!(!repo.git(&["branch", "--list"]).contains("concede/try"));
+    }
+
+    #[test]
+    fn a_worktree_with_work_in_it_is_never_removed() {
+        let repo = TestRepo::new();
+        repo.write("a.txt", "a\n");
+        let base = repo.commit_all("base");
+        let other = tempfile::tempdir().unwrap();
+        let path = other.path().join("wt");
+        let git = repo.store();
+        git.add_worktree(&path, "concede/try").unwrap();
+
+        // A file made by a shell command: untracked, never staged by an edit tool.
+        fs::write(path.join("made-by-bash.cs"), "x\n").unwrap();
+        let cleanup = git.remove_empty_worktree(&path, "concede/try", &base);
+        assert_eq!(cleanup.unwrap(), WorktreeCleanup::HasChanges);
+        assert!(path.join("made-by-bash.cs").exists());
+
+        // The agent committed it itself.
+        run_git(&path, ["add", "-A"], None).unwrap();
+        run_git(&path, ["commit", "-q", "-m", "agent"], None).unwrap();
+        let cleanup = git.remove_empty_worktree(&path, "concede/try", &base);
+        assert_eq!(cleanup.unwrap(), WorktreeCleanup::HasCommits);
+        assert!(path.exists());
+        assert!(git.resolve("concede/try").unwrap().is_some());
+
+        // Worktree folder deleted by hand: the branch's commits still stay.
+        fs::remove_dir_all(&path).unwrap();
+        let cleanup = git.remove_empty_worktree(&path, "concede/try", &base);
+        assert_eq!(cleanup.unwrap(), WorktreeCleanup::HasCommits);
+        assert!(git.resolve("concede/try").unwrap().is_some());
     }
 
     #[test]

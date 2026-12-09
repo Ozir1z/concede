@@ -51,8 +51,13 @@ impl Repo {
     }
 
     fn run(&self, args: &[&str], stdin: Option<&str>) -> Output {
+        self.run_with(args, stdin, &[])
+    }
+
+    fn run_with(&self, args: &[&str], stdin: Option<&str>, env: &[(&str, String)]) -> Output {
         let mut child = Command::new(CONCEDE)
             .args(args)
+            .envs(env.iter().map(|(k, v)| (k, v)))
             .current_dir(self.path())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -378,4 +383,100 @@ fn mcp_server_records_decisions_with_the_session_from_the_environment() {
     assert_eq!(inbox["sessions"][0]["session"], "mcp-session");
     assert_eq!(decision["agent"]["model"], "test-model");
     assert_eq!(decision["source"], "agent");
+}
+
+/// A stand-in `claude` on PATH that runs `script` (sh) in the run's folder.
+#[cfg(unix)]
+fn fake_claude(script: &str) -> (tempfile::TempDir, String) {
+    use std::os::unix::fs::PermissionsExt;
+    let bin = tempfile::tempdir().unwrap();
+    let path = bin.path().join("claude");
+    std::fs::write(&path, format!("#!/bin/sh\n{script}\n")).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let search = format!(
+        "{}:{}",
+        bin.path().display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    (bin, search)
+}
+
+#[cfg(unix)]
+const RESULT_LINE: &str =
+    r#"echo '{"type":"result","subtype":"success","is_error":false,"result":"done"}'"#;
+
+#[cfg(unix)]
+fn worktrees(repo: &Repo) -> Vec<String> {
+    std::fs::read_dir(repo.path().join(".concede/worktrees"))
+        .map(|d| {
+            d.filter_map(|e| e.ok())
+                .filter(|e| e.path().is_dir())
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+#[cfg(unix)]
+#[test]
+fn a_run_never_throws_away_work() {
+    let repo = Repo::new();
+    repo.write("a.txt", "one\n");
+    repo.git(&["add", "-A"]);
+    repo.git(&["commit", "-q", "-m", "base"]);
+
+    // Files made by a command, not the edit tools, are committed on the run's branch.
+    let (_bin, path) = fake_claude(&format!("echo made > made-by-bash.txt\n{RESULT_LINE}"));
+    let out = repo.run_with(&["run", "make a file"], None, &[("PATH", path)]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("made by commands"), "{stdout}");
+    let branch = Command::new("git")
+        .arg("-C")
+        .arg(repo.path())
+        .args([
+            "for-each-ref",
+            "--format=%(refname:short)",
+            "refs/heads/concede",
+        ])
+        .output()
+        .unwrap();
+    let branch = String::from_utf8(branch.stdout).unwrap().trim().to_owned();
+    let shown = Command::new("git")
+        .arg("-C")
+        .arg(repo.path())
+        .args(["show", &format!("{branch}:made-by-bash.txt")])
+        .output()
+        .unwrap();
+    assert_eq!(String::from_utf8_lossy(&shown.stdout), "made\n");
+    assert_eq!(
+        worktrees(&repo).len(),
+        1,
+        "a run with work keeps its worktree"
+    );
+
+    // Prune keeps it: its branch has work.
+    let pruned = repo.ok(&["run", "--prune"]);
+    assert!(pruned.contains("Removed 0, kept 1"), "{pruned}");
+
+    // A run that does nothing leaves nothing behind.
+    let (_bin, path) = fake_claude(RESULT_LINE);
+    let out = repo.run_with(&["run", "do nothing"], None, &[("PATH", path)]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(worktrees(&repo).len(), 1);
+
+    // claude failing before it finishes: the empty worktree is cleaned up, the error shown.
+    let (_bin, path) = fake_claude("echo boom >&2\nexit 3");
+    let out = repo.run_with(&["run", "fail early"], None, &[("PATH", path)]);
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("boom"));
+    assert_eq!(worktrees(&repo).len(), 1);
 }

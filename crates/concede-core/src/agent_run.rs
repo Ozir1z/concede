@@ -1091,10 +1091,12 @@ struct ClaudeProcess {
 impl AgentProcess for ClaudeProcess {
     fn next_line(&mut self) -> Option<std::io::Result<String>> {
         let reader = self.stdout.as_mut()?;
-        let mut line = String::new();
-        match reader.read_line(&mut line) {
+        // Bytes, then a lossy conversion: one bad byte in a tool's output must not end the
+        // run the way `read_line`'s "invalid UTF-8" error would.
+        let mut line = Vec::new();
+        match reader.read_until(b'\n', &mut line) {
             Ok(0) => None,
-            Ok(_) => Some(Ok(line)),
+            Ok(_) => Some(Ok(String::from_utf8_lossy(&line).into_owned())),
             Err(e) => Some(Err(e)),
         }
     }
@@ -1112,6 +1114,17 @@ impl AgentProcess for ClaudeProcess {
             code: status.code(),
             stderr,
         })
+    }
+}
+
+/// Dropped without [`AgentProcess::finish`] (reading its output failed, or the caller gave
+/// up): stop the agent rather than leave it editing files with nobody watching.
+impl Drop for ClaudeProcess {
+    fn drop(&mut self) {
+        if let Ok(None) = self.child.try_wait() {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
     }
 }
 

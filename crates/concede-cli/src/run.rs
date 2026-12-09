@@ -12,9 +12,9 @@ use anyhow::{Context, Result, bail};
 use chrono::Local;
 use concede_core::agent_team::{STARTER_CONFIG, TEAM_CONFIG};
 use concede_core::{
-    AgentRunner, AgentStatus, ChangeStore, ClaudeRunner, Concede, GitCli, ReplayRunner, RepoPath,
-    Run, RunEvent, RunHeader, RunPaths, Team, TeamFile, TeamOverrides, committed_line,
-    duplicate_memory, is_decision_log_file, run_id, run_slug,
+    AgentRunner, AgentStatus, ChangeStore, ClaudeRunner, CommitId, Concede, GitCli, ReplayRunner,
+    Run, RunEvent, RunHeader, RunPaths, Team, TeamFile, TeamOverrides, WorktreeCleanup,
+    committed_line, duplicate_memory, is_decision_log_file, run_id, run_slug,
 };
 
 use crate::args::RunArgs;
@@ -23,6 +23,9 @@ pub fn run(concede: &Concede<GitCli>, args: RunArgs) -> Result<()> {
     let root = concede.vcs().root().to_owned();
     if args.init {
         return init(&root);
+    }
+    if args.prune {
+        return prune(concede, &root);
     }
     let style = Style::detect();
     let file = TeamFile::load(&root)?;
@@ -80,6 +83,9 @@ pub fn run(concede: &Concede<GitCli>, args: RunArgs) -> Result<()> {
     }
 
     paths.prepare().context("can't create .concede/runs")?;
+    // The commit the run starts from: a worktree is checked out from it, and cleanup only
+    // removes a worktree whose branch still points at it.
+    let base = concede.vcs().head()?;
     if !args.here {
         if concede.vcs().has_uncommitted_changes()? {
             eprintln!(
@@ -104,13 +110,25 @@ pub fn run(concede: &Concede<GitCli>, args: RunArgs) -> Result<()> {
             where_label(&root, &workdir, &paths, args.here)
         ))
     );
-    let mut save = File::create(&paths.stream)
-        .with_context(|| format!("can't write {}", paths.stream.display()))?;
-    let branch = (!args.here).then_some(paths.branch.as_str());
-    let mut header = RunHeader::new(task, &team.summary(), branch);
-    header.base = concede.vcs().head()?.map(|c| c.to_string());
-    writeln!(save, "{}", header.to_line())?;
-    let run = follow(&ClaudeRunner, &command, Some(save), &team, &style)?;
+    let started = (|| -> Result<Run> {
+        let mut save = File::create(&paths.stream)
+            .with_context(|| format!("can't write {}", paths.stream.display()))?;
+        let branch = (!args.here).then_some(paths.branch.as_str());
+        let mut header = RunHeader::new(task, &team.summary(), branch);
+        header.base = base.as_ref().map(|c| c.to_string());
+        writeln!(save, "{}", header.to_line())?;
+        follow(&ClaudeRunner, &command, Some(save), &team, &style)
+    })();
+    let run = match started {
+        Ok(run) => run,
+        Err(error) => {
+            // `claude` missing, or it stopped early: don't leave an empty worktree behind.
+            if !args.here {
+                tidy(concede, &paths, base.as_ref(), &root, &style);
+            }
+            return Err(error);
+        }
+    };
     // The run's branch is its own: commit what it left, so `git diff` and `git merge` work.
     let committed = if args.here {
         None
@@ -120,20 +138,21 @@ pub fn run(concede: &Concede<GitCli>, args: RunArgs) -> Result<()> {
             shorten(task.lines().next().unwrap_or(task), 72),
             team.summary()
         );
-        let written: Vec<RepoPath> = run
-            .files_edited()
-            .into_iter()
-            .filter_map(|f| RepoPath::new(f).ok())
-            .collect();
+        let edited = run.files_edited();
         let commit = GitCli::open(&paths.worktree).and_then(|git| {
-            // The decision log goes with the code it explains.
-            let mut written = written;
-            written.extend(git.untracked()?.into_iter().filter(is_decision_log_file));
-            let commit = git.commit_changes(&message, &written)?;
-            Ok((commit, git.untracked()?.len()))
+            // Every new file that isn't ignored is the run's: the worktree started clean.
+            // That includes the decision log and files made by commands (`dotnet new`),
+            // which the edit tools never saw.
+            let new_files = git.untracked()?;
+            let by_commands = new_files
+                .iter()
+                .filter(|f| !is_decision_log_file(f) && !edited.iter().any(|e| e == f.as_str()))
+                .count();
+            let commit = git.commit_changes(&message, &new_files)?;
+            Ok((commit, by_commands))
         });
         match commit {
-            Ok((commit, left_out)) => {
+            Ok((commit, by_commands)) => {
                 // Tell a live viewer the work is now committed: the agents' stream stopped
                 // growing when they finished, so without this line the app would re-read the
                 // still-uncommitted worktree once and call the work uncommitted forever.
@@ -143,13 +162,14 @@ pub fn run(concede: &Concede<GitCli>, args: RunArgs) -> Result<()> {
                 {
                     let _ = writeln!(stream, "{}", committed_line(id.as_str()));
                 }
-                if left_out > 0 {
+                if commit.is_some() && by_commands > 0 {
                     println!(
                         "{}",
                         style.dim(&format!(
-                            "  left {left_out} untracked file{} out of the commit (not written by an \
-                             agent; build output?)",
-                            if left_out == 1 { "" } else { "s" }
+                            "  committed {by_commands} new file{} made by commands rather than \
+                             the edit tools; check {} before merging",
+                            if by_commands == 1 { "" } else { "s" },
+                            if by_commands == 1 { "it" } else { "them" }
                         ))
                     );
                 }
@@ -167,14 +187,9 @@ pub fn run(concede: &Concede<GitCli>, args: RunArgs) -> Result<()> {
             }
         }
     };
-    // A run that changed nothing leaves nothing behind.
-    let mut cleaned = false;
-    if !args.here && committed.is_none() && run.files_edited().is_empty() {
-        cleaned = concede
-            .vcs()
-            .remove_worktree(&paths.worktree, &paths.branch)
-            .is_ok();
-    }
+    // A run that changed nothing leaves nothing behind; one with work keeps it.
+    let cleaned =
+        !args.here && committed.is_none() && tidy(concede, &paths, base.as_ref(), &root, &style);
     let live = Live {
         root: &root,
         paths: &paths,
@@ -186,6 +201,106 @@ pub fn run(concede: &Concede<GitCli>, args: RunArgs) -> Result<()> {
     if run.is_error {
         bail!("the run ended with an error");
     }
+    Ok(())
+}
+
+/// Remove the run's worktree and branch if they carry no work, else say what was kept and
+/// why. True when removed.
+fn tidy(
+    concede: &Concede<GitCli>,
+    paths: &RunPaths,
+    base: Option<&CommitId>,
+    root: &Path,
+    style: &Style,
+) -> bool {
+    let place = relative(root, &paths.worktree);
+    let Some(base) = base else {
+        return false; // a repository without commits: nothing to compare with, keep it
+    };
+    match concede
+        .vcs()
+        .remove_empty_worktree(&paths.worktree, &paths.branch, base)
+    {
+        Ok(WorktreeCleanup::Removed) => true,
+        Ok(WorktreeCleanup::HasChanges) => {
+            eprintln!(
+                "{}",
+                style.warn(&format!("kept {place}: it has uncommitted changes"))
+            );
+            false
+        }
+        Ok(WorktreeCleanup::HasCommits) => {
+            println!(
+                "{}",
+                style.dim(&format!(
+                    "  kept branch {}: the agents committed to it themselves",
+                    paths.branch
+                ))
+            );
+            false
+        }
+        Err(error) => {
+            eprintln!(
+                "{}",
+                style.warn(&format!("couldn't remove {place}: {error}"))
+            );
+            false
+        }
+    }
+}
+
+/// `concede run --prune`: remove the worktrees and branches of finished runs that carry no
+/// work, and list the ones kept. A run whose stream changed in the last minutes may still be
+/// going, so it is left alone.
+fn prune(concede: &Concede<GitCli>, root: &Path) -> Result<()> {
+    let style = Style::detect();
+    let worktrees = root.join(concede_core::DATA_DIR).join("worktrees");
+    let Ok(entries) = std::fs::read_dir(&worktrees) else {
+        println!("No run worktrees.");
+        return Ok(());
+    };
+    let mut ids: Vec<String> = entries
+        .filter_map(|e| e.ok())
+        .filter(|e| e.path().is_dir())
+        .filter_map(|e| e.file_name().to_str().map(str::to_owned))
+        .collect();
+    ids.sort();
+    let (mut removed, mut kept) = (0, 0);
+    for id in ids {
+        let paths = RunPaths::new(root, &id);
+        let recent = std::fs::metadata(&paths.stream)
+            .and_then(|m| m.modified())
+            .is_ok_and(|t| t.elapsed().is_ok_and(|age| age < Duration::from_secs(300)));
+        let mut run = Run::new();
+        for line in std::fs::read_to_string(&paths.stream)
+            .unwrap_or_default()
+            .lines()
+        {
+            run.apply_line(line);
+        }
+        if run.result.is_none() && recent {
+            println!("  {} {id}: may still be running", style.dim("skip"));
+            kept += 1;
+            continue;
+        }
+        let base = run
+            .header
+            .as_ref()
+            .and_then(|h| h.base.as_deref())
+            .and_then(|b| CommitId::new(b).ok());
+        if base.is_none() {
+            println!("  {} {id}: its start commit is unknown", style.dim("keep"));
+            kept += 1;
+            continue;
+        }
+        if tidy(concede, &paths, base.as_ref(), root, &style) {
+            println!("  removed {id}");
+            removed += 1;
+        } else {
+            kept += 1;
+        }
+    }
+    println!("Removed {removed}, kept {kept}.");
     Ok(())
 }
 

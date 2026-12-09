@@ -167,9 +167,16 @@ pub trait ChangeStore {
     }
 
     /// Remove a worktree made by [`add_worktree`](Self::add_worktree) and delete its branch,
-    /// discarding anything in it. The default backend can't.
-    fn remove_worktree(&self, path: &Path, branch: &str) -> Result<()> {
-        let _ = (path, branch);
+    /// but only when they carry nothing: no changed or new files (ignored ones aside) and no
+    /// commits beyond `base`, the commit it started from. Anything else is kept and the
+    /// reason returned, so no work is ever thrown away. The default backend can't.
+    fn remove_empty_worktree(
+        &self,
+        path: &Path,
+        branch: &str,
+        base: &CommitId,
+    ) -> Result<WorktreeCleanup> {
+        let _ = (path, branch, base);
         Err(crate::Error::Git {
             command: "worktree remove".to_owned(),
             stderr: "this backend has no worktrees".to_owned(),
@@ -249,6 +256,17 @@ pub trait ChangeStore {
             })
             .collect())
     }
+}
+
+/// What [`ChangeStore::remove_empty_worktree`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorktreeCleanup {
+    /// Worktree and branch are gone.
+    Removed,
+    /// Kept: it has changed or new files.
+    HasChanges,
+    /// Kept: its branch has commits beyond the base.
+    HasCommits,
 }
 
 /// Parse a single-file unified diff (as from `git diff -U0 -- <path>`) into hunks with
