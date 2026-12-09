@@ -29,6 +29,7 @@ pub mod git;
 pub mod groups;
 pub mod hooks;
 pub mod id;
+pub mod line_diff;
 pub mod linemap;
 pub mod log;
 pub mod model;
