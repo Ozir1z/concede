@@ -28,7 +28,13 @@ disturb the agent. The single ordered list lives in `plans/close-the-loop.md`; i
    the checkout, and opens live as its workspace where you were. The fake agent
    (`FakeRunner`, `concede run --fake`) really makes its edits, so it works without a model;
    Claude Code is used when on PATH. Awaiting the user's check.
-6. Reads capture and blind spots (ADR 0024).
+6. ✅ Reads capture and blind spots (2026-12-09, ADR 0024, 0032). The capture hook records
+   `Read`/`Grep` to `.concede/reads/` (git-ignored). The map shows code the agent read in
+   blue, and types the change affects that it never opened in red ("N unread" on Level 1,
+   a red border and "unread" on Level 3, "no recorded read" in the footer). In a run this
+   comes from the run's stream; in the checkout, from the reads of the sessions behind the
+   changes. Only modified lines make a type changed. Awaiting the user's check with a real
+   Claude Code session.
 7. Level 3 heat and the story lens on the core projection, then the editor from step 2b.
 
 Frozen meanwhile: new agent-team features, Level 0 polish, docs and whiteboard.

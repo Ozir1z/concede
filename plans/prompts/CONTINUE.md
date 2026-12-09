@@ -5,7 +5,7 @@ After `git pull` on any machine, paste everything below the line into Claude Cod
 root. History: older prompts in this folder (the full pre-review handoff is
 `continue-2026-12-08-before-review.md`).
 
-*Last updated: 2026-12-09 (step 5 built).*
+*Last updated: 2026-12-09 (step 6 built).*
 
 ## Where we are
 
@@ -13,11 +13,12 @@ root. History: older prompts in this folder (the full pre-review handoff is
   details: `plans/close-the-loop.md` (the single ordered list; finish or drop a step before
   starting the next). Review: https://claude.ai/artifact/1QANaJpLaqAtbJYgiQypet (private).
 - Steps 1 (housekeeping), 2 (hardening), 3 (run lifecycle into core), 4 (live presence
-  for the checkout: watcher, live re-reads, pulse, `e` key; ADR 0030) and 5 (an agent from a
-  node: `i` prompt, `MapRun`, a fake agent that really edits; ADR 0031) done 2026-12-08/09;
-  details in the plan.
-  **Next: step 6, reads capture and blind spots (ADR 0024).** Write its plan and wait for
-  the user's OK. Steps 4 and 5 each end with the user's own check below.
+  for the checkout: watcher, live re-reads, pulse, `e` key; ADR 0030), 5 (an agent from a
+  node: `i` prompt, `MapRun`, a fake agent that really edits; ADR 0031) and 6 (reads capture
+  and blind spots: blue read, red "unread"; ADR 0032) done 2026-12-08/09; details in the plan.
+  **Next: step 7, finish the spine (Level 3 heat from node heat, the story lens on the core
+  projection), then the editor from `wip/editor-2b`.** Write its plan and wait for the
+  user's OK. Steps 4 to 6 each end with the user's own check below.
 - Waiting on the user:
   - a Windows check of run paths / `claude.cmd`;
   - a hands-on check of approve/reject in the Stories view and the startup inbox read;
@@ -25,6 +26,9 @@ root. History: older prompts in this folder (the full pre-review handoff is
     is open and the map should follow; also try `e` with a real editor and judge the pulse;
   - **step 5's check**: on a node press `i`, type, Enter. Try the fake agent, then Claude
     Code (Tab), which Claude didn't try because it spends tokens.
+  - **step 6's check**: update the hook matcher to `Edit|Write|MultiEdit|NotebookEdit|Read|Grep`
+    (`docs/capture.md`), let Claude Code change something in `scratch/eshop`, and see its
+    reads in blue and the users it never opened in red.
 - User decisions 2026-12-08: keep the order; `notify` crate OK for file watching; add the `e`
   "open in your editor" key; agent team frozen; `d` stays (off by default); `t` marks only
   direct dependents as "may be affected".
@@ -80,6 +84,10 @@ earns its place by feeding that loop. Zoom levels are levels of thinking (0 Port
   as its workspace once the team watch has read it. `CONCEDE_AGENT=fake|claude`,
   `CONCEDE_FAKE_PACE=<ms>`. A snapshot closing the app mid-run kills the run, so give
   `-Settle` enough time.
+- Reads and blind spots (core `reads`, `blind_spots`; app `sight.rs`): reads load in the
+  background, the blind spots are worked out on the UI thread after each heat or team update
+  (<1 ms). Only modified/removed lines make a type changed (`modified_ranges`). Limits in
+  ADR 0032 (type-level, branch layer counts in the checkout).
 - Known wording bug: the Level 1 bar says "across 0 components" when no changed file belongs to
   a project.
 - **Driving the app from a script:** `keys=j,j,u,n` snapshot token presses keys through the
@@ -91,7 +99,9 @@ earns its place by feeding that loop. Zoom levels are levels of thinking (0 Port
   (read-only); agent sessions go on clones in `scratch/` or a branch with `.concede/` in
   `.git/info/exclude`.
 - **Real agent stories on eShopOnWeb** were never collected: worth doing with step 5's `i`
-  and Claude Code.
+  and Claude Code (it would also check step 6 for real).
+- The `select=` snapshot token doesn't apply in a run's view (`viewrun`): use `keys=j,j,enter`.
+  The snapshot uses the built `target/debug` app, so run `cargo build -p concede-app` first.
 - **Bash tool on this Windows machine:** backslashes in a heredoc'd Python arrive halved
   (a written `\\n` becomes a real newline), so string escapes break. Write such files with the Write/Edit tools, or use
   `chr(92)` in the script.

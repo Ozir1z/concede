@@ -99,10 +99,39 @@ the same. Not tried by Claude: a real Claude run from `i` (it spends tokens).
 Not done, on purpose: closing the app mid-run ends the run (`concede run --prune` cleans
 up); one map run at a time; the fake agent records no decisions (reads are step 6).
 
-## 6. Reads capture and blind spots (ADR 0024)
+## 6. Reads capture and blind spots ✅ built 2026-12-09 (awaiting the user's check)
 
-Capture Read/Grep/Glob as reads; "opened" shows quietly, "affected, never opened" in red; the
-fake agent's stream includes reads and one blind spot.
+Five commits (`0377aab`, `ee1b446`, `c813818`, `572e8ec`, `d2454cf`, plus docs), ADR 0032:
+
+1. **Reads capture**: the hook on `Read` and `Grep` appends to `.concede/reads/<session>.jsonl`
+   (git-ignored). A Read keeps its line range; a Grep with lines counts as opened, a Grep
+   listing names as "searched". Glob isn't recorded (names only). Payloads checked against
+   a real (haiku) Claude Code session.
+2. **`Seen` and `blind_spots`** in core: affected = users of a changed type (one step), minus
+   what was seen. `Log::sessions_touching` finds the sessions behind a change set.
+3. **Only modified lines affect users** (`modified_ranges`): added members can't be used by
+   existing code. On eShopOnWeb this cut 20 false blind spots. The watcher refreshes on new reads.
+4. **App**: blue for read-not-changed, red "N unread" on Level 1, red border and "unread"
+   on Level 3, and a footer line plus an agent-panel summary ("no recorded read").
+   In a run: the run's stream. In the checkout: the reads of the sessions behind the changes.
+5. **Fake agent**: also reads a type the node uses (`NodeTarget::uses`) and modifies the
+   declaration's line, so its users count as affected and show red.
+
+Checked by Claude on eShopOnWeb (snapshots):
+- A fake run on CatalogItem: BaseEntity is blue, and 21 types show red, UpdateCatalogItemEndpoint
+  among them.
+- A simulated hook session in the checkout (two reads and an edit fed to `concede capture`)
+  gives the same picture.
+- Working out the blind spots takes under 1 ms; frames stay under 10 ms.
+
+**Done when (the user):** with the new hook matcher (`docs/capture.md`), a Claude Code session
+in the checkout shows its reads in blue and the users it never opened in red. The same holds
+for `i` with the fake agent.
+
+Limits (ADR 0032):
+- Blind spots are type-level: a modified method marks every user of its type.
+- In the checkout, the branch layer counts too.
+- A run's stream records reads per file.
 
 ## 7. Finish the spine, then the editor
 

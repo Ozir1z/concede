@@ -4,6 +4,7 @@
 - Date: 2026-12-02
 - Builds on: ADR 0020 (level templates), 0021 (live presence, no mascot), 0022 (IDE you
   can work in), 0023 (LLM-structured repos).
+- Built: reads capture and blind spots, close-the-loop step 6 (ADR 0032).
 - Mockups: https://claude.ai/artifact/DkgueioT2BAxdQDn1TwxdX (private to the owner)
 
 ## Context
