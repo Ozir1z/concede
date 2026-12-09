@@ -41,7 +41,7 @@ impl RunView {
             commit,
         });
         Self {
-            task: header.map(|h| h.task.clone()).unwrap_or_default(),
+            task: header.map(|h| h.title().to_owned()).unwrap_or_default(),
             branch,
             base,
         }
@@ -74,10 +74,9 @@ impl ConcedeRoot {
             return;
         };
         let Some(dir) = run_dir(&run) else {
-            self.team.notice = Some(
-                "This run's worktree is gone (merged or dropped), so it can't be viewed."
-                    .to_owned(),
-            );
+            self.team.notice = Some(crate::team_view::Notice::problem(
+                "This run's worktree is gone (merged or dropped), so it can't be viewed.",
+            ));
             cx.notify();
             return;
         };
@@ -123,6 +122,7 @@ impl ConcedeRoot {
                 ws.display_name = format!("{home_name} · agent run");
                 ws.run = Some(view);
                 ws.open_after_load = file;
+                ws.place_after_load = this.map_runs.place.take();
                 this.open_workspace(ws, cx);
             });
         })

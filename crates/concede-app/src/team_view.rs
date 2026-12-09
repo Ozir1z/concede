@@ -1,6 +1,6 @@
 //! The agent team, live (ADR 0027, step 4; live presence v1 of ADR 0021).
 //!
-//! Runs are started with `concede run` (the app has no text input yet); the app watches
+//! Runs are started with `concede run` or from the map (`i`, see `intent`); the app watches
 //! `.concede/runs/` and shows the newest one: a panel with each agent, what it is doing and
 //! what it changed, and on the map a dot in each agent's colour on the projects it touched.
 //! Polling reads only what was added, on the background executor, twice a second.
@@ -63,9 +63,32 @@ pub(crate) struct TeamWatch {
     /// The snapshot tokens for the panel were applied (they wait for the first run).
     snapshot_done: bool,
     /// A one-line message in the panel (e.g. the run's worktree is gone).
-    pub(crate) notice: Option<String>,
+    pub(crate) notice: Option<Notice>,
     /// The runs folder has been checked at least once.
     pub(crate) polled: bool,
+}
+
+/// A message in the agent panel: news, or a problem (shown in red).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Notice {
+    pub(crate) text: String,
+    pub(crate) problem: bool,
+}
+
+impl Notice {
+    pub(crate) fn news(text: impl Into<String>) -> Self {
+        Self {
+            text: text.into(),
+            problem: false,
+        }
+    }
+
+    pub(crate) fn problem(text: impl Into<String>) -> Self {
+        Self {
+            text: text.into(),
+            problem: true,
+        }
+    }
 }
 
 impl TeamWatch {
@@ -642,6 +665,7 @@ impl ConcedeRoot {
                         }
                         this.apply_team_snapshot(cx);
                         this.follow_live_run(cx);
+                        this.open_started_run(cx);
                         cx.notify();
                     } else if this.team.shown {
                         // Ages ("12s ago") and the live dot change without new events.
@@ -738,7 +762,7 @@ impl ConcedeRoot {
                 div().text_color(rgb(MUTED)).child(
                     run.header
                         .as_ref()
-                        .map_or_else(|| run_title(&tail.path), |h| h.task.clone()),
+                        .map_or_else(|| run_title(&tail.path), |h| h.title().to_owned()),
                 ),
             )
             .children(run.header.as_ref().map(|h| {
@@ -752,12 +776,10 @@ impl ConcedeRoot {
                     })
             }))
             .child(self.view_run_button(cx))
-            .children(
-                self.team
-                    .notice
-                    .clone()
-                    .map(|n| div().text_xs().text_color(rgb(FAILED)).child(n)),
-            );
+            .children(self.team.notice.clone().map(|n| {
+                let color = if n.problem { FAILED } else { MUTED };
+                div().text_xs().text_color(rgb(color)).child(n.text)
+            }));
 
         let rows = run.agents.iter().enumerate().map(|(i, agent)| {
             let depth = agent.depth(run);

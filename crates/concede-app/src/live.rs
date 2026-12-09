@@ -53,7 +53,11 @@ impl ConcedeRoot {
         cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor().timer(TICK).await;
-                if this.update(cx, |this, cx| this.apply_watch(cx)).is_err() {
+                let tick = this.update(cx, |this, cx| {
+                    this.drain_map_runs(cx);
+                    this.apply_watch(cx);
+                });
+                if tick.is_err() {
                     break; // the window closed
                 }
             }
@@ -109,6 +113,7 @@ impl ConcedeRoot {
 /// that added or removed files: the level, the component and selection, the tree's folds,
 /// and the heat until the change set has been read again.
 pub(crate) struct MapPlace {
+    zoom: ZoomLevel,
     /// Level 3's component and Level 1's selection, by box name.
     component: Option<String>,
     arch_selected: Option<String>,
@@ -122,6 +127,17 @@ pub(crate) struct MapPlace {
 impl MapPlace {
     /// Note where `ws` is, taking its heat along (the old map is about to be replaced).
     pub(crate) fn take(ws: &mut Workspace) -> Self {
+        let mut place = Self::of(ws);
+        if let MapState::Ready(loaded) = &mut ws.map {
+            place.heat = loaded.heat.take();
+        }
+        place
+    }
+
+    /// Note where `ws` is, to open another workspace there (an agent run started from
+    /// it). Level 4 comes back as Level 3 on the same node: the other workspace has no
+    /// file open.
+    pub(crate) fn of(ws: &Workspace) -> Self {
         let arch_name = |i: usize| {
             ws.arch()
                 .and_then(|a| a.nodes.get(i))
@@ -136,21 +152,29 @@ impl MapPlace {
             .structure()
             .map(|map| node_ids(map, &ws.map_selected))
             .unwrap_or_default();
-        let (tree_open, tree_cursor, heat) = match &mut ws.map {
-            MapState::Ready(loaded) => {
-                let (open, cursor) = ws.tree.place(&loaded.tree);
-                (open, cursor, loaded.heat.take())
-            }
-            _ => (Vec::new(), None, None),
+        let (tree_open, tree_cursor) = match &ws.map {
+            MapState::Ready(loaded) => ws.tree.place(&loaded.tree),
+            _ => (Vec::new(), None),
         };
         Self {
+            zoom: ws.zoom,
             component,
             arch_selected,
             selected,
             tree_open,
             tree_cursor,
-            heat,
+            heat: None,
         }
+    }
+
+    /// Like [`MapPlace::restore`], but onto a workspace just opened: Level 4 becomes
+    /// Level 3 (no file is open there).
+    pub(crate) fn restore_elsewhere(mut self, ws: &mut Workspace) {
+        if self.zoom == ZoomLevel::Code {
+            self.zoom = ZoomLevel::Structure;
+        }
+        ws.zoom = self.zoom;
+        self.restore(ws);
     }
 
     /// Put `ws`, whose map was just read again, back where it was. Whatever is gone falls

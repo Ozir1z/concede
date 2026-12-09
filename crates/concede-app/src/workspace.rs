@@ -140,6 +140,8 @@ pub(crate) struct Workspace {
     pub(crate) run: Option<crate::run_view::RunView>,
     /// A file to open at Level 4 once the map is read.
     pub(crate) open_after_load: Option<concede_core::RepoPath>,
+    /// Where to put it once the map is read (a run started from another workspace's node).
+    pub(crate) place_after_load: Option<crate::live::MapPlace>,
     /// A run workspace's whole change set, kept so focusing an agent can narrow the heat
     /// and widen it again without reading git.
     pub(crate) changes_all: Option<concede_core::BranchChanges>,
@@ -238,6 +240,7 @@ impl Workspace {
             loading_since: std::time::Instant::now(),
             run: None,
             open_after_load: None,
+            place_after_load: None,
             changes_all: None,
             refreshed_at: None,
             watcher: None,

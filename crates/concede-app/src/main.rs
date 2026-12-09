@@ -26,6 +26,7 @@ mod arch_view;
 mod changes;
 mod code_level;
 mod heat;
+mod intent;
 mod levels;
 mod live;
 mod map_view;
@@ -86,7 +87,8 @@ actions!(
         ToggleRunView,
         NextAgent,
         PrevAgent,
-        OpenInEditor
+        OpenInEditor,
+        StartIntent
     ]
 );
 
@@ -123,7 +125,9 @@ struct KeyConfig {
 ///   bind <action> = <keystroke>     e.g. `bind approve = shift-y`
 /// Actions: select_next, select_prev, focus_detail, focus_list, approve, reject,
 /// approve_story, reject_story (review the whole story), code (enter code mode),
-/// save (write the file in code mode), toggle_view (map ⇄ stories).
+/// save (write the file in code mode), toggle_view (map ⇄ stories), editor (open in your
+/// editor), intent (start an agent on the selected node), and the map keys named in
+/// `key_bindings`.
 fn load_key_config() -> KeyConfig {
     let path = std::env::var_os("CONCEDE_KEYS")
         .map(PathBuf::from)
@@ -230,6 +234,8 @@ fn key_bindings(config: &KeyConfig) -> Vec<KeyBinding> {
         KeyBinding::new("[", PrevAgent, CONTEXT),
         // The selected file in your own editor (`open_editor`).
         KeyBinding::new("e", OpenInEditor, CONTEXT),
+        // Start an agent on the selected node (`intent`).
+        KeyBinding::new("i", StartIntent, CONTEXT),
     ]);
 
     const CODE: Option<&str> = Some("ConcedeCode");
@@ -259,6 +265,7 @@ fn key_bindings(config: &KeyConfig) -> Vec<KeyBinding> {
             "story_lens" => KeyBinding::new(key, StoryLens, CONTEXT),
             "changes" => KeyBinding::new(key, ToggleChanges, CONTEXT),
             "editor" => KeyBinding::new(key, OpenInEditor, CONTEXT),
+            "intent" => KeyBinding::new(key, StartIntent, CONTEXT),
             "next_change" => KeyBinding::new(key, NextChange, CONTEXT),
             "prev_change" => KeyBinding::new(key, PrevChange, CONTEXT),
             "change_layer" => KeyBinding::new(key, ToggleLayer, CONTEXT),
@@ -905,6 +912,10 @@ struct ConcedeRoot {
     team: team_view::TeamWatch,
     /// A run's workspace is being read; it opens when ready (`run_view::view_run`).
     opening_run: bool,
+    /// The `i` prompt, while open: it has the keyboard (`intent`).
+    intent: Option<intent::IntentPrompt>,
+    /// Agent runs started from the map.
+    map_runs: intent::MapRuns,
     /// Whether the vim keymap is active (for the header hint).
     vim: bool,
     focus: FocusHandle,
@@ -934,6 +945,8 @@ impl ConcedeRoot {
             parked: Vec::new(),
             team: team_view::TeamWatch::default(),
             opening_run: false,
+            intent: None,
+            map_runs: intent::MapRuns::default(),
             vim,
             focus: cx.focus_handle(),
             code_focus: cx.focus_handle(),
@@ -1035,6 +1048,9 @@ impl ConcedeRoot {
                         .unwrap_or_default();
                 }
                 this.apply_snapshot();
+                if let Some(place) = this.ws.place_after_load.take() {
+                    place.restore_elsewhere(&mut this.ws);
+                }
                 if let Some(file) = this.ws.open_after_load.take() {
                     this.open_file(file);
                 }
@@ -1603,15 +1619,15 @@ impl Render for ConcedeRoot {
             }
         } else if self.ws.view == View::Map && self.ws.zoom == ZoomLevel::Architecture {
             if self.vim {
-                "j/k project · l or double-click zoom in · ctrl-b files · s story lens · w agents · h up"
+                "j/k project · l or double-click zoom in · ctrl-b files · s story lens · i agent · w agents · h up"
             } else {
-                "j/k project · enter or double-click zoom in · ctrl-b files · s story lens · w agents · esc up"
+                "j/k project · enter or double-click zoom in · ctrl-b files · s story lens · i agent · w agents · esc up"
             }
         } else if self.ws.view == View::Map {
             if self.vim {
-                "j/k sibling · enter or double-click: code · l into · h up"
+                "j/k sibling · enter or double-click: code · i agent · l into · h up"
             } else {
-                "j/k sibling · enter or double-click: code · → into · esc up"
+                "j/k sibling · enter or double-click: code · i agent · → into · esc up"
             }
         } else if self.viewing_run() {
             // An agent run is read-only: no review or edit keys (ADR 0028).
@@ -1692,7 +1708,8 @@ impl Render for ConcedeRoot {
             .min_h_0()
             .min_w_0()
             .child(body)
-            .when(show_changes, |d| d.child(self.changes_overlay(cx)));
+            .when(show_changes, |d| d.child(self.changes_overlay(cx)))
+            .children(self.intent_overlay());
         // The agent team sits beside every map level (ADR 0027).
         let team = (self.ws.view == View::Map && self.ws.code.is_none())
             .then(|| self.team_panel(cx))
@@ -1710,7 +1727,10 @@ impl Render for ConcedeRoot {
 
         // In code mode the root advertises a different key context so the
         // single-letter visual-mode binds don't fire while typing (ADR 0009).
-        let key_context = if self.ws.code.is_some() {
+        let key_context = if self.intent.is_some() {
+            // The prompt takes every key; nothing is bound here (`intent`).
+            "ConcedeIntent"
+        } else if self.ws.code.is_some() {
             "ConcedeCode"
         } else {
             "ConcedeRoot"
@@ -1779,6 +1799,15 @@ impl Render for ConcedeRoot {
             .on_action(cx.listener(|this, _: &OpenInEditor, _window, cx| {
                 this.open_in_editor(cx);
                 cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &StartIntent, _window, cx| {
+                this.open_intent(cx);
+            }))
+            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _window, cx| {
+                if this.intent.is_some() {
+                    this.intent_key(ev, cx);
+                    cx.stop_propagation();
+                }
             }))
             .on_action(cx.listener(|this, _: &ToggleChanges, _window, cx| {
                 this.toggle_changes();
@@ -2724,6 +2753,7 @@ fn main() {
                 view.start_inbox_load(None, cx);
                 view.start_team_watch(cx);
                 view.start_live_tick(cx);
+                view.start_agent_check(cx);
                 view
             });
             snapshot::press_keys(view.downgrade(), window, cx);
