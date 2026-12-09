@@ -169,17 +169,9 @@ impl GitCli {
     }
 
     /// Tracked files' changes (staged and unstaged) versus a commit (or the merge-base with
-    /// one, after `--merge-base`), in one call. The prefixes are spelled out because the user's config can change or drop them.
+    /// one, after `--merge-base`), in one call.
     fn diff_tracked(&self, against: &[&str]) -> Result<FileDiffs> {
-        let mut args = vec![
-            "diff",
-            "-U0",
-            "--no-color",
-            "--no-ext-diff",
-            "--no-textconv",
-            "--src-prefix=a/",
-            "--dst-prefix=b/",
-        ];
+        let mut args = DIFF.to_vec();
         args.extend(against);
         args.push("--");
         let out = self.git(args)?;
@@ -361,15 +353,7 @@ impl ChangeStore for GitCli {
         let empty = self.empty_blob()?;
         let old = old.unwrap_or(&empty);
         let new = new.unwrap_or(&empty);
-        let out = self.git([
-            "diff",
-            "-U0",
-            "--no-color",
-            "--no-ext-diff",
-            "--no-textconv",
-            old.as_str(),
-            new.as_str(),
-        ])?;
+        let out = self.git(diff_args([old.as_str(), new.as_str()]))?;
         Ok(parse_hunk_headers(&out))
     }
 
@@ -411,33 +395,21 @@ impl ChangeStore for GitCli {
         path: &RepoPath,
     ) -> Result<Vec<DiffHunk>> {
         // Between commits git reports added and deleted files too: no special cases.
-        Ok(parse_diff_hunks(&self.git([
-            "diff",
-            "-U0",
-            "--no-color",
-            "--no-ext-diff",
-            "--no-textconv",
+        Ok(parse_diff_hunks(&self.git(diff_args([
             old.as_str(),
             new.as_str(),
             "--",
             path.as_str(),
-        ])?))
+        ]))?))
     }
 
     /// One `git diff -U0` for the file. An untracked file (or one missing from `base`)
     /// doesn't show in `git diff`, so it is read directly and reported as wholly added.
     fn file_diff(&self, base: Option<&CommitId>, path: &RepoPath) -> Result<Vec<DiffHunk>> {
         let hunks = match base {
-            Some(commit) => parse_diff_hunks(&self.git([
-                "diff",
-                "-U0",
-                "--no-color",
-                "--no-ext-diff",
-                "--no-textconv",
-                commit.as_str(),
-                "--",
-                path.as_str(),
-            ])?),
+            Some(commit) => {
+                parse_diff_hunks(&self.git(diff_args([commit.as_str(), "--", path.as_str()]))?)
+            }
             None => Vec::new(),
         };
         if !hunks.is_empty() {
@@ -655,6 +627,26 @@ pub(crate) fn let_git_start() {
     }
 }
 
+/// How every diff is asked for: no context, no colour or external tools, and fixed
+/// prefixes because the user's config can change or drop them. `--no-renames` makes a
+/// rename a deletion plus an addition: a pure rename has no hunks, so it would otherwise
+/// vanish from the change set.
+const DIFF: [&str; 8] = [
+    "diff",
+    "-U0",
+    "--no-color",
+    "--no-ext-diff",
+    "--no-textconv",
+    "--no-renames",
+    "--src-prefix=a/",
+    "--dst-prefix=b/",
+];
+
+/// [`DIFF`] followed by `rest`.
+fn diff_args<'a>(rest: impl IntoIterator<Item = &'a str>) -> Vec<&'a str> {
+    DIFF.iter().copied().chain(rest).collect()
+}
+
 fn run_git<I, S>(dir: &Path, args: I, stdin: Option<&[u8]>) -> Result<Output>
 where
     I: IntoIterator<Item = S>,
@@ -671,6 +663,9 @@ where
         // Stable, machine-readable output regardless of the user's config and locale.
         .args([
             "--no-pager",
+            // A path is a path, never a pattern: `app/[id]/page.tsx` must not match
+            // `app/i/page.tsx`.
+            "--literal-pathspecs",
             "-c",
             "core.quotepath=off",
             "-c",
@@ -1315,5 +1310,53 @@ pub(crate) mod tests {
         let path = p("dir with space/ünïcode.txt");
         assert!(git.snapshot(&path).unwrap().is_some());
         assert_eq!(git.changed_hunks(None, &path).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_pure_rename_shows_as_the_new_file() {
+        let repo = TestRepo::new();
+        repo.write("Orig.cs", &lines(3));
+        let head = repo.commit_all("one");
+        repo.git(&["mv", "Orig.cs", "Renamed.cs"]);
+        let git = repo.store();
+        let changes = git.working_tree_changes(Some(&head)).unwrap();
+        let paths: Vec<&str> = changes.iter().map(|(path, _)| path.as_str()).collect();
+        assert_eq!(paths, ["Renamed.cs"]);
+        assert_eq!(
+            git.file_diff(Some(&head), &p("Renamed.cs")).unwrap().len(),
+            1
+        );
+    }
+
+    #[test]
+    fn paths_are_literal_not_patterns() {
+        let repo = TestRepo::new();
+        repo.write("app/[id]/page.tsx", &lines(2));
+        repo.write("app/i/page.tsx", &lines(2));
+        let head = repo.commit_all("one");
+        repo.write("app/i/page.tsx", "changed\n");
+        let git = repo.store();
+        // Only the other file changed: the bracketed one has no diff of its own.
+        assert!(
+            git.file_diff(Some(&head), &p("app/[id]/page.tsx"))
+                .unwrap()
+                .is_empty()
+        );
+        repo.write("app/[id]/new.tsx", "new\n");
+        repo.write("app/i/new.tsx", "new\n");
+        git.commit_changes("two", &[p("app/[id]/new.tsx")]).unwrap();
+        assert!(!repo.git(&["ls-files", "app/i/new.tsx"]).contains("new.tsx"));
+    }
+
+    #[cfg(unix)] // Windows doesn't allow `"` in file names.
+    #[test]
+    fn quoted_paths_come_back_unquoted() {
+        let repo = TestRepo::new();
+        repo.write("we\"ird name.cs", &lines(2));
+        let head = repo.commit_all("one");
+        repo.write("we\"ird name.cs", "changed\n");
+        let changes = repo.store().working_tree_changes(Some(&head)).unwrap();
+        let paths: Vec<&str> = changes.iter().map(|(path, _)| path.as_str()).collect();
+        assert_eq!(paths, ["we\"ird name.cs"]);
     }
 }

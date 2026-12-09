@@ -4,6 +4,7 @@
 //! ADR (`changed_hunks`, `diff_blob_to_worktree`) are provided on top of them, so a
 //! second engine (Jujutsu, gix) only implements the primitives.
 
+use std::borrow::Cow;
 use std::path::Path;
 
 use crate::error::Result;
@@ -275,7 +276,7 @@ pub fn parse_file_diffs(diff: &str) -> Vec<(String, Vec<DiffHunk>)> {
         DiffLine::File(path) => {
             deleted = path.is_none();
             if let Some(path) = path {
-                files.push((path.to_owned(), Vec::new()));
+                files.push((path.into_owned(), Vec::new()));
             }
         }
         _ if deleted => {}
@@ -305,8 +306,8 @@ fn push_removed(hunks: &mut [DiffHunk], text: &str) {
 
 /// The parts of a unified diff we use.
 enum DiffLine<'a> {
-    /// A file's new path, or `None` when the file was deleted.
-    File(Option<&'a str>),
+    /// A file's new path, or `None` when the file was deleted. Owned only when git quoted it.
+    File(Option<Cow<'a, str>>),
     Hunk(Hunk),
     Removed(&'a str),
 }
@@ -336,14 +337,73 @@ fn parse_diff<'a>(diff: &'a str, mut emit: impl FnMut(DiffLine<'a>)) {
         if let Some(path) = line.strip_prefix("+++ ") {
             // Git ends a path that has spaces with a tab.
             let path = path.strip_suffix('\t').unwrap_or(path);
-            emit(DiffLine::File(
-                (path != "/dev/null").then(|| path.strip_prefix("b/").unwrap_or(path)),
-            ));
+            emit(DiffLine::File((path != "/dev/null").then(
+                || match unquote_c_path(path) {
+                    Cow::Borrowed(p) => Cow::Borrowed(p.strip_prefix("b/").unwrap_or(p)),
+                    Cow::Owned(p) => Cow::Owned(p.strip_prefix("b/").unwrap_or(&p).to_owned()),
+                },
+            )));
         } else if let Some(hunk) = parse_hunk_header(line) {
             (old_left, new_left) = (hunk.old_lines, hunk.new_lines);
             emit(DiffLine::Hunk(hunk));
         }
     }
+}
+
+/// Undo git's C-style quoting of a path (`"b/we\"ird.cs"`). Git quotes a path that has a
+/// `"`, a `\\` or a control character even with `core.quotepath=off` (which only stops it
+/// escaping non-ASCII bytes), spelling bytes as octal escapes (`\\303\\251`). An unquoted path is
+/// returned as it is.
+pub(crate) fn unquote_c_path(path: &str) -> Cow<'_, str> {
+    let Some(inner) = path
+        .strip_prefix('"')
+        .and_then(|rest| rest.strip_suffix('"'))
+    else {
+        return Cow::Borrowed(path);
+    };
+    let mut bytes = Vec::with_capacity(inner.len());
+    let mut rest = inner.as_bytes();
+    while let Some((&byte, tail)) = rest.split_first() {
+        rest = tail;
+        if byte != b'\\' {
+            bytes.push(byte);
+            continue;
+        }
+        let Some((&code, tail)) = rest.split_first() else {
+            bytes.push(b'\\');
+            break;
+        };
+        rest = tail;
+        let plain = match code {
+            b'a' => Some(0x07),
+            b'b' => Some(0x08),
+            b'f' => Some(0x0c),
+            b'n' => Some(b'\n'),
+            b'r' => Some(b'\r'),
+            b't' => Some(b'\t'),
+            b'v' => Some(0x0b),
+            b'0'..=b'7' => None,
+            other => Some(other), // `\"` and `\\`
+        };
+        match plain {
+            Some(b) => bytes.push(b),
+            None => {
+                // Up to three octal digits, the first already read.
+                let mut value = u32::from(code - b'0');
+                for _ in 0..2 {
+                    match rest.split_first() {
+                        Some((&d @ b'0'..=b'7', tail)) => {
+                            value = value * 8 + u32::from(d - b'0');
+                            rest = tail;
+                        }
+                        _ => break,
+                    }
+                }
+                bytes.push(value as u8);
+            }
+        }
+    }
+    Cow::Owned(String::from_utf8_lossy(&bytes).into_owned())
 }
 
 /// Parse the hunk headers of a unified diff (`@@ -a,b +c,d @@`). Counts default to 1
@@ -554,5 +614,13 @@ index 1..2 100644
         assert_eq!(hunks[1].hunk.new_lines, 0);
         assert!(hunks[2].removed.is_empty());
         assert_eq!((hunks[2].hunk.new_start, hunks[2].hunk.new_lines), (8, 2));
+    }
+
+    #[test]
+    fn c_quoted_paths_are_unescaped() {
+        assert_eq!(unquote_c_path("plain/path.cs"), "plain/path.cs");
+        assert_eq!(unquote_c_path(r#""b/we\"ird.cs""#), "b/we\"ird.cs");
+        assert_eq!(unquote_c_path(r#""a\\b\tc""#), "a\\b\tc");
+        assert_eq!(unquote_c_path(r#""caf\303\251.cs""#), "café.cs");
     }
 }
