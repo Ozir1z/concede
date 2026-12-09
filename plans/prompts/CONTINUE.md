@@ -5,7 +5,7 @@ After `git pull` on any machine, paste everything below the line into Claude Cod
 root. History: older prompts in this folder (the full pre-review handoff is
 `continue-2026-12-08-before-review.md`).
 
-*Last updated: 2026-12-09 (step 7a built).*
+*Last updated: 2026-12-09 (step 7b built).*
 
 ## Where we are
 
@@ -15,11 +15,13 @@ root. History: older prompts in this folder (the full pre-review handoff is
 - Steps 1 (housekeeping), 2 (hardening), 3 (run lifecycle into core), 4 (live presence
   for the checkout: watcher, live re-reads, pulse, `e` key; ADR 0030), 5 (an agent from a
   node: `i` prompt, `MapRun`, a fake agent that really edits; ADR 0031) and 6 (reads capture
-  and blind spots: blue read, red "unread"; ADR 0032) and 7a (Level 3 heat, a line-accurate
-  story lens that carries into Level 3; ADR 0033) done 2026-12-08/09; details in the plan.
-  **Next: step 7b, the editor from `wip/editor-2b`** (design notes below; first separate
-  "refresh the marks" from "replace the view" in `refresh_code`). Write its plan and wait for
-  the user's OK. Steps 4 to 6 each end with the user's own check below.
+  and blind spots: blue read, red "unread"; ADR 0032), 7a (Level 3 heat, a line-accurate
+  story lens that carries into Level 3; ADR 0033) and 7b (the Level 4 editor: typing,
+  commands, safe save, unsaved changes per file, close prompt; code mode retired; ADR 0026
+  "Built") done 2026-12-08/09; details in the plan.
+  **Next: step 7c, editor follow-ups** (live diff marks while typing, C# colours via
+  tree-sitter, find, duplicate/move line, toggle comment). Write its plan and wait for the
+  user's OK. Steps 4 to 7b each end with the user's own check below.
 - Waiting on the user:
   - a Windows check of run paths / `claude.cmd`;
   - a hands-on check of approve/reject in the Stories view and the startup inbox read;
@@ -30,6 +32,9 @@ root. History: older prompts in this folder (the full pre-review handoff is
   - **step 6's check**: update the hook matcher to `Edit|Write|MultiEdit|NotebookEdit|Read|Grep`
     (`docs/capture.md`), let Claude Code change something in `scratch/eshop`, and see its
     reads in blue and the users it never opened in red.
+  - **step 7b's check**: type at Level 4 with your own keyboard, including IME and dead keys
+    (`´` then `e`), save, and judge how typing, selection and scrolling feel; close the
+    window with unsaved changes once.
 - User decisions 2026-12-08: keep the order; `notify` crate OK for file watching; add the `e`
   "open in your editor" key; agent team frozen; `d` stays (off by default); `t` marks only
   direct dependents as "may be affected".
@@ -39,10 +44,9 @@ root. History: older prompts in this folder (the full pre-review handoff is
   levels 0–4 (grouped Level 1, Level 3 cards, read-only Level 4 with inline diff); branch +
   uncommitted change layers, Changes list, solution tree, "show only this task"; agent team
   (`concede run`, ADR 0027) and runs as read-only workspaces with agent colours (ADR 0028);
-  editor groundwork (`TextBuffer`, steps 1 and 2a, ADR 0026).
-- Parked: editor step 2b on branch `wip/editor-2b` (on origin too; doesn't build). Resume at
-  roadmap step 7; its design notes are below.
-- Tests ~350 green (280 core), clippy and fmt clean.
+  the Level 4 editor (ADR 0026).
+- `wip/editor-2b` (on origin too) is superseded by 7b and can be deleted when the user wants.
+- Tests ~360 green (296 core, 46 app), clippy and fmt clean.
 - Across machines `main` has been force-pushed before; check `git log main..origin/main` and
   back before resetting.
 
@@ -98,7 +102,11 @@ earns its place by feeding that loop. Zoom levels are levels of thinking (0 Port
 - Known wording bug: the Level 1 bar says "across 0 components" when no changed file belongs to
   a project.
 - **Driving the app from a script:** `keys=j,j,u,n` snapshot token presses keys through the
-  app's dispatch (review/code keys really write: scratch clones only);
+  app's dispatch (review keys and `ctrl-s` really write: scratch clones only). In `keys=`,
+  `type:text` types through the editor (`~` for a space) and `wait:N` pauses N s, so a shell
+  can change a file mid-run (start it when the log says `waiting`). To drive the close
+  prompt, `CloseMainWindow()` the process and send `TDM_CLICK_BUTTON` (0x466) to its
+  `#32770` dialog (button ids: -1, -2 for the first two, 2 for Cancel);
   `examples/snapshot.ps1 ... -Drag x1,y1,x2,y2` posts mouse drags (Windows); `-Settle N`
   keeps the app open N s after `keys=` so a live edit can land (start the edit when the log
   says `keys done`); run several args via `pwsh -Command`. Don't hand the user checks Claude can do itself.
@@ -150,19 +158,20 @@ earns its place by feeding that loop. Zoom levels are levels of thinking (0 Port
 - Never copy code from the Zed editor (GPL-3.0). GPUI's `examples/input.rs` is Apache-2.0
   (fine as an API reference).
 
-## Editor step 2b design (parked on `wip/editor-2b`, resume at roadmap step 7)
+## The editor (built in 7b; ADR 0026)
 
-- Monospace geometry: caret/selection x = `visual_column * cell width` (cell measured by shaping
-  "0" in `MONO_FONT`), no per-row shaping for hit-testing.
-- Editing view draws buffer lines only (no ghost rows); marks shown while unmodified; rows built
-  with `cx.processor` reading the `TextBuffer` in `CodeView`.
-- `impl EntityInputHandler for ConcedeRoot` in a new `editor.rs`, registered each frame from a
-  `canvas` over the code area via `window.handle_input`; UTF-16 offsets from `TextBuffer`.
-- Root key context `ConcedeEditing` while editing, code area `Editor`; Enter or a click starts
-  editing, Esc stops. Vertical scroll-follow first, horizontal later.
-- **First** separate "refresh the marks" from "replace the view" in `refresh_code`
-  (`main.rs`), or a change-set refresh (every 2 s in a live run) overwrites unsaved edits. A
-  refresh must never reload over a modified buffer.
+- `concede_core::text_buffer::TextBuffer` holds the text (byte-exact round trips, undo
+  grouping, `save_point`/`mark_saved_at`, `indent_lines`/`outdent_lines`);
+  `concede_core::save_file` + `FileStamp` do the safe save.
+- App: `editor.rs` (typing, keys, mouse, commands, save, close prompt, the input handler),
+  `code_level.rs` (`CodeView.buffer/editing/stamp/disk_changed/save_note`, `show_code`'s
+  reload rules, `Unsaved` and `Workspace::put_aside_code_view`).
+- The editing view draws buffer lines only (no ghost rows); diff marks show only while the
+  buffer is unmodified (7c makes them follow typing). The geometry is monospace (cell width
+  measured once from `MONO_FONT`), and the code list's bounds come from a `canvas`
+  (`EditGeom`).
+- Rules not to break: a re-read never replaces a modified buffer; a save never overwrites a
+  file changed on disk without the refusal first; nothing writes when nothing changed.
 
 ## Working rules (short; full list in CLAUDE.md)
 

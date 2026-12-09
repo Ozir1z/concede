@@ -1,6 +1,7 @@
 # Plan: close the loop (ADR 0029)
 
-Status: **accepted 2026-12-08.** Steps 1–3 done; 4 and 5 built, awaiting the user's checks. From the review published at
+Status: **accepted 2026-12-08.** Steps 1–3 and 7a done; 4, 5, 6 and 7b built, awaiting the
+user's checks. Next: 7c. From the review published at
 https://claude.ai/artifact/1QANaJpLaqAtbJYgiQypet (private to the owner).
 
 Each step: show its detailed plan, wait for the user's OK, small commits with tests, then
@@ -157,11 +158,43 @@ Checked by Claude on eShopOnWeb:
   "1 line changed" at Level 2. Zooming in lands on CatalogItem with only UpdateDetails
   marked. Frames stay under 14 ms.
 
-### 7b. The editor (next)
+### 7b. The editor ✅ built 2026-12-09 (awaiting the user's check)
 
-The editor from step 2b (`wip/editor-2b`). First separate "refresh the marks" from "replace
-the view" in `refresh_code`, so a change-set refresh can't overwrite unsaved edits. Retire
-`EditBuffer` and the old code mode with it.
+Six commits (`563f5ff`, `fd9fec8`, `4c2ffb4`, `41e9350`, `44aaf47`, `495d7a7`), ADR 0026
+("Built"):
+
+1. **Refresh separation:** a re-read never replaces unsaved changes; it flags "changed on disk".
+2. **Editing surface** (`editor.rs`): Enter or a click starts typing, Esc stops. Text comes
+   through GPUI's input handler (IME, dead keys). Caret, selection, click / drag / double /
+   triple / shift-click, scrolling that follows the caret. `ConcedeEditing` key context.
+3. **Commands:** undo, redo, cut, copy, paste, select all, Tab / shift-Tab over lines; each
+   has a `keymap.conf` name.
+4. **Safe save:** core `save_file` (temp file + rename, stale check before and after the
+   write), refused when the file changed on disk, overwrite only on the `ctrl-s` after the
+   refusal. Writes in the background. Unsaved changes kept per file (tree ring, "N unsaved"),
+   and a close prompt (Save all / Discard / Cancel).
+5. **Code mode retired:** `c` in the Stories view opens the decision's lines in the editor.
+6. Docs.
+
+Checked by Claude on eShopOnWeb (snapshots, `type:` and `wait:` keys):
+- On CatalogItem: type, undo, redo, `ctrl-s`. `git diff` shows only that line, and the
+  change marks and heat follow.
+- Open and save without edits, and type plus undo plus save: bytes and modified time stay
+  the same.
+- An outside append while edits are unsaved: the save is refused and the agent's line stays.
+- In a 5,580-line file, every frame stays under 4 ms while typing.
+- The close prompt: Cancel, Save all and Discard each do what they say (dialog driven by
+  script).
+- `c` from a recorded story lands on its line, typing.
+
+**Done when (the user):** type in a file at Level 4 with your own keyboard, including IME
+and dead keys (e.g. `´` then `e`), and save. Then judge how typing, selection and scrolling
+feel, and try closing with unsaved changes.
+
+### 7c. Editor follow-ups (next)
+
+Live diff marks that follow typing, C# colours (tree-sitter), find, duplicate / move line,
+toggle comment. Plan first.
 
 ## Also from the review (fold in where it fits)
 

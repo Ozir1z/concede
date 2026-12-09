@@ -1,6 +1,6 @@
 # 0009. Basic code mode: whole-file editable buffer, explicit save, minimal input
 
-- Status: accepted
+- Status: superseded by ADR 0026 (code mode removed 2026-12-09, close-the-loop step 7b)
 - Date: 2026-11-24
 
 ## Context
