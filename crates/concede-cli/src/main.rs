@@ -7,6 +7,7 @@ mod mcp;
 mod output;
 mod run;
 
+use std::ffi::OsString;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -18,11 +19,17 @@ use concede_core::{Concede, NewCapture, ReviewStatus, hooks};
 use crate::args::{Cli, Command, LogArgs};
 
 fn main() -> ExitCode {
-    let cli = Cli::parse();
-    // The hook entry point must never fail the agent: it handles its own errors.
+    let args: Vec<OsString> = std::env::args_os().collect();
+    let cli = match Cli::try_parse_from(&args) {
+        Ok(cli) => cli,
+        // The hook entry point must never fail the agent. Exit code 2 from a PostToolUse
+        // hook is "blocking" (its stderr goes to the model), which is what clap uses for a
+        // bad argument, so an unexpected argument on `capture` still captures and exits 0.
+        Err(_) if names_capture(&args) => return capture_safely(None),
+        Err(error) => error.exit(),
+    };
     if let Command::Capture = cli.command {
-        capture(cli.repo.as_deref());
-        return ExitCode::SUCCESS;
+        return capture_safely(cli.repo.as_deref());
     }
     match run(cli) {
         Ok(()) => ExitCode::SUCCESS,
@@ -198,6 +205,31 @@ fn log(concede: &Concede, cwd: &Path, args: LogArgs) -> Result<()> {
         println!("  explains {} captured edit(s)", decision.captures.len());
     }
     Ok(())
+}
+
+/// Whether the command line asks for `capture`: its first word that isn't an option (or
+/// `--repo`'s value).
+fn names_capture(args: &[OsString]) -> bool {
+    let mut words = args.iter().skip(1);
+    while let Some(word) = words.next() {
+        if word == "--repo" {
+            words.next();
+        } else if !word.to_string_lossy().starts_with('-') {
+            return word == "capture";
+        }
+    }
+    false
+}
+
+/// [`capture`], always exiting 0: a panic is reported on stderr (by the default panic
+/// hook) and swallowed.
+fn capture_safely(repo: Option<&Path>) -> ExitCode {
+    // `AssertUnwindSafe`: nothing captured here is used after a panic, so a half-updated
+    // value can't be observed.
+    if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| capture(repo))).is_err() {
+        eprintln!("concede capture: internal error (see above); the edit was not recorded");
+    }
+    ExitCode::SUCCESS
 }
 
 /// `concede capture`: read a Claude Code PostToolUse payload from stdin and record it.

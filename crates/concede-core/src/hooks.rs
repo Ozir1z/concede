@@ -21,6 +21,9 @@ use crate::model::{AgentInfo, Hunk};
 /// The agent tool name recorded for Claude Code captures.
 pub const CLAUDE_CODE: &str = "claude-code";
 
+/// Claude Code's tools that change a file (the matcher in `docs/capture.md`).
+const EDIT_TOOLS: [&str; 4] = ["Edit", "Write", "MultiEdit", "NotebookEdit"];
+
 /// The parts of a Claude Code PostToolUse payload we use. Unknown fields are ignored,
 /// so new fields in future Claude Code versions don't break capturing.
 #[derive(Debug, Deserialize)]
@@ -47,6 +50,11 @@ struct PatchHunk {
 /// edit a file (nothing to capture).
 pub fn claude_code_capture(payload: &str) -> Result<Option<NewCapture>, serde_json::Error> {
     let event: PostToolUse = serde_json::from_str(payload)?;
+    // Only edits are captures. `Read` also has a `file_path`; with a broad hook matcher
+    // (`*`) it would otherwise record a file's uncommitted changes as the agent's edit.
+    if !EDIT_TOOLS.contains(&event.tool_name.as_str()) {
+        return Ok(None);
+    }
     let path = ["file_path", "notebook_path"]
         .iter()
         .find_map(|key| event.tool_input.get(key).and_then(Value::as_str))
@@ -179,6 +187,11 @@ mod tests {
     fn tools_without_a_file_are_ignored_and_garbage_is_an_error() {
         let bash = r#"{"session_id":"s","tool_name":"Bash","tool_input":{"command":"ls"}}"#;
         assert!(claude_code_capture(bash).unwrap().is_none());
+        let read = r#"{"tool_name":"Read","tool_input":{"file_path":"/r/a.cs"}}"#;
+        assert!(
+            claude_code_capture(read).unwrap().is_none(),
+            "a read isn't an edit"
+        );
         assert!(claude_code_capture("not json").is_err());
     }
 

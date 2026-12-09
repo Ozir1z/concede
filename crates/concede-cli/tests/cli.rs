@@ -258,6 +258,17 @@ fn capture_never_fails_the_agent() {
         let out = repo.run(&["capture"], Some(payload));
         assert!(out.status.success(), "payload {payload:?}");
     }
+    // An unexpected argument (say, from a newer hook config) doesn't turn into clap's
+    // exit code 2, which Claude Code treats as blocking.
+    for args in [
+        &["capture", "--no-such-flag"][..],
+        &["--repo", ".", "capture", "extra"][..],
+    ] {
+        let out = repo.run(args, Some("{}"));
+        assert!(out.status.success(), "args {args:?}");
+    }
+    // Other commands still reject bad arguments.
+    assert!(!repo.run(&["log", "--no-such-flag"], None).status.success());
     // A file outside any repository is ignored quietly.
     let elsewhere = tempfile::tempdir().unwrap();
     let payload = json!({ "tool_name": "Write", "tool_input": { "file_path": elsewhere.path().join("x.txt") } });
