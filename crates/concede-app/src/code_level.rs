@@ -124,6 +124,10 @@ pub(crate) struct CodeView {
     pub(crate) colors_revision: u64,
     /// A colour update is running in the background.
     pub(crate) colors_job: bool,
+    /// The find bar, while it's open.
+    pub(crate) find: Option<crate::find::FindState>,
+    /// The query the find bar had when it last closed.
+    pub(crate) last_query: String,
 }
 
 /// A file's earlier versions, for diffing the buffer against in memory.
@@ -407,6 +411,8 @@ fn load_code(root: &Path, request: CodeRequest) -> CodeView {
         colors: None,
         colors_revision: 0,
         colors_job: false,
+        find: None,
+        last_query: String::new(),
     };
     let file = root.join(request.path.as_str());
     // The stamp first: an edit landing during the read then shows as a change on disk.
@@ -1079,7 +1085,8 @@ impl ConcedeRoot {
                 }),
             )
             .child(code)
-            .child(measure);
+            .child(measure)
+            .children(self.find_bar());
         let editing_rows =
             view.editing || view.buffer.as_ref().is_some_and(TextBuffer::is_modified);
         let changes = if editing_rows {

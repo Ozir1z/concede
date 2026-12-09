@@ -26,6 +26,7 @@ mod changes;
 mod code_level;
 mod colors;
 mod editor;
+mod find;
 mod heat;
 mod intent;
 mod levels;
@@ -94,7 +95,10 @@ actions!(
         EditCopy,
         EditPaste,
         EditSelectAll,
-        EditSave
+        EditSave,
+        Find,
+        FindNext,
+        FindPrev
     ]
 );
 
@@ -262,6 +266,15 @@ fn key_bindings(config: &KeyConfig) -> Vec<KeyBinding> {
         KeyBinding::new("cmd-s", EditSave, EDITING),
         KeyBinding::new("ctrl-s", EditSave, CONTEXT),
         KeyBinding::new("cmd-s", EditSave, CONTEXT),
+        // Find, at Level 4 whether typing or not.
+        KeyBinding::new("ctrl-f", Find, EDITING),
+        KeyBinding::new("cmd-f", Find, EDITING),
+        KeyBinding::new("ctrl-f", Find, CONTEXT),
+        KeyBinding::new("cmd-f", Find, CONTEXT),
+        KeyBinding::new("f3", FindNext, EDITING),
+        KeyBinding::new("shift-f3", FindPrev, EDITING),
+        KeyBinding::new("cmd-g", FindNext, EDITING),
+        KeyBinding::new("cmd-shift-g", FindPrev, EDITING),
     ]);
 
     for (action, key) in &config.overrides {
@@ -287,6 +300,12 @@ fn key_bindings(config: &KeyConfig) -> Vec<KeyBinding> {
             "copy" => KeyBinding::new(key, EditCopy, EDITING),
             "paste_text" => KeyBinding::new(key, EditPaste, EDITING),
             "select_all" => KeyBinding::new(key, EditSelectAll, EDITING),
+            "find" => {
+                binds.push(KeyBinding::new(key, Find, CONTEXT));
+                KeyBinding::new(key, Find, EDITING)
+            }
+            "find_next" => KeyBinding::new(key, FindNext, EDITING),
+            "find_prev" => KeyBinding::new(key, FindPrev, EDITING),
             "toggle_view" => KeyBinding::new(key, ToggleView, CONTEXT),
             "story_lens" => KeyBinding::new(key, StoryLens, CONTEXT),
             "changes" => KeyBinding::new(key, ToggleChanges, CONTEXT),
@@ -1338,6 +1357,7 @@ impl Render for ConcedeRoot {
         self.measure_cell(window);
         self.update_live_marks(cx);
         self.update_colors(cx);
+        self.update_find();
         // Keyboard-first: focus the root so key bindings reach it from the start.
         if !self.focused_once {
             self.focused_once = true;
@@ -1704,6 +1724,19 @@ impl Render for ConcedeRoot {
             }))
             .on_action(cx.listener(|this, _: &EditSave, _window, cx| {
                 this.save_edits(cx);
+            }))
+            .on_action(cx.listener(|this, _: &Find, _window, cx| {
+                if this.ws.code_view.is_some() && this.open_find() {
+                    cx.notify();
+                }
+            }))
+            .on_action(cx.listener(|this, _: &FindNext, _window, cx| {
+                this.find_step(true);
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &FindPrev, _window, cx| {
+                this.find_step(false);
+                cx.notify();
             }))
             .flex()
             .flex_col()

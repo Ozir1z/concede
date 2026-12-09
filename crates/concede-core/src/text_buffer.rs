@@ -1146,6 +1146,11 @@ fn first_non_blank(text: &str) -> usize {
 }
 
 /// The first match of `query` in `text` at or after byte `from`.
+/// Smart case for find: the case only matters when the query has a capital letter.
+pub fn smart_case(query: &str) -> bool {
+    query.chars().any(char::is_uppercase)
+}
+
 fn find_in(text: &str, query: &str, from: usize, case_sensitive: bool) -> Option<(usize, usize)> {
     if case_sensitive {
         return text[from..]
@@ -1522,6 +1527,14 @@ mod tests {
         let r = b.revision();
         b.undo();
         assert!(b.revision() > r);
+    }
+
+    #[test]
+    fn find_is_case_sensitive_only_with_a_capital() {
+        assert!(!smart_case("order"));
+        assert!(smart_case("Order"));
+        assert!(smart_case("École"));
+        assert!(!smart_case("42 =="));
     }
 
     #[test]

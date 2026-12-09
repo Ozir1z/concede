@@ -189,8 +189,16 @@ impl ConcedeRoot {
         let code = ws.code_view.as_ref().map(|code| {
             let edit = code.buffer.as_ref().map(|b| {
                 let c = b.caret();
+                let find = code.find.as_ref().map_or(String::new(), |f| {
+                    format!(
+                        " find {:?} {}/{}",
+                        f.query,
+                        f.current.map_or(0, |i| i + 1),
+                        f.matches.len()
+                    )
+                });
                 format!(
-                    " edit {} caret {}:{}{} ",
+                    " edit {} caret {}:{}{}{find} ",
                     code.editing,
                     c.line + 1,
                     c.col + 1,

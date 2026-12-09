@@ -202,6 +202,7 @@ impl ConcedeRoot {
 
     /// Stop typing (`Esc`). Unsaved changes stay, and so does the editing view showing them.
     pub(crate) fn stop_editing(&mut self) {
+        self.close_find();
         let modified = self.code_modified();
         let top = self.top_line();
         let Some(view) = self.ws.code_view.as_mut() else {
@@ -227,6 +228,9 @@ impl ConcedeRoot {
     /// A key while typing: moves, deletes, new lines, tabs and `Esc`. `false` for keys left
     /// to the input handler (text) or to nobody.
     pub(crate) fn editor_key(&mut self, ev: &KeyDownEvent) -> bool {
+        if self.is_finding() {
+            return self.find_key(ev);
+        }
         let stroke = &ev.keystroke;
         let m = stroke.modifiers;
         if stroke.key == "escape" {
@@ -281,6 +285,14 @@ impl ConcedeRoot {
             Command::Paste => cx.read_from_clipboard().and_then(|c| c.text()),
             _ => None,
         };
+        if self.is_finding() {
+            // Only pasting means something in the find bar.
+            if let Some(text) = paste {
+                self.find_insert(&text);
+                cx.notify();
+            }
+            return;
+        }
         let Some(buffer) = self.edit_buffer() else {
             return;
         };
@@ -535,6 +547,10 @@ impl ConcedeRoot {
     /// Type `text` at the caret, replacing the selection (the input handler's path, and the
     /// snapshot's `type:` key).
     pub(crate) fn edit_insert(&mut self, text: &str) {
+        if self.is_finding() {
+            self.find_insert(text);
+            return;
+        }
         if let Some(view) = self.ws.code_view.as_mut() {
             view.marked = None;
         }
@@ -545,7 +561,7 @@ impl ConcedeRoot {
     }
 
     /// Keep the caret in view: vertically by line, horizontally by a few cells' margin.
-    fn caret_follow(&mut self) {
+    pub(crate) fn caret_follow(&mut self) {
         let geom = self.edit_geom.get();
         let Some(buffer) = self.ws.code_view.as_ref().and_then(|v| v.buffer.as_ref()) else {
             return;
@@ -671,7 +687,9 @@ impl ConcedeRoot {
             .filter(|&i| i < buffer.line_count())
             .map(|i| {
                 let line = buffer.line(i);
-                let selected = (start != end && start.line <= i && i <= end.line).then(|| {
+                // While finding, the selection is the current match: drawn as that.
+                let selecting = start != end && view.find.is_none();
+                let selected = (selecting && start.line <= i && i <= end.line).then(|| {
                     let from = if i == start.line {
                         visual_column(line, start.col, TAB)
                     } else {
@@ -694,6 +712,21 @@ impl ConcedeRoot {
                 let focus = view
                     .focus
                     .is_some_and(|(a, b)| (a as usize..=b as usize).contains(&(i + 1)));
+                // Find matches on this line: (from, to, current) in visual columns.
+                let found: Vec<(usize, usize, bool)> = view.find.as_ref().map_or(Vec::new(), |f| {
+                    let current = f.current.and_then(|c| f.matches.get(c)).map(|m| m.0);
+                    f.on_line(i)
+                        .iter()
+                        .map(|(s, e)| {
+                            let to = if e.line == i { e.col } else { line.len() };
+                            (
+                                visual_column(line, s.col, TAB),
+                                visual_column(line, to, TAB),
+                                Some(*s) == current,
+                            )
+                        })
+                        .collect()
+                });
                 let spans = view.colors.as_ref().and_then(|c| c.spans(i, Some(line)));
                 let tabs = line.contains('\t').then_some(line);
                 let text = expand_tabs(line, TAB);
@@ -738,6 +771,19 @@ impl ConcedeRoot {
                             .pr_4()
                             .whitespace_nowrap()
                             .text_color(rgb(TEXT))
+                            .children(found.into_iter().map(|(from, to, current)| {
+                                div()
+                                    .absolute()
+                                    .top_0()
+                                    .bottom_0()
+                                    .left(px(from as f32 * cell))
+                                    .w(px((to.saturating_sub(from)) as f32 * cell))
+                                    .bg(rgb(if current {
+                                        crate::find::CURRENT_BG
+                                    } else {
+                                        crate::find::MATCH_BG
+                                    }))
+                            }))
                             .children(selected.map(|(from, to)| {
                                 div()
                                     .absolute()
@@ -971,6 +1017,11 @@ impl EntityInputHandler for ConcedeRoot {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.is_finding() {
+            self.find_insert(text);
+            cx.notify();
+            return;
+        }
         let Some(view) = self.ws.code_view.as_mut().filter(|v| v.editing) else {
             return;
         };
@@ -997,6 +1048,11 @@ impl EntityInputHandler for ConcedeRoot {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // The find bar shows no composition; the committed text arrives by
+        // `replace_text_in_range`.
+        if self.is_finding() {
+            return;
+        }
         let Some(view) = self.ws.code_view.as_mut().filter(|v| v.editing) else {
             return;
         };
