@@ -11,9 +11,12 @@ disturb the agent. The single ordered list lives in `plans/close-the-loop.md`; i
 "Then" lists further down this file, which stay as history.
 
 1. ✅ Housekeeping (2026-12-08): handoff trimmed, ADR 0029, this roadmap.
-2. ⏳ Hardening: run cleanup never loses work, capture always exits 0, hardened git
-   invocation, Windows run paths, inbox off the UI thread, load generations.
-3. Run lifecycle into core (`RunSession`); dead layout code removed.
+2. ✅ Hardening (2026-12-08): run cleanup never loses work (`concede run --prune`), capture
+   always exits 0, literal paths / no renames / unquoted paths in git output, Windows run
+   paths and `claude.cmd`, inbox and reviews off the UI thread (states indexed,
+   `review_many`, `current_lines`), map-load generations and change-read re-runs, one-step
+   ripple. Awaiting the user's Windows and hands-on checks.
+3. ⏳ Run lifecycle into core (`RunSession`); dead layout code removed.
 4. Live presence for the checkout (`notify` file watcher) + `e` opens your editor.
 5. Step D: an agent from a node, with a replaying fake agent.
 6. Reads capture and blind spots (ADR 0024).

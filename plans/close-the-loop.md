@@ -1,6 +1,6 @@
 # Plan: close the loop (ADR 0029)
 
-Status: **accepted 2026-12-08.** Step 1 done. From the review published at
+Status: **accepted 2026-12-08.** Steps 1 and 2 done. From the review published at
 https://claude.ai/artifact/1QANaJpLaqAtbJYgiQypet (private to the owner).
 
 Each step: show its detailed plan, wait for the user's OK, small commits with tests, then
@@ -11,30 +11,24 @@ update `plans/prompts/CONTINUE.md` and `docs/STATUS.md`.
 Handoff trimmed to the current state and this roadmap; the old one is history in
 `plans/prompts/continue-2026-12-08-before-review.md`. ADR 0029. `wip/editor-2b` stays parked.
 
-## 2. Hardening (one or two sessions)
+## 2. Hardening ✅ (2026-12-08)
 
-Every fix with a test that fails before it.
+Six commits, each with tests (`debae6f`..`f4e113e`):
 
-- **Run cleanup never loses work** (`concede-cli/src/run.rs:172`, `git.rs:230`): remove a run's
-  worktree only when it has no untracked files and its branch has no commits beyond the base;
-  never `--force`, never `branch -D` on a branch with commits. Commit untracked files the run
-  created (not ignored ones) instead of leaving them out. `concede run --prune` lists and
-  removes finished, empty runs. Clean up the worktree on early errors; kill the child process
-  when reading its stream fails.
-- **Capture always exits 0** (`concede-cli/src/main.rs:21`): detect `capture` before clap
-  parses; wrap it in `catch_unwind`; log failures to `capture-errors.log`.
-- **One hardened git invocation** (`git.rs`): `--literal-pathspecs` in `run_git`,
-  `--no-renames` on the diffs (a rename shows as delete + add), C-quoted path unescaping, one
-  shared diff-argument helper.
-- **Windows-safe run paths** (`agent_run.rs:349`): compare paths component-wise, not by a
-  `"{cwd}/"` string prefix; find `claude.cmd` on Windows.
-- **Inbox off the UI thread**: core `InboxView` (one log load, why-ranges batched) shared by
-  the CLI and the app, `Concede::review_many`, `Log` indexed so `state` isn't O(events) per
-  decision; the app loads and reloads it in the background. Startup no longer waits on it.
-- **App loads**: a generation tag on map loads; a dirty flag on change-set loads so a request
-  during a read runs again when it lands.
-- Small: UTF-8 split across `RunTail` polls; capture checks the tool name; `t` marks only
-  direct dependents.
+- Git: `--literal-pathspecs` on every call, `--no-renames` on diffs (a rename is delete +
+  add), C-quoted paths unescaped, one shared diff argument list.
+- Capture always exits 0 (a failed parse naming `capture` still captures; `catch_unwind`);
+  only Edit/Write/MultiEdit/NotebookEdit are captures.
+- Runs never lose work: every new non-ignored file is committed (count of command-made files
+  shown); `ChangeStore::remove_empty_worktree` replaces the forced removal; early failures
+  clean up; `concede run --prune`; the agent process is killed if dropped unfinished.
+- Windows: run paths compared part by part (`relative_to`), `claude.cmd` found on PATH;
+  `RunTail` keeps a split character's bytes. **Needs a check on Windows.**
+- App: map reads carry a generation; a change-set read asked for during one re-runs after it;
+  the story lens ripples one step only (Level 2 and `t`).
+- Inbox: `Log` folds states once, `Concede::review_many`, `Concede::current_lines`; the app
+  reviews and reads the log in the background, also at startup. **Needs a hands-on check:**
+  approve/reject in the Stories view (`v`), and the startup "Reading the decision log…".
 
 ## 3. Run lifecycle into core
 
@@ -75,7 +69,8 @@ view" in `refresh_code` so a change-set refresh can't overwrite unsaved edits. R
 
 ## Also from the review (fold in where it fits)
 
-Logic to core: the architecture model (`ArchModel`, lens/ripple, relations, undeclared), the
+One inbox model in core shared by the app and the CLI's `inbox`/`stories` output (the label
+helpers are duplicated today). Logic to core: the architecture model (`ArchModel`, lens/ripple, relations, undeclared), the
 change summary (`change_heat`, `changes::rows`, `tree_marks`, `build_rows`), run interpretation,
 one agent palette for app and CLI. Split `main.rs` (`keymap`, `theme`, `chrome`, `inbox`,
 `loading`, `frame_stats`). Edge cases: non-UTF-8 source files, types outside a namespace,

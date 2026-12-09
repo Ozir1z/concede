@@ -12,7 +12,10 @@ root. History: older prompts in this folder (the full pre-review handoff is
 - **Review done (2026-12-08), course set by ADR 0029: close the loop first.** Roadmap and
   details: `plans/close-the-loop.md` (the single ordered list; finish or drop a step before
   starting the next). Review: https://claude.ai/artifact/1QANaJpLaqAtbJYgiQypet (private).
-- Step 1 (housekeeping) done. **Next: step 2, hardening.** Show its plan, wait for OK.
+- Steps 1 (housekeeping) and 2 (hardening, six commits) done 2026-12-08; details in the plan.
+  **Next: step 3, the run lifecycle into core.** Show its plan, wait for OK.
+- Waiting on the user: a Windows check of run paths / `claude.cmd`, and a hands-on check of
+  approve/reject in the Stories view and the startup inbox read (now in the background).
 - User decisions 2026-12-08: keep the order; `notify` crate OK for file watching; add the `e`
   "open in your editor" key; agent team frozen; `d` stays (off by default); `t` marks only
   direct dependents as "may be affected".
@@ -23,7 +26,7 @@ root. History: older prompts in this folder (the full pre-review handoff is
   editor groundwork (`TextBuffer`, steps 1 and 2a, ADR 0026).
 - Parked: editor step 2b on branch `wip/editor-2b` (on origin too; doesn't build). Resume at
   roadmap step 7; its design notes are below.
-- Tests ~310 green (254 core), clippy and fmt clean.
+- Tests ~324 green (264 core), clippy and fmt clean.
 - Across machines `main` has been force-pushed before; check `git log main..origin/main` and
   back before resetting.
 
