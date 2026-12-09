@@ -123,6 +123,12 @@ pub(crate) struct Workspace {
     pub(crate) pending_code: Option<crate::code_level::CodeRequest>,
     /// A change set read is running.
     pub(crate) changes_loading: bool,
+    /// Another change set read was asked for while one ran: start it when that one lands,
+    /// since it may have started before the newest edit.
+    pub(crate) changes_again: bool,
+    /// Bumped per map read, so an older read landing after a newer one started is dropped
+    /// (it would reset the selection and lose heat the newer one has already used).
+    pub(crate) map_generation: u64,
     /// When the current map read started, so the loading screen can cycle its lines.
     pub(crate) loading_since: std::time::Instant,
     /// Set when this workspace is an agent run's worktree (ADR 0028): read-only, measured
@@ -209,6 +215,8 @@ impl Workspace {
             id: NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             pending_code: None,
             changes_loading: false,
+            changes_again: false,
+            map_generation: 0,
             loading_since: std::time::Instant::now(),
             run: None,
             open_after_load: None,

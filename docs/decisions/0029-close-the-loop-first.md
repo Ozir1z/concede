@@ -36,8 +36,8 @@ paths reach git as glob patterns; run paths likely stay absolute on Windows.
    (VISION's escape hatch).
 5. **The agent team is frozen** at its current scope: kept, fixed, nothing new.
 6. **Small calls** (user left them to Claude): the `d` lines toggle stays, off by default
-   (ADR 0024 §6); "show only this task" (`t`) marks only *direct* dependents as "may be
-   affected".
+   (ADR 0024 §6); the story lens marks only *direct* dependents as "may be affected", on
+   Level 2 and in "show only this task" (`t`) alike.
 
 ## Alternatives rejected
 

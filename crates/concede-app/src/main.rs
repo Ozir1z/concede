@@ -966,6 +966,8 @@ impl ConcedeRoot {
         self.ws.map = map_view::MapState::Loading;
         self.ws.pending_changes = None;
         self.ws.loading_since = Instant::now();
+        self.ws.map_generation += 1;
+        let generation = self.ws.map_generation;
         let root = self.ws.root.clone();
         let ws_id = self.ws.id;
         self.start_changes_load(cx);
@@ -994,6 +996,9 @@ impl ConcedeRoot {
             let _ = this.update(cx, |this, cx| {
                 if this.ws.id != ws_id {
                     return; // switched away meanwhile; it reads again when switched back
+                }
+                if this.ws.map_generation != generation {
+                    return; // a newer read started meanwhile
                 }
                 this.ws.map = map;
                 if let map_view::MapState::Ready(loaded) = &this.ws.map {
@@ -1062,7 +1067,9 @@ impl ConcedeRoot {
     /// it arrives (ADR 0022). Also run again when a file turns out newer than it.
     pub(crate) fn start_changes_load(&mut self, cx: &mut Context<Self>) {
         if self.ws.changes_loading {
-            return; // its result is moments away
+            // It may have started before the edit that prompted this: read again after it.
+            self.ws.changes_again = true;
+            return;
         }
         self.ws.changes_loading = true;
         let root = self.ws.root.clone();
@@ -1085,12 +1092,16 @@ impl ConcedeRoot {
                     // Parked meanwhile: let it read again when it's back on screen.
                     if let Some(ws) = this.parked.iter_mut().find(|w| w.id == ws_id) {
                         ws.changes_loading = false;
+                        ws.changes_again = false; // it reads again when switched back
                     }
                     return;
                 }
                 this.ws.changes_loading = false;
                 this.ws.pending_changes = changes;
                 this.project_heat();
+                if std::mem::take(&mut this.ws.changes_again) {
+                    this.start_changes_load(cx);
+                }
                 cx.notify();
             });
         })

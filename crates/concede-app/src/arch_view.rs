@@ -306,8 +306,9 @@ impl ArchModel {
     }
 
     /// The story lens over these boxes: how many of `files` each box owns, and which
-    /// boxes depend (directly or through others) on a touched one: the ripple. Undeclared
-    /// uses don't carry it; they are often just two types with one name.
+    /// boxes depend directly on a touched one: the ripple. Only one step (ADR 0029): through
+    /// others, nearly everything depends on a core project, so the mark said little.
+    /// Undeclared uses don't carry it; they are often just two types with one name.
     pub(crate) fn lens(&self, files: &[String]) -> Lens {
         let mut touched = vec![0u32; self.nodes.len()];
         for file in files {
@@ -316,13 +317,9 @@ impl ArchModel {
             }
         }
         let mut ripple = vec![false; self.nodes.len()];
-        let mut stack: Vec<usize> = (0..touched.len()).filter(|&i| touched[i] > 0).collect();
-        while let Some(at) = stack.pop() {
+        for at in (0..touched.len()).filter(|&i| touched[i] > 0) {
             for e in self.into(at).filter(|e| !e.is_problem()) {
-                if touched[e.from] == 0 && !ripple[e.from] {
-                    ripple[e.from] = true;
-                    stack.push(e.from);
-                }
+                ripple[e.from] |= touched[e.from] == 0;
             }
         }
         Lens { touched, ripple }
@@ -1743,7 +1740,7 @@ mod tests {
     }
 
     #[test]
-    fn the_lens_counts_touched_files_and_ripples_to_dependents() {
+    fn the_lens_counts_touched_files_and_ripples_to_direct_dependents() {
         use DepStatus::*;
         let map = ComponentMap {
             components: vec![
@@ -1763,8 +1760,9 @@ mod tests {
         let lens = arch.lens(&["Core/Order.cs".to_owned(), "Core/Line.cs".to_owned()]);
         let at = |name: &str| arch.nodes.iter().position(|n| n.name == name).unwrap();
         assert_eq!(lens.touched[at("Core")], 2);
-        // Infra uses Core directly, Web through Infra; Tool is unrelated.
-        assert!(lens.ripple[at("Infra")] && lens.ripple[at("Web")]);
+        // Infra uses Core directly; Web only through Infra; Tool is unrelated.
+        assert!(lens.ripple[at("Infra")]);
+        assert!(!lens.ripple[at("Web")], "one step only");
         assert!(!lens.ripple[at("Tool")] && !lens.ripple[at("Core")]);
     }
 
