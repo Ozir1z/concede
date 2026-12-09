@@ -10,12 +10,14 @@
 //! read and the next render — which every action triggers — starts it, so the many sync
 //! callers (keys, level bar, snapshots) don't all need a `Context`.
 
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Instant;
 
-use concede_core::{BranchDiffs, CodeMap, DiffHunk, RepoPath};
+use concede_core::{BranchDiffs, CodeMap, DiffHunk, RepoPath, TextBuffer};
 use gpui::{
     AnyElement, Context, ListHorizontalSizingBehavior, div, point, prelude::*, px, rgb,
     uniform_list,
@@ -88,6 +90,20 @@ pub(crate) struct CodeView {
     pub(crate) live_changes: usize,
     /// Shown instead of the code when the file couldn't be read.
     pub(crate) problem: Option<String>,
+    /// The editable text (ADR 0026, editor step 2). `None` when the file couldn't be read.
+    /// The source of truth for the text once editing starts; the diff marks still come from
+    /// `rows` and are shown only while the buffer is unmodified (live marks are step 5).
+    pub(crate) buffer: Option<TextBuffer>,
+    /// The caret is in the file and typing edits it (`Enter` or a click starts; `Esc` stops).
+    pub(crate) editing: bool,
+    /// Each line's diff mark (index = 0-based line), shown in the editing view while the
+    /// buffer is unmodified. Live marks that follow edits are step 5.
+    pub(crate) line_marks: Vec<RowChange>,
+    /// The IME's composing (marked) range, as UTF-16 offsets into the logical text.
+    pub(crate) marked: Option<std::ops::Range<usize>>,
+    /// The editing surface's geometry from the last frame, for mouse hit-testing and the
+    /// input handler (shared with the row closure and the canvas that records it).
+    pub(crate) edit_geo: Rc<Cell<crate::editor::EditGeom>>,
 }
 
 /// Whether a view's change marks can be trusted.
@@ -245,6 +261,11 @@ fn load_code(root: &Path, request: CodeRequest) -> CodeView {
         base_label: request.base_label,
         live_changes: 0,
         problem: None,
+        buffer: None,
+        editing: false,
+        line_marks: Vec::new(),
+        marked: None,
+        edit_geo: Rc::new(Cell::new(crate::editor::EditGeom::default())),
     };
     let content = match std::fs::read_to_string(root.join(request.path.as_str())) {
         Ok(content) => content,
@@ -274,7 +295,19 @@ fn load_code(root: &Path, request: CodeRequest) -> CodeView {
             }
         }
     }
+    let buffer = TextBuffer::new(&content);
     let (rows, hunk_rows) = build_rows(&content, hunks, live, request.focus);
+    // One mark per line, for the editing view (which draws no ghost rows).
+    let mut line_marks = vec![RowChange::None; buffer.line_count()];
+    for row in &rows {
+        if let Some(n) = row.number
+            && let Some(slot) = line_marks.get_mut(n as usize - 1)
+        {
+            *slot = row.change;
+        }
+    }
+    view.line_marks = line_marks;
+    view.buffer = Some(buffer);
     view.live_changes = rows
         .iter()
         .filter(|r| r.change == RowChange::Added { live: true })
@@ -672,24 +705,29 @@ impl ConcedeRoot {
             }
         });
         let agent_mark = by.as_ref().map(|(color, _)| *color);
-        let code = uniform_list("code-view", rows.len(), move |range, _window, _cx| {
-            rows[range]
-                .iter()
-                .map(|r| code_row(r, agent_mark))
-                .collect()
-        })
-        .with_width_from_item(Some(view.longest))
-        .with_horizontal_sizing_behavior(ListHorizontalSizingBehavior::Unconstrained)
-        .track_scroll(&self.ws.code_list_scroll)
-        .size_full()
-        .font_family(MONO_FONT)
-        .text_sm()
-        .bg(rgb(CODE_BG));
-        // The scrollbars are drawn by us, so redraw when the list scrolls.
-        let code = div()
+        let code = if view.editing && view.buffer.is_some() {
+            self.editing_code(cx)
+        } else {
+            let list = uniform_list("code-view", rows.len(), move |range, _window, _cx| {
+                rows[range]
+                    .iter()
+                    .map(|r| code_row(r, agent_mark))
+                    .collect()
+            })
+            .with_width_from_item(Some(view.longest))
+            .with_horizontal_sizing_behavior(ListHorizontalSizingBehavior::Unconstrained)
+            .track_scroll(&self.ws.code_list_scroll)
             .size_full()
-            .on_scroll(cx.listener(|_this, _ev, _window, cx| cx.notify()))
-            .child(code);
+            .font_family(MONO_FONT)
+            .text_sm()
+            .bg(rgb(CODE_BG));
+            // The scrollbars are drawn by us, so redraw when the list scrolls.
+            div()
+                .size_full()
+                .on_scroll(cx.listener(|_this, _ev, _window, cx| cx.notify()))
+                .child(list)
+                .into_any_element()
+        };
         let changes = view.hunk_rows.len();
         let live_note = match view.live_changes {
             0 => String::new(),
@@ -744,11 +782,7 @@ impl ConcedeRoot {
                     }))
                     .child(div().flex_1())
                     .child(div().text_color(rgb(ADDED_MARK)).child(change_note))
-                    .child(div().text_color(rgb(FAINT)).child(if self.viewing_run() {
-                        "read-only: an agent run"
-                    } else {
-                        "read-only · editing arrives with the editor"
-                    })),
+                    .child(div().text_color(rgb(FAINT)).child(self.code_mode_hint(view))),
             )
             .into_any_element()
     }
