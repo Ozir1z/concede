@@ -15,7 +15,8 @@
 //! - `keys=j,j,u,n`: once everything is read, press these keys in order, through the app's
 //!   own key dispatch (GPUI names: `enter`, `escape`, `ctrl-s`). Each waits for the reads
 //!   the last one started, and where the app is gets printed to stderr in between. Keys
-//!   that write (reviews, code mode) really write.
+//!   that write (reviews, code mode) really write. `type:text` types `text` through the
+//!   editor's input path (`~` for a space), since pressed keys carry no text.
 //!
 //! `CONCEDE_WINDOW=<w>x<h>` sets the initial window size. Both are developer aids: they
 //! never change what the app shows unless set.
@@ -115,6 +116,20 @@ pub(crate) fn press_keys(view: WeakEntity<ConcedeRoot>, window: &mut Window, cx:
                 };
                 eprintln!("concede: state {state}");
                 let Some(key) = key else { break };
+                if let Some(text) = key.strip_prefix("type:") {
+                    let text = text.replace('~', " ");
+                    if view
+                        .update(cx, |view, cx| {
+                            view.edit_insert(&text);
+                            cx.notify();
+                        })
+                        .is_err()
+                    {
+                        return;
+                    }
+                    eprintln!("concede: typed {text:?}");
+                    continue;
+                }
                 let handled = cx.update(|window, cx| {
                     let stroke = Keystroke::parse_with_os(&key, cx.platform_info().os);
                     stroke.map(|stroke| window.dispatch_keystroke(stroke, cx))
@@ -163,8 +178,19 @@ impl ConcedeRoot {
             Some(arch.nodes[index].name.to_string())
         });
         let code = ws.code_view.as_ref().map(|code| {
+            let edit = code.buffer.as_ref().map(|b| {
+                let c = b.caret();
+                format!(
+                    " edit {} caret {}:{}{}",
+                    code.editing,
+                    c.line + 1,
+                    c.col + 1,
+                    if b.is_modified() { " modified" } else { "" }
+                )
+            });
             format!(
-                "{} change {}/{} rows {} uncommitted {} scroll {}",
+                "{}{} change {}/{} rows {} uncommitted {} scroll {}",
+                edit.unwrap_or_default(),
                 code.path,
                 ws.code_hunk + 1,
                 code.hunk_rows.len(),

@@ -96,6 +96,13 @@ pub(crate) struct CodeView {
     pub(crate) stamp: Option<FileStamp>,
     /// The file changed on disk while this view held unsaved changes.
     pub(crate) disk_changed: bool,
+    /// The caret is in the file and typing edits it (`Enter` or a click; `Esc` stops).
+    pub(crate) editing: bool,
+    /// The IME's composing (marked) text, as UTF-16 offsets.
+    pub(crate) marked: Option<std::ops::Range<usize>>,
+    /// Each line's diff mark (index = 0-based line), for the editing view, which draws no
+    /// ghost rows. Shown while the buffer is unmodified; marks that follow typing are 7c.
+    pub(crate) line_marks: Vec<RowChange>,
 }
 
 /// A file's size and modified time.
@@ -293,6 +300,9 @@ fn load_code(root: &Path, request: CodeRequest) -> CodeView {
         buffer: None,
         stamp: None,
         disk_changed: false,
+        editing: false,
+        marked: None,
+        line_marks: Vec::new(),
     };
     let file = root.join(request.path.as_str());
     // The stamp first: an edit landing during the read then shows as a change on disk.
@@ -329,6 +339,14 @@ fn load_code(root: &Path, request: CodeRequest) -> CodeView {
         }
     }
     let (rows, hunk_rows) = build_rows(&content, hunks, live, request.focus);
+    let lines = view.buffer.as_ref().map_or(0, TextBuffer::line_count);
+    let mut line_marks = vec![RowChange::None; lines];
+    for row in &rows {
+        if let Some(slot) = row.number.and_then(|n| line_marks.get_mut(n as usize - 1)) {
+            *slot = row.change;
+        }
+    }
+    view.line_marks = line_marks;
     view.live_changes = rows
         .iter()
         .filter(|r| r.change == RowChange::Added { live: true })
@@ -661,6 +679,35 @@ impl ConcedeRoot {
         self.primed = false;
     }
 
+    /// The footer's note on what typing does here.
+    fn code_mode_hint(&self) -> String {
+        if self.viewing_run() {
+            return "read-only: an agent run".to_owned();
+        }
+        let caret = self
+            .ws
+            .code_view
+            .as_ref()
+            .filter(|v| v.editing)
+            .and_then(|v| v.buffer.as_ref())
+            .map(|b| {
+                let c = b.caret();
+                // The column as seen: tabs expanded, one per character.
+                let column = concede_core::text_buffer::visual_column(
+                    b.line(c.line),
+                    c.col,
+                    crate::editor::TAB,
+                );
+                (c.line + 1, column + 1)
+            });
+        match (caret, self.code_modified()) {
+            (Some((l, c)), true) => format!("{l}:{c} · unsaved · esc: stop typing"),
+            (Some((l, c)), false) => format!("{l}:{c} · esc: stop typing"),
+            (None, true) => "unsaved · enter or click: type".to_owned(),
+            (None, false) => "enter or click: type".to_owned(),
+        }
+    }
+
     /// `n`/`p` at Level 4: scroll to the next or previous change.
     pub(crate) fn code_change_step(&mut self, delta: isize) {
         let Some(view) = &self.ws.code_view else {
@@ -737,24 +784,82 @@ impl ConcedeRoot {
             }
         });
         let agent_mark = by.as_ref().map(|(color, _)| *color);
-        let code = uniform_list("code-view", rows.len(), move |range, _window, _cx| {
-            rows[range]
-                .iter()
-                .map(|r| code_row(r, agent_mark))
-                .collect()
-        })
-        .with_width_from_item(Some(view.longest))
+        // Typing, or holding unsaved changes: the rows come from the buffer (no ghosts).
+        let editing_rows = view.editing || self.code_modified();
+        let code = if editing_rows {
+            let lines = view.buffer.as_ref().map_or(0, TextBuffer::line_count);
+            uniform_list(
+                "code-edit",
+                lines,
+                cx.processor(|this, range: std::ops::Range<usize>, _window, _cx| {
+                    this.edit_rows(range)
+                }),
+            )
+            .with_width_from_item(Some(self.edit_longest()))
+        } else {
+            uniform_list("code-view", rows.len(), move |range, _window, _cx| {
+                rows[range]
+                    .iter()
+                    .map(|r| code_row(r, agent_mark))
+                    .collect()
+            })
+            .with_width_from_item(Some(view.longest))
+        }
         .with_horizontal_sizing_behavior(ListHorizontalSizingBehavior::Unconstrained)
         .track_scroll(&self.ws.code_list_scroll)
         .size_full()
         .font_family(MONO_FONT)
         .text_sm()
         .bg(rgb(CODE_BG));
+        // The list's bounds for the mouse and the input handler; while typing, the input
+        // handler is registered here each frame (GPUI asks for it during paint).
+        let geom = self.edit_geom.clone();
+        let input = view.editing.then(|| (self.focus.clone(), cx.entity()));
+        let measure = gpui::canvas(
+            move |bounds, _window, _cx| {
+                let mut g = geom.get();
+                g.bounds = bounds;
+                geom.set(g);
+            },
+            move |bounds, _, window, cx| {
+                if let Some((focus, entity)) = input {
+                    window.handle_input(&focus, gpui::ElementInputHandler::new(bounds, entity), cx);
+                }
+            },
+        )
+        .absolute()
+        .size_full();
         // The scrollbars are drawn by us, so redraw when the list scrolls.
         let code = div()
+            .relative()
             .size_full()
+            .when(self.can_edit(), |d| d.cursor(gpui::CursorStyle::IBeam))
             .on_scroll(cx.listener(|_this, _ev, _window, cx| cx.notify()))
-            .child(code);
+            .on_mouse_down(
+                gpui::MouseButton::Left,
+                cx.listener(|this, ev: &gpui::MouseDownEvent, _window, cx| {
+                    if this.edit_mouse_down(ev) {
+                        this.ws.tree.focused = false;
+                        cx.stop_propagation();
+                        cx.notify();
+                    }
+                }),
+            )
+            .on_mouse_move(cx.listener(|this, ev: &gpui::MouseMoveEvent, _window, cx| {
+                if ev.pressed_button == Some(gpui::MouseButton::Left)
+                    && this.edit_mouse_drag(ev.position)
+                {
+                    cx.notify();
+                }
+            }))
+            .on_mouse_up(
+                gpui::MouseButton::Left,
+                cx.listener(|this, _ev: &gpui::MouseUpEvent, _window, _cx| {
+                    this.edit_dragging = false;
+                }),
+            )
+            .child(code)
+            .child(measure);
         let changes = view.hunk_rows.len();
         let live_note = match view.live_changes {
             0 => String::new(),
@@ -812,11 +917,7 @@ impl ConcedeRoot {
                     }))
                     .child(div().flex_1())
                     .child(div().text_color(rgb(ADDED_MARK)).child(change_note))
-                    .child(div().text_color(rgb(FAINT)).child(if self.viewing_run() {
-                        "read-only: an agent run"
-                    } else {
-                        "read-only · editing arrives with the editor"
-                    })),
+                    .child(div().text_color(rgb(FAINT)).child(self.code_mode_hint())),
             )
             .into_any_element()
     }

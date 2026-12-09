@@ -25,6 +25,7 @@
 mod arch_view;
 mod changes;
 mod code_level;
+mod editor;
 mod heat;
 mod intent;
 mod levels;
@@ -940,6 +941,10 @@ struct ConcedeRoot {
     /// Scroll geometry is only known after the first layout, so we request one
     /// extra frame on startup to draw the scrollbars at their true sizes.
     primed: bool,
+    /// The code list's geometry from the last frame (the editor's mouse and IME).
+    edit_geom: std::rc::Rc<std::cell::Cell<editor::EditGeom>>,
+    /// A left-button drag in the code is extending the selection.
+    edit_dragging: bool,
     /// Frame-time instrumentation: warns when a render build exceeds the budget.
     frame_stats: FrameStats,
     /// A state to open into once the map is read (`CONCEDE_SNAPSHOT`), consumed then.
@@ -966,6 +971,8 @@ impl ConcedeRoot {
             focused_once: false,
             drag: None,
             primed: false,
+            edit_geom: Default::default(),
+            edit_dragging: false,
             frame_stats: FrameStats::from_env(),
             snapshot: snapshot::Snapshot::from_env(),
             snapshot_changes: None,
@@ -1615,6 +1622,7 @@ impl Render for ConcedeRoot {
         }
         // A Level 4 read queued by a key or click since the last frame starts now.
         self.start_code_load(cx);
+        self.measure_cell(window);
         // Keyboard-first: focus the root so key bindings reach it from the start.
         if !self.focused_once {
             self.focused_once = true;
@@ -1631,7 +1639,11 @@ impl Render for ConcedeRoot {
             if self.in_tree() {
                 "j/k move · ←/→ fold · enter open · tab or esc: code · ctrl-b hide"
             } else {
-                "j/k scroll · n/p next/prev change · g changes · tab tree · ctrl-b show/hide · esc back"
+                if self.is_editing() {
+                    "typing · arrows move · shift selects · esc stop"
+                } else {
+                    "j/k scroll · enter type · n/p next/prev change · g changes · tab tree · ctrl-b show/hide · esc back"
+                }
             }
         } else if self.ws.view == View::Map && self.ws.zoom == ZoomLevel::Architecture {
             if self.vim {
@@ -1746,6 +1758,9 @@ impl Render for ConcedeRoot {
         let key_context = if self.intent.is_some() {
             // The prompt takes every key; nothing is bound here (`intent`).
             "ConcedeIntent"
+        } else if self.is_editing() {
+            // Typing at Level 4: no map shortcut may fire (`editor`).
+            "ConcedeEditing"
         } else if self.ws.code.is_some() {
             "ConcedeCode"
         } else {
@@ -1807,6 +1822,12 @@ impl Render for ConcedeRoot {
             .on_action(cx.listener(|this, _: &Open, _window, cx| {
                 if this.ws.changes_open {
                     this.changes_open_selected();
+                } else if this.ws.view == View::Map
+                    && this.ws.zoom == ZoomLevel::Code
+                    && !this.in_tree()
+                {
+                    // Enter in the code starts typing (ADR 0026).
+                    this.start_editing(None);
                 } else {
                     this.zoom_in_by_key(true);
                 }
@@ -1823,6 +1844,9 @@ impl Render for ConcedeRoot {
                 if this.intent.is_some() {
                     this.intent_key(ev, cx);
                     cx.stop_propagation();
+                } else if this.is_editing() && this.editor_key(ev) {
+                    cx.stop_propagation();
+                    cx.notify();
                 }
             }))
             .on_action(cx.listener(|this, _: &ToggleChanges, _window, cx| {
