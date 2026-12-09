@@ -522,9 +522,53 @@ fn local_eq(name: impl AsRef<[u8]>, want: &[u8]) -> bool {
     name.as_ref() == want
 }
 
+/// For each edge, whether it is redundant: its target is also reachable from its source
+/// through other edges (`a → b → c` makes `a → c` redundant). Dropping the redundant ones
+/// leaves the transitive reduction, the skeleton an overview draws. Edges in a cycle are
+/// handled conservatively: an edge counts as redundant only if a path that avoids it
+/// exists. Deterministic; fine for the small graphs drawn here (O(E·(V+E))).
+pub fn redundant_edges(edges: &[(String, String)]) -> Vec<bool> {
+    edges
+        .iter()
+        .enumerate()
+        .map(|(skip, (from, to))| {
+            if from == to {
+                return false;
+            }
+            let mut seen = std::collections::BTreeSet::new();
+            let mut stack = vec![from.as_str()];
+            while let Some(at) = stack.pop() {
+                if !seen.insert(at) {
+                    continue;
+                }
+                for (i, (f, t)) in edges.iter().enumerate() {
+                    if i == skip || f != at {
+                        continue;
+                    }
+                    if t == to {
+                        return true;
+                    }
+                    stack.push(t.as_str());
+                }
+            }
+            false
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn redundant_edges_are_the_ones_a_longer_path_covers() {
+        let edges: Vec<(String, String)> = [("a", "b"), ("b", "c"), ("a", "c"), ("c", "a")]
+            .iter()
+            .map(|(f, t)| (f.to_string(), t.to_string()))
+            .collect();
+        // a → c is covered by a → b → c; the cycle edge c → a is covered by nothing else.
+        assert_eq!(redundant_edges(&edges), vec![false, false, true, false]);
+    }
 
     fn p(path: &str) -> RepoPath {
         RepoPath::new(path).unwrap()

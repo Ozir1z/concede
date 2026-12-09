@@ -27,7 +27,6 @@ pub mod git;
 pub mod groups;
 pub mod hooks;
 pub mod id;
-pub mod layout;
 pub mod linemap;
 pub mod log;
 pub mod model;
@@ -49,7 +48,7 @@ pub use change_set::{
 };
 pub use change_store::{BranchBase, BranchDiff, ChangeStore, DiffHunk, FileDiffs, WorktreeCleanup};
 pub use code_map::{CodeMap, Edge, Language, Location, MapNode, MapProblem, MapStep, NodeKind};
-pub use components::{Component, ComponentEdge, ComponentMap, DepStatus};
+pub use components::{Component, ComponentEdge, ComponentMap, DepStatus, redundant_edges};
 pub use concede::{
     Concede, FileLines, FileRef, LinkOutcome, MappedHunk, NewCapture, NewDecision, ReviewOutcome,
     Target, UNCONFIGURED_RULE, Why, WhyEntry, WhyRecord,
@@ -63,10 +62,6 @@ pub use flow::{Flow, FlowOptions, FlowRect, flow};
 pub use git::GitCli;
 pub use groups::{Group, GroupRule};
 pub use id::{CaptureId, DecisionId, EventId};
-pub use layout::{
-    EdgePath, Layout, LayoutNode, LayoutOptions, Orientation, Placed, Route, layout, layout_with,
-    redundant_edges, route_edges,
-};
 pub use linemap::{MappedRange, Mapping};
 pub use log::{
     CaptureHit, DecisionHit, DecisionState, Inbox, Log, SessionGroup, Story, StoryKey, StoryReview,
