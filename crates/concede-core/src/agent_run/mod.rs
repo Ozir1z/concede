@@ -13,10 +13,12 @@
 
 mod files;
 mod process;
+mod session;
 mod stream;
 
 pub use files::*;
 pub use process::*;
+pub use session::*;
 pub use stream::*;
 
 #[cfg(test)]

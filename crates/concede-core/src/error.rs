@@ -42,6 +42,10 @@ pub enum Error {
     #[error("git was not found on PATH; Concede needs git to be installed")]
     GitNotFound,
 
+    /// An agent run failed (its process exited early, say), with what it reported.
+    #[error("{0}")]
+    Agent(String),
+
     /// A git command failed.
     #[error("`{command}` failed: {stderr}")]
     Git { command: String, stderr: String },

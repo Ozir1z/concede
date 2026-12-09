@@ -3,7 +3,6 @@
 //! file is argument handling and printing.
 
 use std::fmt::Write as _;
-use std::fs::File;
 use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -12,9 +11,9 @@ use anyhow::{Context, Result, bail};
 use chrono::Local;
 use concede_core::agent_team::{STARTER_CONFIG, TEAM_CONFIG};
 use concede_core::{
-    AgentRunner, AgentStatus, ChangeStore, ClaudeRunner, CommitId, Concede, GitCli, ReplayRunner,
-    Run, RunEvent, RunHeader, RunPaths, Team, TeamFile, TeamOverrides, WorktreeCleanup,
-    committed_line, duplicate_memory, is_decision_log_file, run_id, run_slug,
+    AgentStatus, ChangeStore, ClaudeRunner, Cleanup, Concede, GitCli, Pruned, ReplayRunner, Run,
+    RunEvent, RunPaths, RunSession, Team, TeamFile, TeamOverrides, WorktreeCleanup, follow_run,
+    prune_runs, shorten,
 };
 
 use crate::args::RunArgs;
@@ -39,7 +38,7 @@ pub fn run(concede: &Concede<GitCli>, args: RunArgs) -> Result<()> {
         runner.delay = Duration::from_millis(args.pace);
         println!("{}", style.bold(&format!("Replaying {}", replay.display())));
         let command = team.command("", &root, &[]);
-        let run = follow(&runner, &command, None, &team, &style)?;
+        let run = follow_run(&runner, &command, None, print_event(&team, &style))?;
         print_summary(&run, &team, &style, None);
         return Ok(());
     }
@@ -47,24 +46,17 @@ pub fn run(concede: &Concede<GitCli>, args: RunArgs) -> Result<()> {
     let Some(task) = args.task.as_deref().filter(|t| !t.trim().is_empty()) else {
         bail!("say what to do, e.g. concede run \"Add a retry to OrderService.Submit\"");
     };
-    let id = run_id(task, &Local::now().format("%Y%m%d-%H%M%S").to_string());
-    let paths = RunPaths::new(&root, &id);
-    // One intent for the whole run, so its decisions read as one story (ADR 0028).
-    team.intent = Some(run_slug(&id).to_owned());
-    let workdir = if args.here {
-        root.clone()
-    } else {
-        paths.worktree.clone()
-    };
-    let command = team.command(task, &workdir, &duplicate_memory(&root, &workdir));
+    let stamp = Local::now().format("%Y%m%d-%H%M%S").to_string();
+    let session = RunSession::new(concede, task, &mut team, args.here, &stamp)?;
+    let paths = &session.paths;
 
     if args.dry_run {
         println!("team:    {}", team.summary());
         println!(
             "runs in: {}",
-            where_label(&root, &workdir, &paths, args.here)
+            where_label(&root, &session.workdir, paths, args.here)
         );
-        let mut short = command.clone();
+        let mut short = session.command.clone();
         for arg in short.args.iter_mut() {
             if team.agents_json().as_deref() == Some(arg.as_str()) {
                 *arg = "<agents JSON, below>".to_owned();
@@ -82,120 +74,62 @@ pub fn run(concede: &Concede<GitCli>, args: RunArgs) -> Result<()> {
         return Ok(());
     }
 
-    paths.prepare().context("can't create .concede/runs")?;
-    // The commit the run starts from: a worktree is checked out from it, and cleanup only
-    // removes a worktree whose branch still points at it.
-    let base = concede.vcs().head()?;
-    if !args.here {
-        if concede.vcs().has_uncommitted_changes()? {
-            eprintln!(
-                "{}",
-                style.warn(
-                    "note: you have uncommitted changes; the run starts from the last commit \
-                     and won't see them (use --here to run in this checkout)"
-                )
-            );
-        }
-        concede
-            .vcs()
-            .add_worktree(&paths.worktree, &paths.branch)
-            .context("couldn't create the run's worktree")?;
+    if !args.here && concede.vcs().has_uncommitted_changes()? {
+        eprintln!(
+            "{}",
+            style.warn(
+                "note: you have uncommitted changes; the run starts from the last commit \
+                 and won't see them (use --here to run in this checkout)"
+            )
+        );
     }
+    session
+        .begin(concede)
+        .context("couldn't create the run's worktree")?;
     println!(
         "{} {}",
         style.bold("▶ Run"),
         style.dim(&format!(
             "· {} · {}",
             team.summary(),
-            where_label(&root, &workdir, &paths, args.here)
+            where_label(&root, &session.workdir, paths, args.here)
         ))
     );
-    let started = (|| -> Result<Run> {
-        let mut save = File::create(&paths.stream)
-            .with_context(|| format!("can't write {}", paths.stream.display()))?;
-        let branch = (!args.here).then_some(paths.branch.as_str());
-        let mut header = RunHeader::new(task, &team.summary(), branch);
-        header.base = base.as_ref().map(|c| c.to_string());
-        writeln!(save, "{}", header.to_line())?;
-        follow(&ClaudeRunner, &command, Some(save), &team, &style)
-    })();
-    let run = match started {
-        Ok(run) => run,
-        Err(error) => {
-            // `claude` missing, or it stopped early: don't leave an empty worktree behind.
-            if !args.here {
-                tidy(concede, &paths, base.as_ref(), &root, &style);
-            }
-            return Err(error);
-        }
-    };
-    // The run's branch is its own: commit what it left, so `git diff` and `git merge` work.
-    let committed = if args.here {
-        None
-    } else {
-        let message = format!(
-            "concede run: {}\n\nTeam: {}\nRun: {id}",
-            shorten(task.lines().next().unwrap_or(task), 72),
-            team.summary()
+    let run = session.follow(concede, &ClaudeRunner, print_event(&team, &style))?;
+    let outcome = session.finish(concede, &run);
+    if let Some(error) = &outcome.commit_error {
+        eprintln!(
+            "{}",
+            style.warn(&format!(
+                "couldn't commit the run's changes ({error}); they are uncommitted in {}",
+                relative(&root, &paths.worktree)
+            ))
         );
-        let edited = run.files_edited();
-        let commit = GitCli::open(&paths.worktree).and_then(|git| {
-            // Every new file that isn't ignored is the run's: the worktree started clean.
-            // That includes the decision log and files made by commands (`dotnet new`),
-            // which the edit tools never saw.
-            let new_files = git.untracked()?;
-            let by_commands = new_files
-                .iter()
-                .filter(|f| !is_decision_log_file(f) && !edited.iter().any(|e| e == f.as_str()))
-                .count();
-            let commit = git.commit_changes(&message, &new_files)?;
-            Ok((commit, by_commands))
-        });
-        match commit {
-            Ok((commit, by_commands)) => {
-                // Tell a live viewer the work is now committed: the agents' stream stopped
-                // growing when they finished, so without this line the app would re-read the
-                // still-uncommitted worktree once and call the work uncommitted forever.
-                if let Some(id) = &commit
-                    && let Ok(mut stream) =
-                        std::fs::OpenOptions::new().append(true).open(&paths.stream)
-                {
-                    let _ = writeln!(stream, "{}", committed_line(id.as_str()));
-                }
-                if commit.is_some() && by_commands > 0 {
-                    println!(
-                        "{}",
-                        style.dim(&format!(
-                            "  committed {by_commands} new file{} made by commands rather than \
-                             the edit tools; check {} before merging",
-                            if by_commands == 1 { "" } else { "s" },
-                            if by_commands == 1 { "it" } else { "them" }
-                        ))
-                    );
-                }
-                commit.map(|c| c.as_str()[..7].to_owned())
-            }
-            Err(error) => {
-                eprintln!(
-                    "{}",
-                    style.warn(&format!(
-                        "couldn't commit the run's changes ({error}); they are uncommitted in {}",
-                        relative(&root, &paths.worktree)
-                    ))
-                );
-                None
-            }
-        }
-    };
-    // A run that changed nothing leaves nothing behind; one with work keeps it.
-    let cleaned =
-        !args.here && committed.is_none() && tidy(concede, &paths, base.as_ref(), &root, &style);
+    }
+    if outcome.committed.is_some() && outcome.by_commands > 0 {
+        let n = outcome.by_commands;
+        println!(
+            "{}",
+            style.dim(&format!(
+                "  committed {n} new file{} made by commands rather than the edit tools; \
+                 check {} before merging",
+                if n == 1 { "" } else { "s" },
+                if n == 1 { "it" } else { "them" }
+            ))
+        );
+    }
+    if let Some(cleanup) = &outcome.cleanup {
+        report_cleanup(cleanup, paths, &root, &style);
+    }
     let live = Live {
         root: &root,
-        paths: &paths,
+        paths,
         here: args.here,
-        committed: committed.clone(),
-        cleaned,
+        committed: outcome
+            .committed
+            .as_ref()
+            .map(|c| c.as_str()[..7].to_owned()),
+        cleaned: outcome.cleanup.as_ref().is_some_and(Cleanup::removed),
     };
     print_summary(&run, &team, &style, Some(live));
     if run.is_error {
@@ -204,103 +138,54 @@ pub fn run(concede: &Concede<GitCli>, args: RunArgs) -> Result<()> {
     Ok(())
 }
 
-/// Remove the run's worktree and branch if they carry no work, else say what was kept and
-/// why. True when removed.
-fn tidy(
-    concede: &Concede<GitCli>,
-    paths: &RunPaths,
-    base: Option<&CommitId>,
-    root: &Path,
-    style: &Style,
-) -> bool {
+/// Say what was kept of a run's worktree and branch, and why (nothing when removed).
+fn report_cleanup(cleanup: &Cleanup, paths: &RunPaths, root: &Path, style: &Style) {
     let place = relative(root, &paths.worktree);
-    let Some(base) = base else {
-        return false; // a repository without commits: nothing to compare with, keep it
-    };
-    match concede
-        .vcs()
-        .remove_empty_worktree(&paths.worktree, &paths.branch, base)
-    {
-        Ok(WorktreeCleanup::Removed) => true,
-        Ok(WorktreeCleanup::HasChanges) => {
-            eprintln!(
-                "{}",
-                style.warn(&format!("kept {place}: it has uncommitted changes"))
-            );
-            false
-        }
-        Ok(WorktreeCleanup::HasCommits) => {
-            println!(
-                "{}",
-                style.dim(&format!(
-                    "  kept branch {}: the agents committed to it themselves",
-                    paths.branch
-                ))
-            );
-            false
-        }
-        Err(error) => {
-            eprintln!(
-                "{}",
-                style.warn(&format!("couldn't remove {place}: {error}"))
-            );
-            false
-        }
+    match cleanup {
+        Cleanup::Done(WorktreeCleanup::Removed) | Cleanup::NoBase => {}
+        Cleanup::Done(WorktreeCleanup::HasChanges) => eprintln!(
+            "{}",
+            style.warn(&format!("kept {place}: it has uncommitted changes"))
+        ),
+        Cleanup::Done(WorktreeCleanup::HasCommits) => println!(
+            "{}",
+            style.dim(&format!(
+                "  kept branch {}: the agents committed to it themselves",
+                paths.branch
+            ))
+        ),
+        Cleanup::Failed(error) => eprintln!(
+            "{}",
+            style.warn(&format!("couldn't remove {place}: {error}"))
+        ),
     }
 }
 
-/// `concede run --prune`: remove the worktrees and branches of finished runs that carry no
-/// work, and list the ones kept. A run whose stream changed in the last minutes may still be
-/// going, so it is left alone.
+/// `concede run --prune`: remove finished runs that carry no work; list what was kept.
 fn prune(concede: &Concede<GitCli>, root: &Path) -> Result<()> {
     let style = Style::detect();
-    let worktrees = root.join(concede_core::DATA_DIR).join("worktrees");
-    let Ok(entries) = std::fs::read_dir(&worktrees) else {
+    let pruned = prune_runs(concede);
+    if pruned.is_empty() {
         println!("No run worktrees.");
         return Ok(());
-    };
-    let mut ids: Vec<String> = entries
-        .filter_map(|e| e.ok())
-        .filter(|e| e.path().is_dir())
-        .filter_map(|e| e.file_name().to_str().map(str::to_owned))
-        .collect();
-    ids.sort();
-    let (mut removed, mut kept) = (0, 0);
-    for id in ids {
-        let paths = RunPaths::new(root, &id);
-        let recent = std::fs::metadata(&paths.stream)
-            .and_then(|m| m.modified())
-            .is_ok_and(|t| t.elapsed().is_ok_and(|age| age < Duration::from_secs(300)));
-        let mut run = Run::new();
-        for line in std::fs::read_to_string(&paths.stream)
-            .unwrap_or_default()
-            .lines()
-        {
-            run.apply_line(line);
-        }
-        if run.result.is_none() && recent {
-            println!("  {} {id}: may still be running", style.dim("skip"));
-            kept += 1;
-            continue;
-        }
-        let base = run
-            .header
-            .as_ref()
-            .and_then(|h| h.base.as_deref())
-            .and_then(|b| CommitId::new(b).ok());
-        if base.is_none() {
-            println!("  {} {id}: its start commit is unknown", style.dim("keep"));
-            kept += 1;
-            continue;
-        }
-        if tidy(concede, &paths, base.as_ref(), root, &style) {
-            println!("  removed {id}");
-            removed += 1;
-        } else {
-            kept += 1;
+    }
+    let mut removed = 0;
+    for (id, result) in &pruned {
+        match result {
+            Pruned::MaybeRunning => println!("  {} {id}: may still be running", style.dim("skip")),
+            Pruned::UnknownBase => {
+                println!("  {} {id}: its start commit is unknown", style.dim("keep"))
+            }
+            Pruned::Cleanup(cleanup) if cleanup.removed() => {
+                println!("  removed {id}");
+                removed += 1;
+            }
+            Pruned::Cleanup(cleanup) => {
+                report_cleanup(cleanup, &RunPaths::new(root, id), root, &style)
+            }
         }
     }
-    println!("Removed {removed}, kept {kept}.");
+    println!("Removed {removed}, kept {}.", pruned.len() - removed);
     Ok(())
 }
 
@@ -327,48 +212,15 @@ fn init(root: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Start the run, print its events as they come, save the stream, and return the state.
-fn follow(
-    runner: &dyn AgentRunner,
-    command: &concede_core::ClaudeCommand,
-    mut save: Option<File>,
-    team: &Team,
-    style: &Style,
-) -> Result<Run> {
-    let mut process = runner.start(command)?;
-    let mut run = Run::new();
-    let mut stdout = std::io::stdout().lock();
-    while let Some(line) = process.next_line() {
-        let line = line.context("reading the agent's output")?;
-        if let Some(file) = save.as_mut() {
-            // A failed save shouldn't stop the run; the summary still prints.
-            let _ = file.write_all(line.as_bytes());
-            if !line.ends_with('\n') {
-                let _ = file.write_all(b"\n");
-            }
-        }
-        for event in run.apply_line(&line) {
-            if let Some(text) = event_line(&run, &event, team, style) {
-                let _ = writeln!(stdout, "{text}");
-                let _ = stdout.flush();
-            }
+/// Print each event worth a line as it comes.
+fn print_event<'a>(team: &'a Team, style: &'a Style) -> impl FnMut(&Run, &RunEvent) + 'a {
+    move |run, event| {
+        if let Some(text) = event_line(run, event, team, style) {
+            let mut stdout = std::io::stdout().lock();
+            let _ = writeln!(stdout, "{text}");
+            let _ = stdout.flush();
         }
     }
-    let exit = process.finish()?;
-    if !exit.success && run.result.is_none() {
-        let stderr = exit.stderr.trim();
-        bail!(
-            "claude exited with {} before finishing{}",
-            exit.code
-                .map_or("a signal".to_owned(), |c| format!("code {c}")),
-            if stderr.is_empty() {
-                String::new()
-            } else {
-                format!(":\n{stderr}")
-            }
-        );
-    }
-    Ok(run)
 }
 
 /// One printed line for an event, or `None` for events not worth a line.
@@ -686,15 +538,6 @@ fn thousands(n: u64) -> String {
         1_000..1_000_000 => format!("{:.1}k", n as f64 / 1000.0),
         _ => format!("{:.1}M", n as f64 / 1_000_000.0),
     }
-}
-
-fn shorten(text: &str, max: usize) -> String {
-    if text.chars().count() <= max {
-        return text.to_owned();
-    }
-    let mut out: String = text.chars().take(max - 1).collect();
-    out.push('…');
-    out
 }
 
 fn pretty_json(json: &str) -> String {
