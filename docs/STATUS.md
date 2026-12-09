@@ -3,6 +3,24 @@
 Phase tracking for Concede. The roadmap lives in `docs/KICKOFF.md`; this file
 records what is actually done and how the "done when" criteria were met.
 
+## Roadmap (ADR 0029, 2026-12-08): close the loop first
+
+A review of the whole plan and code found the core healthy but live presence (the heart of
+the thesis) working only inside `concede run` workspaces, plus bugs that can lose run work or
+disturb the agent. The single ordered list lives in `plans/close-the-loop.md`; it replaces the
+"Then" lists further down this file, which stay as history.
+
+1. ✅ Housekeeping (2026-12-08): handoff trimmed, ADR 0029, this roadmap.
+2. ⏳ Hardening: run cleanup never loses work, capture always exits 0, hardened git
+   invocation, Windows run paths, inbox off the UI thread, load generations.
+3. Run lifecycle into core (`RunSession`); dead layout code removed.
+4. Live presence for the checkout (`notify` file watcher) + `e` opens your editor.
+5. Step D: an agent from a node, with a replaying fake agent.
+6. Reads capture and blind spots (ADR 0024).
+7. Level 3 heat and the story lens on the core projection, then the editor from step 2b.
+
+Frozen meanwhile: new agent-team features, Level 0 polish, docs and whiteboard.
+
 ## Phase 0 — Scaffold ✅
 
 Cargo workspace (`concede-core`, `concede-cli`, `concede-app`), a GPUI window that
@@ -263,8 +281,8 @@ you can get to work." Order:
     no longer reads as uncommitted in a live view (a `committed` stream line makes the app
     re-read). Editor step 2a done (2026-12-07: `TextBuffer` UTF-16 offsets, tab column
     helpers, line-change journal); step 2b parked half-done on the local branch
-    `wip/editor-2b`. **Next (2026-12-08): a thorough review of the whole plan and all the
-    code, and whether to change course, before building more** (see the handoff).
+    `wip/editor-2b`. 2026-12-08: a full review of the plan and the code set a new order
+    (ADR 0029, see "Roadmap" below).
 - **D.** Run an agent from a node: in-context prompt → Claude Code headless → live heat and
   decision-log capture (live presence v1).
 - **LLM-structured repos (ADR 0023):** after the fake agent, a one-off headless run proposes

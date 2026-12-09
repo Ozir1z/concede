@@ -2,7 +2,7 @@
 
 Status: **accepted 2026-12-04 (ADR 0026), recommended answers. Step 1 done; step 2a done
 (2026-12-07: UTF-16 offsets, tab column helpers, line-change journal in `TextBuffer`); step 2b
-parked half-done on the local branch `wip/editor-2b`, paused for the 2026-12-08 review.** The user wants to
+parked half-done on the local branch `wip/editor-2b`, parked 2026-12-08 by ADR 0029 until step 7 of `plans/close-the-loop.md`.** The user wants to
 edit files from the solution tree; the recommendation is to do this before step 6 (Map / Plan /
 Code switch) and before step D, which ADR 0022 allows.
 

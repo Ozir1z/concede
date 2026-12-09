@@ -1,6 +1,6 @@
 # Plan: the agent team proof of concept (ADR 0027)
 
-Status: **accepted 2026-12-04; steps 0-4 done 2026-12-05 (proof of concept complete).** Chosen with the recommended answers: done now, before editor step 2;
+Status: **accepted 2026-12-04; steps 0-4 done 2026-12-05 (proof of concept complete). Frozen at this scope 2026-12-08 (ADR 0029): fixes only.** Chosen with the recommended answers: done now, before editor step 2;
 Claude Code orchestrates (A); TOML config. The user asked for an overnight run: small
 decisions take the more user-friendly option and are logged below; big ones wait.
 
