@@ -13,9 +13,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Instant, SystemTime};
 
-use concede_core::{BranchDiffs, CodeMap, DiffHunk, RepoPath};
+use concede_core::{BranchDiffs, CodeMap, DiffHunk, RepoPath, TextBuffer};
 use gpui::{
     AnyElement, Context, ListHorizontalSizingBehavior, div, point, prelude::*, px, rgb,
     uniform_list,
@@ -88,6 +88,51 @@ pub(crate) struct CodeView {
     pub(crate) live_changes: usize,
     /// Shown instead of the code when the file couldn't be read.
     pub(crate) problem: Option<String>,
+    /// The editable text (ADR 0026). `None` when the file couldn't be read. Once it has
+    /// unsaved changes it is the truth for this file: re-reads never replace it.
+    pub(crate) buffer: Option<TextBuffer>,
+    /// The file's size and modified time when it was read, to tell whether it changed on
+    /// disk since (an agent may be editing it).
+    pub(crate) stamp: Option<FileStamp>,
+    /// The file changed on disk while this view held unsaved changes.
+    pub(crate) disk_changed: bool,
+}
+
+/// A file's size and modified time.
+pub(crate) type FileStamp = (u64, SystemTime);
+
+fn file_stamp(path: &Path) -> Option<FileStamp> {
+    let meta = std::fs::metadata(path).ok()?;
+    Some((meta.len(), meta.modified().ok()?))
+}
+
+/// What a fresh read of the file on screen does to the view.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Reload {
+    /// Show the fresh read (nothing unsaved to lose).
+    Replace,
+    /// Keep the view and its unsaved changes; `disk_changed` when the file on disk is no
+    /// longer the one the edits started from.
+    KeepEdits { disk_changed: bool },
+}
+
+/// Decide what a fresh read of `new_path` does to the view of `old_path`, whose buffer has
+/// unsaved changes when `old_modified`. A refresh must never reload over a modified
+/// buffer (the change set re-reads every 2 s in a live run, and on every watcher event).
+/// Pure, so it's unit-tested.
+pub(crate) fn reload(
+    old_path: &str,
+    old_modified: bool,
+    old_stamp: Option<FileStamp>,
+    new_path: &str,
+    new_stamp: Option<FileStamp>,
+) -> Reload {
+    if old_path != new_path || !old_modified {
+        return Reload::Replace;
+    }
+    Reload::KeepEdits {
+        disk_changed: old_stamp != new_stamp,
+    }
 }
 
 /// Whether a view's change marks can be trusted.
@@ -245,18 +290,27 @@ fn load_code(root: &Path, request: CodeRequest) -> CodeView {
         base_label: request.base_label,
         live_changes: 0,
         problem: None,
+        buffer: None,
+        stamp: None,
+        disk_changed: false,
     };
-    let content = match std::fs::read_to_string(root.join(request.path.as_str())) {
-        Ok(content) => content,
-        Err(error) if error.kind() == std::io::ErrorKind::InvalidData => {
-            view.problem = Some(format!("{} isn't a text file.", view.path));
-            return view;
-        }
+    let file = root.join(request.path.as_str());
+    // The stamp first: an edit landing during the read then shows as a change on disk.
+    view.stamp = file_stamp(&file);
+    let content = match std::fs::read(&file) {
+        Ok(bytes) => match String::from_utf8(bytes) {
+            Ok(content) => content,
+            Err(_) => {
+                view.problem = Some(format!("{} isn't a text file.", view.path));
+                return view;
+            }
+        },
         Err(error) => {
             view.problem = Some(format!("Couldn't read {}: {error}", view.path));
             return view;
         }
     };
+    view.buffer = Some(TextBuffer::new(&content));
     let (mut hunks, mut live): (&[DiffHunk], Option<&[DiffHunk]>) = (&[], None);
     if let Some(diffs) = &request.diffs {
         // Checked after reading the text, so an edit in between is caught too. Marks that
@@ -551,8 +605,19 @@ impl ConcedeRoot {
         .detach();
     }
 
-    /// Put a read view on screen: at its landing row, or where the reader was.
+    /// Put a read view on screen: at its landing row, or where the reader was. A view with
+    /// unsaved changes stays as it is (see [`reload`]).
     fn show_code(&mut self, view: CodeView, keep_place: bool) {
+        if let Some(old) = &mut self.ws.code_view {
+            let modified = old.buffer.as_ref().is_some_and(TextBuffer::is_modified);
+            if let Reload::KeepEdits { disk_changed } =
+                reload(&old.path, modified, old.stamp, &view.path, view.stamp)
+            {
+                old.disk_changed |= disk_changed;
+                self.primed = false;
+                return;
+            }
+        }
         let handle = &self.ws.code_view_scroll;
         let offset = handle.offset();
         let old = self.ws.code_view.as_ref().filter(|_| keep_place);
@@ -696,6 +761,9 @@ impl ConcedeRoot {
             n => format!(" · {n} line{} uncommitted", if n == 1 { "" } else { "s" }),
         };
         let change_note = match changes {
+            _ if view.disk_changed => {
+                "the file changed on disk since you started editing".to_owned()
+            }
             _ if view.marks != Marks::Shown && self.ws.changes_loading => {
                 "reading changes…".to_owned()
             }
@@ -758,6 +826,32 @@ impl ConcedeRoot {
 mod tests {
     use super::*;
     use concede_core::Hunk;
+
+    #[test]
+    fn a_reload_never_replaces_unsaved_changes() {
+        let t = SystemTime::UNIX_EPOCH;
+        let later = t + std::time::Duration::from_secs(5);
+        let read = Some((10, t));
+        // Nothing unsaved, or another file: the fresh read replaces the view.
+        assert_eq!(reload("A.cs", false, read, "A.cs", read), Reload::Replace);
+        assert_eq!(reload("A.cs", true, read, "B.cs", read), Reload::Replace);
+        // Unsaved changes stay; a file changed on disk says so.
+        assert_eq!(
+            reload("A.cs", true, read, "A.cs", read),
+            Reload::KeepEdits {
+                disk_changed: false
+            }
+        );
+        assert_eq!(
+            reload("A.cs", true, read, "A.cs", Some((12, later))),
+            Reload::KeepEdits { disk_changed: true }
+        );
+        assert_eq!(
+            reload("A.cs", true, read, "A.cs", None),
+            Reload::KeepEdits { disk_changed: true },
+            "deleted on disk"
+        );
+    }
 
     fn hunk(
         old_start: u32,
