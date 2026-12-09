@@ -34,6 +34,7 @@ pub mod schema;
 pub mod store;
 pub mod text_buffer;
 mod validate;
+pub mod watch;
 
 pub use agent_run::{
     AgentProcess, AgentRunner, AgentState, AgentStatus, ClaudeRunner, Cleanup, Pruned,
@@ -74,6 +75,7 @@ pub use model::{
 };
 pub use store::{DATA_DIR, LoadWarning, Loaded, Store};
 pub use text_buffer::{Indent, LineChange, LineEnding, NotText, Pos, Selection, TextBuffer};
+pub use watch::{Refresh, RepoWatcher};
 
 /// The product name shown in the UI and CLI.
 pub const PRODUCT_NAME: &str = "Concede";

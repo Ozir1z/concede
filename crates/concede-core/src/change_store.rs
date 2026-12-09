@@ -188,6 +188,13 @@ pub trait ChangeStore {
         Ok(Vec::new())
     }
 
+    /// Which of `paths` the repository ignores (build output, `.gitignore`d files), in no
+    /// particular order. Tracked files are never ignored. The default ignores nothing.
+    fn ignored(&self, paths: &[RepoPath]) -> Result<Vec<RepoPath>> {
+        let _ = paths;
+        Ok(Vec::new())
+    }
+
     /// Commit every change to tracked files plus the new files in `new_files`, with
     /// `message`, on the current branch; other untracked files (build output a repo forgot
     /// to ignore) stay out. `None` when there was nothing to commit. Used for an agent run's

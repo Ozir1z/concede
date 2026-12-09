@@ -219,6 +219,32 @@ impl ChangeStore for GitCli {
         self.untracked_files()
     }
 
+    fn ignored(&self, paths: &[RepoPath]) -> Result<Vec<RepoPath>> {
+        if paths.is_empty() {
+            return Ok(Vec::new());
+        }
+        // -z applies to both stdin and stdout: NUL-separated, unquoted paths.
+        let mut input = Vec::new();
+        for path in paths {
+            input.extend_from_slice(path.as_str().as_bytes());
+            input.push(0);
+        }
+        let args = ["check-ignore", "-z", "--stdin"];
+        // Not with --literal-pathspecs: check-ignore refuses any pathspec magic, and it
+        // reads its paths from stdin as plain paths anyway.
+        let output = run_git_with(&self.root, args, Some(&input), false)?;
+        // Exit 1 means "none of them is ignored", not an error.
+        if output.status.code() == Some(1) {
+            return Ok(Vec::new());
+        }
+        check(&output, args)?;
+        Ok(String::from_utf8_lossy(&output.stdout)
+            .split('\0')
+            .filter(|p| !p.is_empty())
+            .filter_map(|p| RepoPath::new(p).ok())
+            .collect())
+    }
+
     fn remove_empty_worktree(
         &self,
         path: &Path,
@@ -672,6 +698,21 @@ where
     I: IntoIterator<Item = S>,
     S: AsRef<OsStr>,
 {
+    run_git_with(dir, args, stdin, true)
+}
+
+/// [`run_git`], choosing whether paths in the arguments are literal (`literal_pathspecs`);
+/// only a command that rejects pathspec magic outright (`check-ignore`) turns it off.
+fn run_git_with<I, S>(
+    dir: &Path,
+    args: I,
+    stdin: Option<&[u8]>,
+    literal_pathspecs: bool,
+) -> Result<Output>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<OsStr>,
+{
     let program = git_program();
     let mut command = Command::new(&program.exe);
     if let Some(path) = &program.path {
@@ -681,16 +722,11 @@ where
         .arg("-C")
         .arg(dir)
         // Stable, machine-readable output regardless of the user's config and locale.
-        .args([
-            "--no-pager",
-            // A path is a path, never a pattern: `app/[id]/page.tsx` must not match
-            // `app/i/page.tsx`.
-            "--literal-pathspecs",
-            "-c",
-            "core.quotepath=off",
-            "-c",
-            "color.ui=never",
-        ])
+        .arg("--no-pager")
+        // A path is a path, never a pattern: `app/[id]/page.tsx` must not match
+        // `app/i/page.tsx`.
+        .args(literal_pathspecs.then_some("--literal-pathspecs"))
+        .args(["-c", "core.quotepath=off", "-c", "color.ui=never"])
         .args(args)
         .env("LC_ALL", "C")
         .env("GIT_TERMINAL_PROMPT", "0")
@@ -714,11 +750,26 @@ where
     let starting = STARTS.begin();
     let mut child = command.spawn().map_err(spawn_error)?;
     drop(starting);
-    if let (Some(input), Some(mut pipe)) = (stdin, child.stdin.take()) {
-        pipe.write_all(input).map_err(spawn_error)?;
-        // Dropping the pipe closes it, so git sees end of input.
-    }
-    child.wait_with_output().map_err(spawn_error)
+    let Some(input) = stdin else {
+        return child.wait_with_output().map_err(spawn_error);
+    };
+    // Write stdin on its own thread while this one reads stdout: with a large input git
+    // fills its stdout pipe and stops reading stdin, and writing everything first would
+    // wait forever. A scoped thread may borrow `input`; the scope joins it before returning.
+    let pipe = child.stdin.take();
+    std::thread::scope(|scope| {
+        let writer = scope.spawn(move || match pipe {
+            // Dropping the pipe at the end closes it, so git sees end of input.
+            Some(mut pipe) => pipe.write_all(input),
+            None => Ok(()),
+        });
+        let output = child.wait_with_output().map_err(spawn_error)?;
+        // A broken pipe means git stopped reading early (it exited); its status says why.
+        match writer.join() {
+            Ok(Err(e)) if e.kind() != std::io::ErrorKind::BrokenPipe => Err(spawn_error(e)),
+            _ => Ok(output),
+        }
+    })
 }
 
 fn check<I, S>(output: &Output, args: I) -> Result<()>
