@@ -51,8 +51,8 @@ pub use change_store::{BranchBase, BranchDiff, ChangeStore, DiffHunk, FileDiffs,
 pub use code_map::{CodeMap, Edge, Language, Location, MapNode, MapProblem, MapStep, NodeKind};
 pub use components::{Component, ComponentEdge, ComponentMap, DepStatus};
 pub use concede::{
-    Concede, FileRef, LinkOutcome, MappedHunk, NewCapture, NewDecision, ReviewOutcome, Target,
-    UNCONFIGURED_RULE, Why, WhyEntry, WhyRecord,
+    Concede, FileLines, FileRef, LinkOutcome, MappedHunk, NewCapture, NewDecision, ReviewOutcome,
+    Target, UNCONFIGURED_RULE, Why, WhyEntry, WhyRecord,
 };
 pub use error::{Error, Result, ValidationError};
 pub use facts::{

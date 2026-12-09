@@ -123,6 +123,10 @@ pub(crate) struct Workspace {
     pub(crate) pending_code: Option<crate::code_level::CodeRequest>,
     /// A change set read is running.
     pub(crate) changes_loading: bool,
+    /// A decision log read (and maybe a review) is running.
+    pub(crate) inbox_loading: bool,
+    /// Bumped per decision log read; an older read landing late is dropped.
+    pub(crate) inbox_generation: u64,
     /// Another change set read was asked for while one ran: start it when that one lands,
     /// since it may have started before the newest edit.
     pub(crate) changes_again: bool,
@@ -215,6 +219,8 @@ impl Workspace {
             id: NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             pending_code: None,
             changes_loading: false,
+            inbox_loading: false,
+            inbox_generation: 0,
             changes_again: false,
             map_generation: 0,
             loading_since: std::time::Instant::now(),

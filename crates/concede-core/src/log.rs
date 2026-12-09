@@ -22,6 +22,9 @@ pub struct Log {
     /// Sorted by id, i.e. creation order, which is the order state is folded in.
     events: Vec<Event>,
     captures: BTreeMap<CaptureId, Capture>,
+    /// Each decision's state, folded from `events` once when the log is built, so asking
+    /// for it per decision doesn't rescan every event (the inbox asks for each one).
+    states: BTreeMap<DecisionId, DecisionState>,
 }
 
 /// The current state of a decision, folded from its events.
@@ -144,10 +147,26 @@ impl Log {
     /// Build a log from loaded records (in any order).
     pub fn new(decisions: Vec<Decision>, mut events: Vec<Event>, captures: Vec<Capture>) -> Self {
         events.sort_by_key(|e| e.id);
+        let mut states: BTreeMap<DecisionId, DecisionState> = BTreeMap::new();
+        for event in &events {
+            let state = states.entry(event.decision).or_default();
+            match &event.kind {
+                EventKind::Review { status, .. } => {
+                    state.review = *status;
+                    state.last_review = Some(event.clone());
+                }
+                EventKind::Link { commit } => {
+                    if !state.commits.contains(commit) {
+                        state.commits.push(commit.clone());
+                    }
+                }
+            }
+        }
         Self {
             decisions: decisions.into_iter().map(|d| (d.id, d)).collect(),
             events,
             captures: captures.into_iter().map(|c| (c.id, c)).collect(),
+            states,
         }
     }
 
@@ -185,21 +204,7 @@ impl Log {
 
     /// Fold a decision's events into its current state.
     pub fn state(&self, id: &DecisionId) -> DecisionState {
-        let mut state = DecisionState::default();
-        for event in self.events.iter().filter(|e| &e.decision == id) {
-            match &event.kind {
-                EventKind::Review { status, .. } => {
-                    state.review = *status;
-                    state.last_review = Some(event.clone());
-                }
-                EventKind::Link { commit } => {
-                    if !state.commits.contains(commit) {
-                        state.commits.push(commit.clone());
-                    }
-                }
-            }
-        }
-        state
+        self.states.get(id).cloned().unwrap_or_default()
     }
 
     /// Decisions that touched `path`, oldest first.

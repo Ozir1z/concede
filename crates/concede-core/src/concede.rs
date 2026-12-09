@@ -443,8 +443,36 @@ impl<C: ChangeStore> Concede<C> {
     ) -> Result<ReviewOutcome> {
         let log = self.store.load()?.log;
         let actor = self.actor(actor)?;
+        self.review_in(&log, target, status, note, &actor)
+    }
+
+    /// [`review`](Self::review) several targets with one read of the log and one lookup of
+    /// the reviewer, stopping at the first that fails (those before it stay reviewed).
+    pub fn review_many(
+        &self,
+        targets: &[String],
+        status: ReviewStatus,
+        actor: Option<String>,
+    ) -> Result<Vec<ReviewOutcome>> {
+        let log = self.store.load()?.log;
+        let actor = self.actor(actor)?;
+        targets
+            .iter()
+            .map(|target| self.review_in(&log, target, status, None, &actor))
+            .collect()
+    }
+
+    fn review_in(
+        &self,
+        log: &Log,
+        target: &str,
+        status: ReviewStatus,
+        note: Option<String>,
+        actor: &str,
+    ) -> Result<ReviewOutcome> {
+        let actor = actor.to_owned();
         let note = note.filter(|n| !n.trim().is_empty());
-        let (decision, wrapped_capture) = match self.resolve(&log, target)? {
+        let (decision, wrapped_capture) = match self.resolve(log, target)? {
             Target::Decision(id) => (id, None),
             Target::Capture(id) => {
                 if let Some(decision) = log.claimed_by(&id) {
@@ -558,6 +586,30 @@ impl<C: ChangeStore> Concede<C> {
         })
     }
 
+    /// Where each decision's recorded lines are in its files now, from one loaded `log`
+    /// (as [`why`](Self::why) does per file, without reloading the log each time). Each file
+    /// is hashed once however many decisions touched it.
+    pub fn current_lines(
+        &self,
+        decisions: &[&Decision],
+    ) -> Result<BTreeMap<DecisionId, Vec<FileLines>>> {
+        let mut snapshots: BTreeMap<RepoPath, Option<BlobId>> = BTreeMap::new();
+        let mut out = BTreeMap::new();
+        for decision in decisions {
+            let mut files = Vec::with_capacity(decision.changes.len());
+            for change in &decision.changes {
+                if !snapshots.contains_key(&change.path) {
+                    let blob = self.vcs.snapshot(&change.path)?;
+                    snapshots.insert(change.path.clone(), blob);
+                }
+                let current = snapshots.get(&change.path).and_then(Option::as_ref);
+                files.push((change.path.clone(), self.map_hunks(change, current)?));
+            }
+            out.insert(decision.id, files);
+        }
+        Ok(out)
+    }
+
     /// Map a recorded change's hunks onto `current` (the file's blob now).
     fn map_hunks(&self, change: &Change, current: Option<&BlobId>) -> Result<Vec<MappedHunk>> {
         let diff = match &change.after_blob {
@@ -590,6 +642,9 @@ impl<C: ChangeStore> Concede<C> {
         }
     }
 }
+
+/// A file a decision changed, with its recorded hunks mapped onto the file now.
+pub type FileLines = (RepoPath, Vec<MappedHunk>);
 
 /// Whether any mapped hunk is in `lines` (or always, without a line filter).
 fn touches(hunks: &[MappedHunk], lines: Option<LineRange>) -> bool {
@@ -1043,6 +1098,70 @@ mod tests {
             Mapping::Approximate
         );
         assert_eq!(why.entries[1].hunks[0].current.range, Some(range(20, 20)));
+    }
+
+    #[test]
+    fn current_lines_agree_with_why_from_one_load() {
+        let (repo, concede) = setup();
+        let v1 = replace_line(&lines(30), 10, "retry()");
+        repo.write("src/Order.cs", &v1);
+        let d1 = concede
+            .record_decision(decision("retry", "s1", &["src/Order.cs"]))
+            .unwrap();
+        let v2 = replace_line(&v1, 20, "log()");
+        repo.write("src/Order.cs", &v2);
+        let d2 = concede
+            .record_decision(decision("log", "s2", &["src/Order.cs"]))
+            .unwrap();
+        repo.write("src/Order.cs", &format!("a\nb\n{v2}"));
+
+        let log = concede.load().unwrap().log;
+        let decisions: Vec<&Decision> = log.decisions().collect();
+        let lines = concede.current_lines(&decisions).unwrap();
+        let why = concede.why(Path::new("src/Order.cs"), None).unwrap();
+        for (d, entry) in [(&d1, &why.entries[0]), (&d2, &why.entries[1])] {
+            let files = &lines[&d.id];
+            assert_eq!(files.len(), 1);
+            assert_eq!(files[0].0.as_str(), "src/Order.cs");
+            assert_eq!(files[0].1, entry.hunks);
+        }
+        assert_eq!(lines[&d1.id][0].1[0].current.range, Some(range(12, 12)));
+    }
+
+    #[test]
+    fn review_many_reviews_each_and_stops_at_a_bad_target() {
+        let (repo, concede) = setup();
+        repo.write("a.txt", "a\n");
+        let a = concede
+            .record_decision(decision("a", "s1", &["a.txt"]))
+            .unwrap();
+        repo.write("b.txt", "b\n");
+        let b = concede
+            .record_decision(decision("b", "s2", &["b.txt"]))
+            .unwrap();
+        let ids = [a.id.to_string(), b.id.to_string()];
+        let out = concede
+            .review_many(&ids, ReviewStatus::Rejected, None)
+            .unwrap();
+        assert_eq!(out.len(), 2);
+        let log = concede.load().unwrap().log;
+        for d in [&a, &b] {
+            let state = log.state(&d.id);
+            assert_eq!(state.review, ReviewStatus::Rejected);
+            assert_eq!(state.last_review.unwrap().actor, "Test User");
+        }
+        let bad = [a.id.to_string(), "nope".to_owned()];
+        assert!(
+            concede
+                .review_many(&bad, ReviewStatus::Approved, None)
+                .is_err()
+        );
+        let log = concede.load().unwrap().log;
+        assert_eq!(
+            log.state(&a.id).review,
+            ReviewStatus::Approved,
+            "the first stays reviewed"
+        );
     }
 
     #[test]

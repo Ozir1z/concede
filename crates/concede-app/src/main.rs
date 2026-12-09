@@ -41,7 +41,7 @@ use std::time::{Duration, Instant};
 use chrono::{DateTime, Local, Utc};
 use concede_core::{
     ChangeStore, Concede, Decision, MapStep, MappedHunk, Mapping, PRODUCT_NAME, ReviewStatus,
-    Story, StoryKey, StoryStatus, WhyRecord,
+    Story, StoryKey, StoryStatus,
 };
 use gpui::{
     Animation, AnimationExt, App, Bounds, Context, FocusHandle, KeyBinding, KeyDownEvent,
@@ -706,6 +706,13 @@ fn load_app(root: &Path) -> AppData {
     let log = &loaded.log;
     let mut stories = Vec::new();
     let mut details = Vec::new();
+    // Where every unreviewed decision's lines are now, from this one load (each file
+    // hashed once), instead of a `why` per file that rereads the log each time.
+    let unreviewed: Vec<&Decision> = log
+        .decisions()
+        .filter(|d| log.state(&d.id).review == ReviewStatus::Unreviewed)
+        .collect();
+    let mut current = concede.current_lines(&unreviewed).unwrap_or_default();
 
     for story in &log.stories() {
         let unreviewed: Vec<&Decision> = story
@@ -728,7 +735,8 @@ fn load_app(root: &Path) -> AppData {
                 files: files_label(d),
             });
             ids.push(d.id.to_string());
-            details.push(build_detail(&concede, &repo_root, d));
+            let files = current.remove(&d.id).unwrap_or_default();
+            details.push(build_detail(&repo_root, d, files));
         }
 
         stories.push(StoryRow {
@@ -748,49 +756,25 @@ fn load_app(root: &Path) -> AppData {
     }
 }
 
-/// Build the detail for one decision: reasoning, alternatives, and each touched
-/// file's current content with the decision's changed lines highlighted.
-fn build_detail(
-    concede: &Concede<concede_core::GitCli>,
-    root: &Path,
-    d: &Decision,
-) -> DecisionDetail {
+/// Build the detail for one decision: reasoning, alternatives, and each touched file's
+/// current content with the decision's changed lines (`files`, mapped onto the file as it
+/// is now) highlighted.
+fn build_detail(root: &Path, d: &Decision, files: Vec<concede_core::FileLines>) -> DecisionDetail {
     let alternatives = d
         .alternatives
         .iter()
         .map(|a| (a.option.clone(), a.rejected_because.clone()))
         .collect();
 
-    let files = d
-        .changes
-        .iter()
-        .map(|change| {
-            let path = change.path.to_string();
-            let absolute = root.join(&path);
-
-            // Ask `why` where this decision's recorded hunks are in the file now.
-            // (why() reloads the log; fine for the small logs we have today.)
-            let mapped: Vec<MappedHunk> = concede
-                .why(&absolute, None)
-                .ok()
-                .and_then(|why| {
-                    why.entries
-                        .into_iter()
-                        .find_map(|entry| match entry.record {
-                            WhyRecord::Decision { decision, .. } if decision.id == d.id => {
-                                Some(entry.hunks)
-                            }
-                            _ => None,
-                        })
-                })
-                .unwrap_or_default();
-
+    let files = files
+        .into_iter()
+        .map(|(path, mapped)| {
+            let path = path.to_string();
             let highlights = highlight_lines(&mapped);
-            let (code, note) = match std::fs::read_to_string(&absolute) {
+            let (code, note) = match std::fs::read_to_string(root.join(&path)) {
                 Ok(content) => (code_lines(&content, &highlights), None),
                 Err(_) => (Vec::new(), Some("(file not found on disk)".to_owned())),
             };
-
             FileDetail {
                 path,
                 lines_label: lines_label(&mapped),
@@ -1312,9 +1296,9 @@ impl ConcedeRoot {
 
     /// Record a review of the selected decision, then reload (it drops from the
     /// inbox). `actor = None` lets the core use the repo's git user.
-    fn review(&mut self, status: ReviewStatus) {
-        if self.ws.run.is_some() {
-            return; // an agent run's workspace is read-only (ADR 0028)
+    fn review(&mut self, status: ReviewStatus, cx: &mut Context<Self>) {
+        if self.ws.run.is_some() || self.ws.inbox_loading {
+            return; // a run's workspace is read-only (ADR 0028); a read is on its way
         }
         let Some(detail) = self.ws.data.details.get(self.ws.selected) else {
             return;
@@ -1322,33 +1306,75 @@ impl ConcedeRoot {
         // Clone the id out first: `review_ids` takes `&mut self`, so it can't hold a
         // borrow into `self.ws.data`.
         let id = detail.id.clone();
-        self.review_ids(std::slice::from_ref(&id), status);
+        self.review_ids(std::slice::from_ref(&id), status, cx);
     }
 
     /// Review every unreviewed decision in the selected decision's story at once
     /// ("accept or reject per group", ADR 0011), then reload.
-    fn review_story(&mut self, status: ReviewStatus) {
-        if self.ws.run.is_some() {
+    fn review_story(&mut self, status: ReviewStatus, cx: &mut Context<Self>) {
+        if self.ws.run.is_some() || self.ws.inbox_loading {
             return;
         }
         let Some(ids) = self.story_of(self.ws.selected).map(|s| s.ids.clone()) else {
             return;
         };
-        self.review_ids(&ids, status);
+        self.review_ids(&ids, status, cx);
     }
 
-    /// Apply `status` to each id, then reload the inbox and clamp the selection.
-    fn review_ids(&mut self, ids: &[String], status: ReviewStatus) {
-        if let Ok(concede) = Concede::open(&self.ws.root) {
-            for id in ids {
-                let _ = concede.review(id, status, None, None);
-            }
-        }
-        self.ws.data = load_app(&self.ws.root);
-        self.ws.code_scrolls = code_scroll_pool(&self.ws.data);
-        self.ws.selected = self.ws.selected.min(self.ws.data.total().saturating_sub(1));
+    /// Apply `status` to each id, then reload the inbox, all in the background.
+    fn review_ids(&mut self, ids: &[String], status: ReviewStatus, cx: &mut Context<Self>) {
         self.ws.focus_area = FocusArea::List;
-        self.primed = false;
+        self.start_inbox_load(Some((ids.to_vec(), status)), cx);
+    }
+
+    /// Read the decision log in the background, after recording `review` if given, and
+    /// swap in the new inbox; the selection is clamped to it. Reviewing and reading run git
+    /// for every touched file, which takes seconds on a big log on Windows: never on the UI
+    /// thread. While a read runs, review keys wait for it (they'd act on the old list).
+    pub(crate) fn start_inbox_load(
+        &mut self,
+        review: Option<(Vec<String>, ReviewStatus)>,
+        cx: &mut Context<Self>,
+    ) {
+        self.ws.inbox_loading = true;
+        self.ws.inbox_generation += 1;
+        let generation = self.ws.inbox_generation;
+        let ws_id = self.ws.id;
+        let root = self.ws.root.clone();
+        cx.spawn(async move |this, cx| {
+            let data = cx
+                .background_executor()
+                .spawn(async move {
+                    if let Some((ids, status)) = review {
+                        let reviewed = Concede::open(&root)
+                            .and_then(|concede| concede.review_many(&ids, status, None));
+                        if let Err(error) = reviewed {
+                            eprintln!("concede: review failed: {error}");
+                        }
+                    }
+                    load_app(&root)
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                let ws = if this.ws.id == ws_id {
+                    &mut this.ws
+                } else if let Some(ws) = this.parked.iter_mut().find(|w| w.id == ws_id) {
+                    ws
+                } else {
+                    return;
+                };
+                if ws.inbox_generation != generation {
+                    return; // a newer read started meanwhile
+                }
+                ws.inbox_loading = false;
+                ws.data = data;
+                ws.code_scrolls = code_scroll_pool(&ws.data);
+                ws.selected = ws.selected.min(ws.data.total().saturating_sub(1));
+                this.primed = false;
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     /// Enter code mode on the selected decision's first on-disk file (ADR 0009),
@@ -1811,25 +1837,25 @@ impl Render for ConcedeRoot {
             // map node into its code is Phase 4 step 4.
             .on_action(cx.listener(|this, _: &Approve, _window, cx| {
                 if this.ws.view == View::Stories {
-                    this.review(ReviewStatus::Approved);
+                    this.review(ReviewStatus::Approved, cx);
                     cx.notify();
                 }
             }))
             .on_action(cx.listener(|this, _: &Reject, _window, cx| {
                 if this.ws.view == View::Stories {
-                    this.review(ReviewStatus::Rejected);
+                    this.review(ReviewStatus::Rejected, cx);
                     cx.notify();
                 }
             }))
             .on_action(cx.listener(|this, _: &ApproveStory, _window, cx| {
                 if this.ws.view == View::Stories {
-                    this.review_story(ReviewStatus::Approved);
+                    this.review_story(ReviewStatus::Approved, cx);
                     cx.notify();
                 }
             }))
             .on_action(cx.listener(|this, _: &RejectStory, _window, cx| {
                 if this.ws.view == View::Stories {
-                    this.review_story(ReviewStatus::Rejected);
+                    this.review_story(ReviewStatus::Rejected, cx);
                     cx.notify();
                 }
             }))
@@ -2623,10 +2649,12 @@ fn main() {
         .map(PathBuf::from)
         .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| ".".into()));
 
-    // Load once, before the first frame. The log is a handful of small JSON files,
-    // so this is fast; live reloading will move to a background task when we add
-    // file-watching in a later step.
-    let data = load_app(&root);
+    // The decision log is read in the background once the window is open: on a big log
+    // it runs git for every touched file.
+    let data = AppData {
+        message: Some("Reading the decision log…".to_owned()),
+        ..Default::default()
+    };
     let key_config = load_key_config();
 
     gpui_platform::application().run(move |cx: &mut App| {
@@ -2649,6 +2677,7 @@ fn main() {
             let view = cx.new(|cx| {
                 let mut view = ConcedeRoot::new(root, data, vim, cx);
                 view.start_map_load(cx);
+                view.start_inbox_load(None, cx);
                 view.start_team_watch(cx);
                 view
             });

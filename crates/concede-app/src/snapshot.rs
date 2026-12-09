@@ -138,6 +138,7 @@ impl ConcedeRoot {
             || !self.team.polled
             || matches!(self.ws.map, MapState::Loading)
             || self.ws.changes_loading
+            || self.ws.inbox_loading
             || self.ws.pending_code.is_some()
             || (self.ws.zoom == crate::ZoomLevel::Code
                 && self.ws.code_view.is_none()
