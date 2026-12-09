@@ -512,6 +512,40 @@ impl ConcedeRoot {
         true
     }
 
+    /// `c` in the Stories view: the selected decision's first file at Level 4, on its
+    /// changed lines, typing (ADR 0026; this replaces ADR 0009's code mode). Esc goes back to
+    /// the Stories view. `false` when the decision has no file on disk.
+    pub(crate) fn code_from_story(&mut self) -> bool {
+        if self.viewing_run() {
+            return false;
+        }
+        let Some(detail) = self.ws.data.details.get(self.ws.selected) else {
+            return false;
+        };
+        let Some(file) = detail.files.iter().find(|f| f.note.is_none()) else {
+            return false;
+        };
+        let Ok(path) = RepoPath::new(&file.path) else {
+            return false;
+        };
+        let changed = file.code.iter().filter(|l| l.highlighted).map(|l| l.number);
+        let focus = changed.clone().min().zip(changed.max());
+        let title = file
+            .path
+            .rsplit('/')
+            .next()
+            .unwrap_or(&file.path)
+            .to_owned();
+        if self.ws.zoom != ZoomLevel::Code {
+            self.ws.code_from = self.ws.zoom;
+        }
+        self.ws.view = crate::View::Map;
+        self.request_code(path, title, focus);
+        self.ws.code_from_stories = true;
+        self.ws.type_on_open = true;
+        true
+    }
+
     /// Open a file at Level 4 (from the Changes list or the tree), returning to the level
     /// it was opened from, and select its project there.
     pub(crate) fn open_file(&mut self, path: RepoPath) {
@@ -573,6 +607,8 @@ impl ConcedeRoot {
     /// Switch to Level 4 and queue the read; `start_code_load` runs it at the next render.
     fn request_code(&mut self, path: RepoPath, title: String, focus: Option<(u32, u32)>) {
         self.ws.put_aside_code_view();
+        self.ws.code_from_stories = false;
+        self.ws.type_on_open = false;
         self.ws.code_empty = false;
         self.ws.code_hunk = 0;
         self.tree_follow(&path);
@@ -757,7 +793,14 @@ impl ConcedeRoot {
             view.landing_row()
         };
         self.ws.code_hunk = view.hunk_rows.iter().position(|&r| r >= from).unwrap_or(0);
+        let caret = view.focus.map(|(start, _)| concede_core::Pos {
+            line: start.saturating_sub(1) as usize,
+            col: 0,
+        });
         self.ws.code_view = Some(view);
+        if std::mem::take(&mut self.ws.type_on_open) {
+            self.start_editing(caret);
+        }
         self.primed = false;
     }
 
@@ -769,6 +812,9 @@ impl ConcedeRoot {
         self.ws.tree.focused = false;
         self.ws.code_empty = false;
         self.ws.zoom = self.ws.code_from;
+        if std::mem::take(&mut self.ws.code_from_stories) {
+            self.ws.view = crate::View::Stories;
+        }
         if self.ws.zoom == ZoomLevel::Architecture {
             self.arch_reveal_selected();
         }

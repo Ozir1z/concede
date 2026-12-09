@@ -203,10 +203,7 @@ impl ConcedeRoot {
 
     /// `i`: open the prompt on the map, in your checkout (a run's workspace is read-only).
     pub(crate) fn open_intent(&mut self, cx: &mut Context<Self>) {
-        if self.ws.view != View::Map
-            || self.ws.code.is_some()
-            || !matches!(self.ws.map, MapState::Ready(_))
-        {
+        if self.ws.view != View::Map || !matches!(self.ws.map, MapState::Ready(_)) {
             return;
         }
         if self.viewing_run() {

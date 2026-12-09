@@ -6,7 +6,7 @@
 //! several and swap which one renders, each keeping its own place.
 //!
 //! Rust note: this is a child module of `main.rs`, so it can use the parent's
-//! private types (`AppData`, `CodeMode`, …) without making them `pub`.
+//! private types (`AppData`, `FocusArea`, …) without making them `pub`.
 
 use std::cell::Cell;
 use std::path::PathBuf;
@@ -19,7 +19,7 @@ use crate::arch_view::ArchModel;
 use crate::code_level::CodeView;
 use crate::levels::LensStory;
 use crate::tree_panel::TreePanel;
-use crate::{AppData, CodeMode, FocusArea, View, code_scroll_pool, map_view};
+use crate::{AppData, FocusArea, View, code_scroll_pool, map_view};
 
 /// Which level of thinking the map shows (ADR 0015). Levels 0, 2 and 4 are templates
 /// for now (see `levels.rs`): real layout and data, placeholder depth.
@@ -48,13 +48,8 @@ pub(crate) struct Workspace {
     pub(crate) selected: usize,
     /// Which area the keyboard drives.
     pub(crate) focus_area: FocusArea,
-    /// Present while editing a file in code mode (ADR 0009).
-    pub(crate) code: Option<CodeMode>,
     pub(crate) list_scroll: ScrollHandle,
     pub(crate) detail_scroll: ScrollHandle,
-    /// The code-mode editor's vertical scroll (reused across entries, per the
-    /// no-recreate-under-same-id gotcha).
-    pub(crate) edit_scroll: ScrollHandle,
     /// One per file of the selected decision (for horizontal code scrolling).
     pub(crate) code_scrolls: Vec<ScrollHandle>,
     /// Which top-level view is showing (the map is home).
@@ -93,6 +88,10 @@ pub(crate) struct Workspace {
     /// The level Level 4 returns to: Level 3 when zoomed in from a node, or wherever the
     /// Changes list was opened.
     pub(crate) code_from: ZoomLevel,
+    /// Level 4 was opened from the Stories view (`c`): Esc goes back there.
+    pub(crate) code_from_stories: bool,
+    /// Start typing once the requested file is on screen (`c` from the Stories view).
+    pub(crate) type_on_open: bool,
     /// Level 4: the change (index into `CodeView::hunk_rows`) that `n`/`p` last moved to.
     pub(crate) code_hunk: usize,
     /// Bumped per Level 4 read, so a slow read that finishes after another one started
@@ -213,10 +212,8 @@ impl Workspace {
             data,
             selected: 0,
             focus_area: FocusArea::List,
-            code: None,
             list_scroll: ScrollHandle::new(),
             detail_scroll: ScrollHandle::new(),
-            edit_scroll: ScrollHandle::new(),
             view: View::Map,
             map: map_view::MapState::Loading,
             map_selected: Vec::new(),
@@ -234,6 +231,8 @@ impl Workspace {
             code_view_scroll,
             code_list_scroll,
             code_from: ZoomLevel::Structure,
+            code_from_stories: false,
+            type_on_open: false,
             code_hunk: 0,
             code_generation: 0,
             pending_changes: None,
