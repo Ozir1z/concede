@@ -806,6 +806,8 @@ impl ConcedeRoot {
                 ACCENT
             } else if let Some(heat) = heat {
                 heat_edge(heat)
+            } else if self.lens_ripple(node) {
+                crate::levels::RIPPLE
             } else if blind {
                 crate::sight::BLIND_COLOR
             } else if read {
@@ -836,6 +838,8 @@ impl ConcedeRoot {
         let heat = self.node_heat(node);
         let border = if let Some(heat) = heat {
             heat_edge(heat)
+        } else if self.lens_ripple(node) {
+            crate::levels::RIPPLE
         } else if sight.and_then(|s| s.blind_spot(node)).is_some() {
             crate::sight::BLIND_COLOR
         } else if sight.is_some_and(|s| s.read_only(node)) {
@@ -943,9 +947,22 @@ impl ConcedeRoot {
 }
 
 impl ConcedeRoot {
-    /// A node's change heat under the current layer: `(heat, loud)`.
+    /// A node's change heat under the current layer: `(heat, loud)`. Under the story
+    /// lens (zoomed in from Level 2) the story's own lines replace the change set, like
+    /// the lens owns the colour on Level 1.
     pub(crate) fn node_heat(&self, node: &MapNode) -> Option<(Heat, bool)> {
+        if let Some(lens) = &self.ws.lens_nodes {
+            return lens.changed.get(&node.id).map(|h| (*h, true));
+        }
         self.ws.heat()?.node(&node.id, self.ws.change_layer)
+    }
+
+    /// Under the story lens: the type uses one the story changed (one step).
+    pub(crate) fn lens_ripple(&self, node: &MapNode) -> bool {
+        self.ws
+            .lens_nodes
+            .as_ref()
+            .is_some_and(|l| l.ripple.contains(&node.id))
     }
 
     /// How many types under `node` changed, in their change colour (`None`: none did).

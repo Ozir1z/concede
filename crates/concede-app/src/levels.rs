@@ -28,8 +28,80 @@ pub(crate) struct LensStory {
     pub(crate) decisions: usize,
     /// Repo paths the story touched.
     pub(crate) files: Vec<String>,
+    /// The lines its unreviewed decisions changed, where they are now (`None` for the
+    /// examples, which only know files). Shared: the lens rebuilds stories each frame.
+    pub(crate) spans: Option<std::sync::Arc<concede_core::ChangeSet>>,
     /// Made up from the code (`CONCEDE_FIXTURES`), not recorded.
     pub(crate) example: bool,
+}
+
+impl LensStory {
+    /// Its change set: the recorded lines, or for an example its whole files.
+    pub(crate) fn change_set(&self) -> concede_core::ChangeSet {
+        if let Some(spans) = &self.spans {
+            return (**spans).clone();
+        }
+        let whole = concede_core::LineRange::new(1, u32::MAX).ok();
+        concede_core::ChangeSet::from_story_lines(
+            None,
+            self.files.iter().filter_map(|f| {
+                Some((concede_core::RepoPath::new(f.clone()).ok()?, whole?, false))
+            }),
+        )
+    }
+}
+
+/// The child-index path of the first node (depth first, in map order) that `hit`.
+fn first_path(
+    nodes: &[concede_core::MapNode],
+    path: &mut Vec<usize>,
+    hit: &dyn Fn(&concede_core::MapNode) -> bool,
+) -> Option<Vec<usize>> {
+    for (i, node) in nodes.iter().enumerate() {
+        path.push(i);
+        if hit(node) {
+            return Some(path.clone());
+        }
+        if let Some(found) = first_path(&node.children, path, hit) {
+            return Some(found);
+        }
+        path.pop();
+    }
+    None
+}
+
+/// The story lens carried into Level 3: the types and members the story changed, and
+/// the types that use a changed type directly (one step, like Level 1's ripple).
+#[derive(Debug, Clone, Default)]
+pub(crate) struct LensNodes {
+    pub(crate) changed: std::collections::BTreeMap<String, concede_core::Heat>,
+    pub(crate) ripple: std::collections::HashSet<String>,
+}
+
+impl LensNodes {
+    pub(crate) fn of(story: &LensStory, code: &concede_core::CodeMap) -> Self {
+        let changed = story.change_set().node_heat(code);
+        let types: std::collections::HashSet<&str> = code
+            .nodes()
+            .filter(|n| n.kind.is_type())
+            .map(|n| n.id.as_str())
+            .collect();
+        let ripple = code
+            .edges
+            .iter()
+            .filter(|e| changed.contains_key(&e.to) && types.contains(e.to.as_str()))
+            .filter(|e| !changed.contains_key(&e.from))
+            .map(|e| e.from.clone())
+            .collect();
+        Self { changed, ripple }
+    }
+
+    /// How many types the story changed.
+    pub(crate) fn changed_types(&self, code: &concede_core::CodeMap) -> usize {
+        code.nodes()
+            .filter(|n| n.kind.is_type() && self.changed.contains_key(&n.id))
+            .count()
+    }
 }
 
 /// Whether example stories are wanted (`CONCEDE_FIXTURES=1`).
@@ -61,6 +133,7 @@ pub(crate) fn example_stories(arch: &ArchModel) -> Vec<LensStory> {
         status: "unreviewed".to_owned(),
         decisions,
         files,
+        spans: None,
         example: true,
     };
     let mut cancel = files(by_size.first(), 3);
@@ -456,7 +529,7 @@ impl ConcedeRoot {
             return;
         };
         let Some(arch) = self.ws.arch() else { return };
-        let lens = arch.lens(&story.files);
+        let lens = arch.lens(&story.files, story.spans.as_deref());
         let Some(target) = (0..lens.touched.len())
             .filter(|&i| lens.touched[i] > 0)
             .max_by_key(|&i| (lens.touched[i], std::cmp::Reverse(i)))
@@ -467,6 +540,18 @@ impl ConcedeRoot {
             self.ws.arch_selected = Some(pos);
             self.zoom_in();
             self.ws.zoomed_from = ZoomLevel::Story;
+            // The lens comes along: Level 3 marks what the story changed, to the line.
+            self.ws.lens_nodes = self.ws.code_map().map(|code| LensNodes::of(&story, code));
+            // Start on the first type the story changed, not the first namespace.
+            let first = match (&self.ws.lens_nodes, self.ws.structure()) {
+                (Some(lens), Some(map)) => first_path(&map.roots, &mut Vec::new(), &|n| {
+                    n.kind.is_type() && lens.changed.contains_key(&n.id)
+                }),
+                _ => None,
+            };
+            if let Some(path) = first {
+                self.ws.map_selected = path;
+            }
         }
     }
 
@@ -542,5 +627,65 @@ impl ConcedeRoot {
             );
         }
         list.into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use concede_core::{CodeMap, LineRange, RepoPath};
+
+    #[test]
+    fn the_lens_at_level_3_marks_changed_lines_and_their_users() {
+        let item =
+            "namespace S {\nclass Item {\nint A() { return 1; }\nint B() { return 2; }\n}\n}\n";
+        let files = [
+            ("Item.cs", item),
+            (
+                "Use.cs",
+                "namespace S { class Use { Item Get() { return null; } } }",
+            ),
+            ("Other.cs", "namespace S { class Other { } }"),
+        ];
+        let code =
+            CodeMap::from_sources(files.iter().map(|(p, s)| (RepoPath::new(*p).unwrap(), *s)));
+        let story = LensStory {
+            title: "t".to_owned(),
+            status: "unreviewed".to_owned(),
+            decisions: 1,
+            files: vec!["Item.cs".to_owned()],
+            spans: Some(std::sync::Arc::new(
+                concede_core::ChangeSet::from_story_lines(
+                    None,
+                    [(
+                        RepoPath::new("Item.cs").unwrap(),
+                        LineRange::new(4, 4).unwrap(),
+                        false,
+                    )],
+                ),
+            )),
+            example: false,
+        };
+        let lens = LensNodes::of(&story, &code);
+        assert!(
+            lens.changed.contains_key("S.Item.B"),
+            "{:?}",
+            lens.changed.keys()
+        );
+        assert!(!lens.changed.contains_key("S.Item.A"), "line 3 untouched");
+        assert!(lens.ripple.contains("S.Use"));
+        assert!(!lens.ripple.contains("S.Other"));
+        assert_eq!(lens.changed_types(&code), 1);
+        // An example knows only files: the whole file counts.
+        let example = LensStory {
+            spans: None,
+            example: true,
+            ..story
+        };
+        assert!(
+            LensNodes::of(&example, &code)
+                .changed
+                .contains_key("S.Item.A")
+        );
     }
 }

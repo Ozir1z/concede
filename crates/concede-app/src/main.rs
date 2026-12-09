@@ -422,6 +422,8 @@ struct StoryRow {
     ids: Vec<String>,
     /// Every file the story touched (repo paths), for the story lens (Level 2).
     files: Vec<String>,
+    /// Where its unreviewed decisions' lines are now, for a line-accurate lens.
+    spans: std::sync::Arc<concede_core::ChangeSet>,
 }
 
 /// The heading for a story's group (its intent, or the session/ungrouped fallback).
@@ -741,6 +743,7 @@ fn load_app(root: &Path) -> AppData {
 
         let mut rows = Vec::with_capacity(unreviewed.len());
         let mut ids = Vec::with_capacity(unreviewed.len());
+        let mut lines = Vec::new();
         for d in &unreviewed {
             rows.push(DecisionRow {
                 short_id: short_id(&d.id.to_string()),
@@ -750,6 +753,14 @@ fn load_app(root: &Path) -> AppData {
             });
             ids.push(d.id.to_string());
             let files = current.remove(&d.id).unwrap_or_default();
+            for (path, hunks) in &files {
+                lines.extend(
+                    hunks
+                        .iter()
+                        .filter_map(|h| h.current.range)
+                        .map(|range| (path.clone(), range, false)),
+                );
+            }
             details.push(build_detail(&repo_root, d, files));
         }
 
@@ -759,6 +770,7 @@ fn load_app(root: &Path) -> AppData {
             decisions: rows,
             ids,
             files: story.files.iter().map(|f| f.to_string()).collect(),
+            spans: std::sync::Arc::new(concede_core::ChangeSet::from_story_lines(None, lines)),
         });
     }
 
@@ -2078,7 +2090,10 @@ impl ConcedeRoot {
                         .count()
                 });
                 let mut text = format!("{} files · {types} types", map.files.len());
-                if changed > 0 {
+                if let Some(lens) = &self.ws.lens_nodes {
+                    let story = lens.changed_types(map);
+                    text.push_str(&format!(" · the story changed {story}"));
+                } else if changed > 0 {
                     text.push_str(&format!(" · {changed} changed"));
                 }
                 text

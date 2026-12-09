@@ -144,6 +144,8 @@ pub(crate) struct Workspace {
     pub(crate) place_after_load: Option<crate::live::MapPlace>,
     /// What the task on screen saw and missed (`sight`), once worked out.
     pub(crate) sight: Option<crate::sight::Sight>,
+    /// The story lens carried into Level 3 (zoomed in from Level 2), if it is.
+    pub(crate) lens_nodes: Option<crate::levels::LensNodes>,
     /// In the checkout: the reads of the sessions behind the changes (`None`: no agent
     /// session touched them).
     pub(crate) reads: Option<Vec<concede_core::reads::ReadRecord>>,
@@ -252,6 +254,7 @@ impl Workspace {
             open_after_load: None,
             place_after_load: None,
             sight: None,
+            lens_nodes: None,
             reads: None,
             reads_loading: false,
             reads_again: false,
@@ -297,6 +300,7 @@ impl Workspace {
                 status: s.status.clone(),
                 decisions: s.decisions.len(),
                 files: s.files.clone(),
+                spans: Some(s.spans.clone()),
                 example: false,
             })
             .collect()

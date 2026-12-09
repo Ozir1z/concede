@@ -111,8 +111,11 @@ impl ArchEdge {
 
 /// A story seen on Level 1 (Level 2): files touched per box, and the ripple.
 pub(crate) struct Lens {
+    /// Per box: changed lines (or files, see `lines`) the story has in it.
     pub(crate) touched: Vec<u32>,
     pub(crate) ripple: Vec<bool>,
+    /// `touched` counts lines (a recorded story), not files (an example).
+    pub(crate) lines: bool,
 }
 
 /// A named group of boxes, drawn as one frame.
@@ -308,15 +311,27 @@ impl ArchModel {
         self.nodes.iter().position(|n| n.members.contains(&c))
     }
 
-    /// The story lens over these boxes: how many of `files` each box owns, and which
-    /// boxes depend directly on a touched one: the ripple. Only one step (ADR 0029): through
-    /// others, nearly everything depends on a core project, so the mark said little.
-    /// Undeclared uses don't carry it; they are often just two types with one name.
-    pub(crate) fn lens(&self, files: &[String]) -> Lens {
+    /// The story lens over these boxes: how many of the story's changed lines each box
+    /// owns (`spans`, where they are now), or without them how many of its `files`; and
+    /// which boxes depend directly on a touched one: the ripple. Only one step (ADR 0029):
+    /// through others, nearly everything depends on a core project, so the mark said
+    /// little. Undeclared uses don't carry it; they are often just two types with one name.
+    pub(crate) fn lens(&self, files: &[String], spans: Option<&concede_core::ChangeSet>) -> Lens {
         let mut touched = vec![0u32; self.nodes.len()];
-        for file in files {
-            if let Some(n) = self.node_of_path(file) {
-                touched[n] += 1;
+        match spans {
+            Some(spans) => {
+                for span in &spans.spans {
+                    if let Some(n) = self.node_of_path(span.path.as_str()) {
+                        touched[n] += span.lines.end - span.lines.start + 1;
+                    }
+                }
+            }
+            None => {
+                for file in files {
+                    if let Some(n) = self.node_of_path(file) {
+                        touched[n] += 1;
+                    }
+                }
             }
         }
         let mut ripple = vec![false; self.nodes.len()];
@@ -325,7 +340,11 @@ impl ArchModel {
                 ripple[e.from] |= touched[e.from] == 0;
             }
         }
-        Lens { touched, ripple }
+        Lens {
+            touched,
+            ripple,
+            lines: spans.is_some(),
+        }
     }
 
     /// The change heat of box `i` under `layer`: the sum over the components it stands for
@@ -680,7 +699,7 @@ impl ConcedeRoot {
         }
         if self.ws.zoom == ZoomLevel::Story {
             return self.lens_story().map_or(all, |story| {
-                let lens = arch.lens(&story.files);
+                let lens = arch.lens(&story.files, story.spans.as_deref());
                 (0..arch.nodes.len())
                     .map(|i| lens.touched[i] > 0 || lens.ripple[i])
                     .collect()
@@ -811,6 +830,7 @@ impl ConcedeRoot {
         };
         self.ws.component = Some(index);
         self.ws.zoomed_from = ZoomLevel::Architecture;
+        self.ws.lens_nodes = None;
         self.ws.zoom = ZoomLevel::Structure;
         self.ws.map_selected = match self.ws.structure() {
             Some(map) if !map.roots.is_empty() => vec![0],
@@ -829,6 +849,7 @@ impl ConcedeRoot {
         }
         self.ws.zoom = self.ws.zoomed_from;
         self.ws.component = None;
+        self.ws.lens_nodes = None;
         self.arch_reveal();
         self.primed = false;
     }
@@ -840,7 +861,10 @@ impl ConcedeRoot {
         };
         // Level 2 is this view through a story lens; the lens replaces the selection.
         let lens = (self.ws.zoom == ZoomLevel::Story)
-            .then(|| self.lens_story().map(|s| arch.lens(&s.files)))
+            .then(|| {
+                self.lens_story()
+                    .map(|s| arch.lens(&s.files, s.spans.as_deref()))
+            })
             .flatten();
         let selected = match lens {
             Some(_) => None,
@@ -1011,9 +1035,11 @@ impl ConcedeRoot {
                 is_selected || relation.is_some() || touched > 0 || ripple || hot.is_some();
             // One tag: the lens's when it is on, then the relation to the selection, then
             // what changed.
+            let lens_lines = lens.as_ref().is_some_and(|l| l.lines);
             let (tag, tag_color) = if touched > 0 {
                 let s = if touched == 1 { "" } else { "s" };
-                (format!("{touched} file{s} changed"), LENS)
+                let unit = if lens_lines { "line" } else { "file" };
+                (format!("{touched} {unit}{s} changed"), LENS)
             } else if ripple {
                 ("may be affected".to_owned(), QUIET_TEXT)
             } else if let Some((relation, color)) = relation {
@@ -1867,13 +1893,33 @@ mod tests {
             ungrouped_types: 0,
         };
         let arch = ArchModel::build(&CodeMap::default(), map).unwrap();
-        let lens = arch.lens(&["Core/Order.cs".to_owned(), "Core/Line.cs".to_owned()]);
+        let lens = arch.lens(
+            &["Core/Order.cs".to_owned(), "Core/Line.cs".to_owned()],
+            None,
+        );
+        assert!(!lens.lines);
         let at = |name: &str| arch.nodes.iter().position(|n| n.name == name).unwrap();
         assert_eq!(lens.touched[at("Core")], 2);
         // Infra uses Core directly; Web only through Infra; Tool is unrelated.
         assert!(lens.ripple[at("Infra")]);
         assert!(!lens.ripple[at("Web")], "one step only");
         assert!(!lens.ripple[at("Tool")] && !lens.ripple[at("Core")]);
+        // With the story's lines, it counts lines.
+        let line = |path: &str, a, b| {
+            (
+                concede_core::RepoPath::new(path).unwrap(),
+                concede_core::LineRange::new(a, b).unwrap(),
+                false,
+            )
+        };
+        let spans = concede_core::ChangeSet::from_story_lines(
+            None,
+            [line("Core/Order.cs", 3, 5), line("Core/Line.cs", 9, 9)],
+        );
+        let lens = arch.lens(&[], Some(&spans));
+        assert!(lens.lines);
+        assert_eq!(lens.touched[at("Core")], 4);
+        assert!(lens.ripple[at("Infra")]);
     }
 
     #[test]
