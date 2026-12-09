@@ -19,6 +19,7 @@ pub mod change_store;
 pub mod code_map;
 pub mod components;
 mod concede;
+pub mod editor;
 pub mod error;
 pub mod facts;
 pub mod file_tree;
@@ -55,6 +56,7 @@ pub use concede::{
     Concede, FileLines, FileRef, LinkOutcome, MappedHunk, NewCapture, NewDecision, ReviewOutcome,
     Target, UNCONFIGURED_RULE, Why, WhyEntry, WhyRecord,
 };
+pub use editor::{EditorCommand, editor_command, open_in_editor};
 pub use error::{Error, Result, ValidationError};
 pub use facts::{
     FACT_DEPENDENTS, FACT_DEPENDS_ON, FACT_TYPES, Fact, FactProvider, Facts, StructureFacts,

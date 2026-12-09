@@ -60,6 +60,14 @@ impl TreePanel {
         self.cursor = None;
     }
 
+    /// The file the cursor is on, if it's on a file.
+    pub(crate) fn cursor_file(&self, tree: &FileTree) -> Option<concede_core::RepoPath> {
+        match &tree.nodes.get(self.cursor?)?.kind {
+            TreeKind::File(path) => Some(path.clone()),
+            _ => None,
+        }
+    }
+
     /// The folds and the cursor, by node key ([`FileTree::keys`]), to carry over a re-read.
     pub(crate) fn place(&self, tree: &FileTree) -> (Vec<String>, Option<String>) {
         let keys = tree.keys();

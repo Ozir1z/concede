@@ -29,6 +29,7 @@ mod heat;
 mod levels;
 mod live;
 mod map_view;
+mod open_editor;
 mod run_view;
 mod snapshot;
 mod team_view;
@@ -84,7 +85,8 @@ actions!(
         ToggleTeam,
         ToggleRunView,
         NextAgent,
-        PrevAgent
+        PrevAgent,
+        OpenInEditor
     ]
 );
 
@@ -226,6 +228,8 @@ fn key_bindings(config: &KeyConfig) -> Vec<KeyBinding> {
         // Step the agent focus (ADR 0028 step 6).
         KeyBinding::new("]", NextAgent, CONTEXT),
         KeyBinding::new("[", PrevAgent, CONTEXT),
+        // The selected file in your own editor (`open_editor`).
+        KeyBinding::new("e", OpenInEditor, CONTEXT),
     ]);
 
     const CODE: Option<&str> = Some("ConcedeCode");
@@ -254,6 +258,7 @@ fn key_bindings(config: &KeyConfig) -> Vec<KeyBinding> {
             "toggle_view" => KeyBinding::new(key, ToggleView, CONTEXT),
             "story_lens" => KeyBinding::new(key, StoryLens, CONTEXT),
             "changes" => KeyBinding::new(key, ToggleChanges, CONTEXT),
+            "editor" => KeyBinding::new(key, OpenInEditor, CONTEXT),
             "next_change" => KeyBinding::new(key, NextChange, CONTEXT),
             "prev_change" => KeyBinding::new(key, PrevChange, CONTEXT),
             "change_layer" => KeyBinding::new(key, ToggleLayer, CONTEXT),
@@ -1769,6 +1774,10 @@ impl Render for ConcedeRoot {
                 } else {
                     this.zoom_in_by_key(true);
                 }
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &OpenInEditor, _window, cx| {
+                this.open_in_editor(cx);
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &ToggleChanges, _window, cx| {
