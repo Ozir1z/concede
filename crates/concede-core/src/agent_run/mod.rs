@@ -9,13 +9,16 @@
 //! Unknown events and fields are skipped, so a newer Claude Code doesn't break a run.
 //!
 //! [`AgentRunner`] starts a run: [`ClaudeRunner`] starts `claude`, [`ReplayRunner`] reads a
-//! saved stream (tests, demos, and the "fake agent" of step D).
+//! saved stream (tests, demos), [`FakeRunner`] plays a script and makes its edits (the fake
+//! agent of step D).
 
+mod fake;
 mod files;
 mod process;
 mod session;
 mod stream;
 
+pub use fake::*;
 pub use files::*;
 pub use process::*;
 pub use session::*;

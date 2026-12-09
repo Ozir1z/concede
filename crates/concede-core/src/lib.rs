@@ -38,11 +38,11 @@ mod validate;
 pub mod watch;
 
 pub use agent_run::{
-    AgentProcess, AgentRunner, AgentState, AgentStatus, ClaudeRunner, Cleanup, Pruned,
-    ReplayRunner, Run, RunEvent, RunExit, RunFile, RunFileSource, RunHeader, RunOutcome, RunPaths,
-    RunSession, RunTail, Step, StepKind, committed_line, denial_hint, duplicate_memory, follow_run,
-    is_decision_log_file, latest_run, prune_runs, run_base, run_file, run_id, run_line_counts,
-    run_slug, shorten,
+    AgentProcess, AgentRunner, AgentState, AgentStatus, ClaudeRunner, Cleanup, FAKE_PACE,
+    FAKE_PACE_VAR, FakeRunner, Pruned, ReplayRunner, Run, RunEvent, RunExit, RunFile,
+    RunFileSource, RunHeader, RunOutcome, RunPaths, RunSession, RunTail, Step, StepKind,
+    committed_line, denial_hint, duplicate_memory, fake_pace, follow_run, is_decision_log_file,
+    latest_run, prune_runs, run_base, run_file, run_id, run_line_counts, run_slug, shorten,
 };
 pub use agent_team::{ClaudeCommand, Preset, Role, Team, TeamError, TeamFile, TeamOverrides};
 pub use change_set::{

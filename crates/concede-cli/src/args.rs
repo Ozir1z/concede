@@ -118,7 +118,8 @@ pub enum Command {
     /// The team comes from .concede/agents.toml (none: one agent). By default the run
     /// works in its own git worktree on a new branch, so your checkout is untouched.
     #[command(
-        after_help = "Examples:\n  concede run --init                      write a starter .concede/agents.toml\n  concede run \"Add a retry to Submit\"     run with the configured team\n  concede run --team pair \"...\"           coder + reviewer for this run\n  concede run --dry-run \"...\"             show the command and team, start nothing\n  concede run --replay .concede/runs/<file>.jsonl --pace 40"
+        after_help = "Examples:\n  concede run --init                      write a starter .concede/agents.toml\n  concede run \"Add a retry to Submit\"     run with the configured team\n  concede run --team pair \"...\"           coder + reviewer for this run\n  concede run --dry-run \"...\"             show the command and team, start nothing\n  concede run --replay .concede/runs/<file>.jsonl --pace 40
+  concede run --fake examples/fake-agent/eshop-stock.jsonl   the fake agent, no tokens"
     )]
     Run(RunArgs),
 }
@@ -142,14 +143,20 @@ pub struct RunArgs {
     /// Show a saved run instead of starting one.
     #[arg(long, value_name = "FILE", conflicts_with_all = ["here", "dry_run"])]
     pub replay: Option<PathBuf>,
-    /// With --replay: milliseconds between events.
-    #[arg(long, default_value_t = 0, requires = "replay")]
-    pub pace: u64,
+    /// Run the fake agent instead of Claude Code: it plays FILE (a stream like the ones
+    /// runs save, paths relative to the repository) and really makes its edits.
+    /// No model, no tokens. Example: examples/fake-agent/eshop-stock.jsonl on eShopOnWeb.
+    #[arg(long, value_name = "FILE", conflicts_with_all = ["replay", "dry_run"])]
+    pub fake: Option<PathBuf>,
+    /// With --replay or --fake: milliseconds between events (default: 0 for --replay,
+    /// 800 or $CONCEDE_FAKE_PACE for --fake).
+    #[arg(long)]
+    pub pace: Option<u64>,
     /// Write a commented starter .concede/agents.toml and exit.
     #[arg(long)]
     pub init: bool,
     /// Remove finished runs' worktrees and branches that carry no work, and exit.
-    #[arg(long, conflicts_with_all = ["task", "here", "dry_run", "replay", "init"])]
+    #[arg(long, conflicts_with_all = ["task", "here", "dry_run", "replay", "fake", "init"])]
     pub prune: bool,
 }
 

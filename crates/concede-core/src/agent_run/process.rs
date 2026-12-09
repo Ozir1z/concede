@@ -1,5 +1,6 @@
 //! Starting a run: [`ClaudeRunner`] starts `claude`, [`ReplayRunner`] replays a saved
-//! stream at a chosen pace (tests, demos, and the fake agent of step D).
+//! stream at a chosen pace without touching files (tests, demos). The fake agent, which
+//! does make its edits, is [`super::FakeRunner`].
 
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};

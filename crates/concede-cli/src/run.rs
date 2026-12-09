@@ -11,9 +11,9 @@ use anyhow::{Context, Result, bail};
 use chrono::Local;
 use concede_core::agent_team::{STARTER_CONFIG, TEAM_CONFIG};
 use concede_core::{
-    AgentStatus, ChangeStore, ClaudeRunner, Cleanup, Concede, GitCli, Pruned, ReplayRunner, Run,
-    RunEvent, RunPaths, RunSession, Team, TeamFile, TeamOverrides, WorktreeCleanup, follow_run,
-    prune_runs, shorten,
+    AgentRunner, AgentStatus, ChangeStore, ClaudeRunner, Cleanup, Concede, FakeRunner, GitCli,
+    Pruned, ReplayRunner, Run, RunEvent, RunPaths, RunSession, Team, TeamFile, TeamOverrides,
+    WorktreeCleanup, fake_pace, follow_run, prune_runs, shorten,
 };
 
 use crate::args::RunArgs;
@@ -35,7 +35,7 @@ pub fn run(concede: &Concede<GitCli>, args: RunArgs) -> Result<()> {
 
     if let Some(replay) = &args.replay {
         let mut runner = ReplayRunner::new(replay);
-        runner.delay = Duration::from_millis(args.pace);
+        runner.delay = Duration::from_millis(args.pace.unwrap_or(0));
         println!("{}", style.bold(&format!("Replaying {}", replay.display())));
         let command = team.command("", &root, &[]);
         let run = follow_run(&runner, &command, None, print_event(&team, &style))?;
@@ -43,7 +43,25 @@ pub fn run(concede: &Concede<GitCli>, args: RunArgs) -> Result<()> {
         return Ok(());
     }
 
-    let Some(task) = args.task.as_deref().filter(|t| !t.trim().is_empty()) else {
+    let fake = match &args.fake {
+        Some(script) => {
+            let mut runner = FakeRunner::from_file(script)
+                .with_context(|| format!("couldn't read {}", script.display()))?;
+            runner.delay = args.pace.map_or_else(fake_pace, Duration::from_millis);
+            Some((runner, script))
+        }
+        None => None,
+    };
+    let fake_task = fake.as_ref().map(|(_, script)| {
+        let name = script.file_stem().unwrap_or_default().to_string_lossy();
+        format!("fake agent: {name}")
+    });
+    let Some(task) = args
+        .task
+        .as_deref()
+        .filter(|t| !t.trim().is_empty())
+        .or(fake_task.as_deref())
+    else {
         bail!("say what to do, e.g. concede run \"Add a retry to OrderService.Submit\"");
     };
     let stamp = Local::now().format("%Y%m%d-%H%M%S").to_string();
@@ -88,14 +106,22 @@ pub fn run(concede: &Concede<GitCli>, args: RunArgs) -> Result<()> {
         .context("couldn't create the run's worktree")?;
     println!(
         "{} {}",
-        style.bold("▶ Run"),
+        style.bold(if fake.is_some() {
+            "▶ Run (fake agent)"
+        } else {
+            "▶ Run"
+        }),
         style.dim(&format!(
             "· {} · {}",
             team.summary(),
             where_label(&root, &session.workdir, paths, args.here)
         ))
     );
-    let run = session.follow(concede, &ClaudeRunner, print_event(&team, &style))?;
+    let runner: &dyn AgentRunner = match &fake {
+        Some((runner, _)) => runner,
+        None => &ClaudeRunner,
+    };
+    let run = session.follow(concede, runner, print_event(&team, &style))?;
     let outcome = session.finish(concede, &run);
     if let Some(error) = &outcome.commit_error {
         eprintln!(
