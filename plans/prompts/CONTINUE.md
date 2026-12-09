@@ -5,7 +5,7 @@ After `git pull` on any machine, paste everything below the line into Claude Cod
 root. History: older prompts in this folder (the full pre-review handoff is
 `continue-2026-12-08-before-review.md`).
 
-*Last updated: 2026-12-09 (step 6 built).*
+*Last updated: 2026-12-09 (step 7a built).*
 
 ## Where we are
 
@@ -15,10 +15,11 @@ root. History: older prompts in this folder (the full pre-review handoff is
 - Steps 1 (housekeeping), 2 (hardening), 3 (run lifecycle into core), 4 (live presence
   for the checkout: watcher, live re-reads, pulse, `e` key; ADR 0030), 5 (an agent from a
   node: `i` prompt, `MapRun`, a fake agent that really edits; ADR 0031) and 6 (reads capture
-  and blind spots: blue read, red "unread"; ADR 0032) done 2026-12-08/09; details in the plan.
-  **Next: step 7, finish the spine (Level 3 heat from node heat, the story lens on the core
-  projection), then the editor from `wip/editor-2b`.** Write its plan and wait for the
-  user's OK. Steps 4 to 6 each end with the user's own check below.
+  and blind spots: blue read, red "unread"; ADR 0032) and 7a (Level 3 heat, a line-accurate
+  story lens that carries into Level 3; ADR 0033) done 2026-12-08/09; details in the plan.
+  **Next: step 7b, the editor from `wip/editor-2b`** (design notes below; first separate
+  "refresh the marks" from "replace the view" in `refresh_code`). Write its plan and wait for
+  the user's OK. Steps 4 to 6 each end with the user's own check below.
 - Waiting on the user:
   - a Windows check of run paths / `claude.cmd`;
   - a hands-on check of approve/reject in the Stories view and the startup inbox read;
@@ -88,6 +89,12 @@ earns its place by feeding that loop. Zoom levels are levels of thinking (0 Port
   background, the blind spots are worked out on the UI thread after each heat or team update
   (<1 ms). Only modified/removed lines make a type changed (`modified_ranges`). Limits in
   ADR 0032 (type-level, branch layer counts in the checkout).
+- Level 3 heat (`map_view` `node_heat`, `heat_fill`, `heat_edge`) and the lens at Level 3
+  (`levels::LensNodes`, `ws.lens_nodes`, set by `story_zoom_in`) share one rule: the lens
+  replaces the change heat while it's on.
+- To record a story in a scratch clone without a model: an edit, `concede capture` with an
+  Edit payload, then `record_decision` over `concede mcp` stdio (JSON-RPC). Clean up
+  `.concede/captures` and `.concede/decisions` afterwards.
 - Known wording bug: the Level 1 bar says "across 0 components" when no changed file belongs to
   a project.
 - **Driving the app from a script:** `keys=j,j,u,n` snapshot token presses keys through the

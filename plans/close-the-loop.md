@@ -135,9 +135,32 @@ Limits (ADR 0032):
 
 ## 7. Finish the spine, then the editor
 
-Level 3 heat from node heat; the story lens on the core projection (line-accurate). Then the
-editor from step 2b (`wip/editor-2b`), first separating "refresh the marks" from "replace the
-view" in `refresh_code` so a change-set refresh can't overwrite unsaved edits. Retire
+### 7a. Level 3 heat and a line-accurate lens ✅ built 2026-12-09
+
+Four commits (`70fec53`, `4a16664`, `8a2f951`, plus docs), ADR 0033:
+
+1. **Core:** `node_heat` groups spans by file, and `ChangeSet::from_story_lines` builds a
+   story's change set from where its lines are now.
+2. **Level 3 heat:**
+   - Cards and chips: a border plus a fill by how much changed.
+   - Member rows: a fill plus a 2px edge.
+   - A collapsed card says "+N more · M changed".
+   - Namespace headers and the header say "N changed".
+3. **The lens:** it counts lines per project and carries into Level 3 when zooming in from
+   Level 2. There it marks the story's types and members, and gives the types that use them
+   the ripple border. It starts on the first changed type.
+
+Checked by Claude on eShopOnWeb:
+- **Heat:** a one-line edit in CatalogItem.UpdateDetails gives CatalogItem an amber border
+  and an amber edge on UpdateDetails only; node heat takes under 1 ms.
+- **Lens:** a recorded one-line story (capture plus `record_decision` over MCP) shows
+  "1 line changed" at Level 2. Zooming in lands on CatalogItem with only UpdateDetails
+  marked. Frames stay under 14 ms.
+
+### 7b. The editor (next)
+
+The editor from step 2b (`wip/editor-2b`). First separate "refresh the marks" from "replace
+the view" in `refresh_code`, so a change-set refresh can't overwrite unsaved edits. Retire
 `EditBuffer` and the old code mode with it.
 
 ## Also from the review (fold in where it fits)

@@ -35,7 +35,11 @@ disturb the agent. The single ordered list lives in `plans/close-the-loop.md`; i
    comes from the run's stream; in the checkout, from the reads of the sessions behind the
    changes. Only modified lines make a type changed. Awaiting the user's check with a real
    Claude Code session.
-7. Level 3 heat and the story lens on the core projection, then the editor from step 2b.
+7. ✅ 7a, Level 3 heat and a line-accurate lens (2026-12-09, ADR 0033). Level 3 shows the
+   change set like Level 1: cards with a border plus a fill, member rows with an edge,
+   "N changed" counts. The story lens counts lines and carries into Level 3, marking the
+   story's own members and the types that use them.
+   7b, the editor from step 2b, is next.
 
 Frozen meanwhile: new agent-team features, Level 0 polish, docs and whiteboard.
 
