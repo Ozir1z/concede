@@ -90,7 +90,13 @@ actions!(
         NextAgent,
         PrevAgent,
         OpenInEditor,
-        StartIntent
+        StartIntent,
+        EditUndo,
+        EditRedo,
+        EditCut,
+        EditCopy,
+        EditPaste,
+        EditSelectAll
     ]
 );
 
@@ -249,6 +255,25 @@ fn key_bindings(config: &KeyConfig) -> Vec<KeyBinding> {
         KeyBinding::new("ctrl-v", Paste, CODE),
     ]);
 
+    // Typing at Level 4 (`editor`): the usual editing keys, ctrl on Windows and Linux and
+    // cmd on macOS. Moving and deleting keys are in `editor_key`.
+    const EDITING: Option<&str> = Some("ConcedeEditing");
+    binds.extend([
+        KeyBinding::new("ctrl-z", EditUndo, EDITING),
+        KeyBinding::new("cmd-z", EditUndo, EDITING),
+        KeyBinding::new("ctrl-shift-z", EditRedo, EDITING),
+        KeyBinding::new("ctrl-y", EditRedo, EDITING),
+        KeyBinding::new("cmd-shift-z", EditRedo, EDITING),
+        KeyBinding::new("ctrl-x", EditCut, EDITING),
+        KeyBinding::new("cmd-x", EditCut, EDITING),
+        KeyBinding::new("ctrl-c", EditCopy, EDITING),
+        KeyBinding::new("cmd-c", EditCopy, EDITING),
+        KeyBinding::new("ctrl-v", EditPaste, EDITING),
+        KeyBinding::new("cmd-v", EditPaste, EDITING),
+        KeyBinding::new("ctrl-a", EditSelectAll, EDITING),
+        KeyBinding::new("cmd-a", EditSelectAll, EDITING),
+    ]);
+
     for (action, key) in &config.overrides {
         let key: &'static str = Box::leak(key.clone().into_boxed_str());
         let bind = match action.as_str() {
@@ -263,6 +288,12 @@ fn key_bindings(config: &KeyConfig) -> Vec<KeyBinding> {
             "reject_story" => KeyBinding::new(key, RejectStory, CONTEXT),
             "code" => KeyBinding::new(key, EnterCode, CONTEXT),
             "save" => KeyBinding::new(key, Save, CODE),
+            "undo" => KeyBinding::new(key, EditUndo, EDITING),
+            "redo" => KeyBinding::new(key, EditRedo, EDITING),
+            "cut" => KeyBinding::new(key, EditCut, EDITING),
+            "copy" => KeyBinding::new(key, EditCopy, EDITING),
+            "paste_text" => KeyBinding::new(key, EditPaste, EDITING),
+            "select_all" => KeyBinding::new(key, EditSelectAll, EDITING),
             "toggle_view" => KeyBinding::new(key, ToggleView, CONTEXT),
             "story_lens" => KeyBinding::new(key, StoryLens, CONTEXT),
             "changes" => KeyBinding::new(key, ToggleChanges, CONTEXT),
@@ -1640,7 +1671,7 @@ impl Render for ConcedeRoot {
                 "j/k move · ←/→ fold · enter open · tab or esc: code · ctrl-b hide"
             } else {
                 if self.is_editing() {
-                    "typing · arrows move · shift selects · esc stop"
+                    "typing · ctrl-z undo · ctrl-shift-z redo · ctrl-x/c/v · ctrl-a all · esc stop"
                 } else {
                     "j/k scroll · enter type · n/p next/prev change · g changes · tab tree · ctrl-b show/hide · esc back"
                 }
@@ -1990,6 +2021,24 @@ impl Render for ConcedeRoot {
             .on_action(cx.listener(|this, _: &Paste, _window, cx| {
                 this.paste_code(cx);
                 cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &EditUndo, _window, cx| {
+                this.edit_command(editor::Command::Undo, cx);
+            }))
+            .on_action(cx.listener(|this, _: &EditRedo, _window, cx| {
+                this.edit_command(editor::Command::Redo, cx);
+            }))
+            .on_action(cx.listener(|this, _: &EditCut, _window, cx| {
+                this.edit_command(editor::Command::Cut, cx);
+            }))
+            .on_action(cx.listener(|this, _: &EditCopy, _window, cx| {
+                this.edit_command(editor::Command::Copy, cx);
+            }))
+            .on_action(cx.listener(|this, _: &EditPaste, _window, cx| {
+                this.edit_command(editor::Command::Paste, cx);
+            }))
+            .on_action(cx.listener(|this, _: &EditSelectAll, _window, cx| {
+                this.edit_command(editor::Command::SelectAll, cx);
             }))
             .flex()
             .flex_col()

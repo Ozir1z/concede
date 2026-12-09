@@ -695,6 +695,73 @@ impl TextBuffer {
         self.record(start, text, Selection::caret(edit_end), None, false);
     }
 
+    /// The lines a line command works on: the selection's, minus a last line the selection
+    /// only reaches at column 0 (it looks unselected).
+    fn selected_lines(&self) -> std::ops::RangeInclusive<usize> {
+        let (start, end) = self.selection.range();
+        let last = if end.line > start.line && end.col == 0 {
+            end.line - 1
+        } else {
+            end.line
+        };
+        start.line..=last
+    }
+
+    /// Change the start of each selected line as one undo step: `edit` gives, for a line,
+    /// how many leading bytes to remove and what to insert there. The selection's ends move
+    /// with their line's text.
+    fn edit_line_starts(&mut self, edit: impl Fn(&str) -> Option<(usize, String)>) {
+        let mut selection = self.selection;
+        let mut first = true;
+        for line in self.selected_lines() {
+            let Some((remove, insert)) = edit(&self.lines[line]) else {
+                continue;
+            };
+            let start = Pos::new(line, 0);
+            self.replace_raw(start, Pos::new(line, remove), &insert);
+            for pos in [&mut selection.anchor, &mut selection.head] {
+                if pos.line == line {
+                    pos.col = pos.col.saturating_sub(remove) + insert.len();
+                    // A position inside the removed part ends up after the inserted text.
+                    if pos.col < insert.len() {
+                        pos.col = insert.len();
+                    }
+                }
+            }
+            self.record(start, insert, selection, None, !first);
+            first = false;
+        }
+        if !first {
+            if let Some(t) = self.undo.last_mut() {
+                t.after = selection;
+            }
+            self.selection = selection;
+        }
+    }
+
+    /// Tab over several lines: one indent level more on each non-blank selected line.
+    pub fn indent_lines(&mut self) {
+        let unit = self.indent.text();
+        self.edit_line_starts(|line| (!line.trim().is_empty()).then(|| (0, unit.clone())));
+    }
+
+    /// Shift-Tab: one indent level less on each selected line (a tab, or up to one level of
+    /// spaces).
+    pub fn outdent_lines(&mut self) {
+        let width = match self.indent {
+            Indent::Tab => 4,
+            Indent::Spaces(n) => n,
+        };
+        self.edit_line_starts(|line| {
+            let remove = if line.starts_with('\t') {
+                1
+            } else {
+                line.bytes().take(width).take_while(|&b| b == b' ').count()
+            };
+            (remove > 0).then(|| (remove, String::new()))
+        });
+    }
+
     /// Backspace: the selection, else one char; in leading spaces, back to the previous
     /// indent stop.
     pub fn backspace(&mut self) {
@@ -1491,6 +1558,38 @@ mod tests {
         let b = buf("ab\r\ncd");
         assert_eq!(b.len_utf16(), 5);
         assert_eq!(b.pos_to_offset(Pos::new(1, 0)), 3);
+    }
+
+    #[test]
+    fn indent_and_outdent_move_whole_lines_as_one_step() {
+        let start = "a\n    b\n\nc\n";
+        let mut b = buf(start);
+        // From inside "a" to the start of "c": "c" looks unselected and stays.
+        b.set_selection(Selection {
+            anchor: Pos::new(0, 1),
+            head: Pos::new(3, 0),
+        });
+        b.indent_lines();
+        assert_eq!(text(&b), "    a\n        b\n\nc\n");
+        // The selection moved with the text.
+        assert_eq!(b.selection().anchor, Pos::new(0, 5));
+        assert_eq!(b.selection().head, Pos::new(3, 0));
+        b.outdent_lines();
+        b.outdent_lines();
+        assert_eq!(text(&b), "a\nb\n\nc\n");
+        // Each command is one undo step.
+        b.undo();
+        assert_eq!(text(&b), start);
+        b.undo();
+        b.undo();
+        assert_eq!(text(&b), start);
+        assert!(!b.is_modified());
+        // A tab-indented line loses one tab; a caret in the removed part goes to the start.
+        let mut t = buf("\t\tx\n");
+        t.move_to(Pos::new(0, 1), false);
+        t.outdent_lines();
+        assert_eq!(text(&t), "\tx\n");
+        assert_eq!(t.caret(), Pos::new(0, 0));
     }
 
     #[test]

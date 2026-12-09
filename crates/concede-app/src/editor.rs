@@ -34,6 +34,18 @@ const SELECTION: u32 = 0x33406a;
 const ADDED_MARK: u32 = 0xe5b567;
 const COMMITTED_MARK: u32 = 0x7a6a4c;
 
+/// An editing command from the keymap (`undo`, `redo`, `cut`, `copy`, `paste_text`,
+/// `select_all`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Command {
+    Undo,
+    Redo,
+    Cut,
+    Copy,
+    Paste,
+    SelectAll,
+}
+
 /// The code list's geometry from the last frame, for the mouse and the input handler.
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct EditGeom {
@@ -212,11 +224,58 @@ impl ConcedeRoot {
             "delete" if word => buffer.delete_word_forward(),
             "delete" => buffer.delete(),
             "enter" if !m.control && !m.platform => buffer.newline(),
-            "tab" if !shift && !m.control => buffer.insert_tab(),
+            "tab" if shift && !m.control => buffer.outdent_lines(),
+            "tab" if !m.control => {
+                let (start, end) = buffer.selection().range();
+                if start.line == end.line {
+                    buffer.insert_tab();
+                } else {
+                    buffer.indent_lines();
+                }
+            }
             _ => return false,
         }
         self.caret_follow();
         true
+    }
+
+    /// Run an editing command. Cut and copy with nothing selected take the caret's line.
+    pub(crate) fn edit_command(&mut self, command: Command, cx: &mut Context<Self>) {
+        let paste = match command {
+            Command::Paste => cx.read_from_clipboard().and_then(|c| c.text()),
+            _ => None,
+        };
+        let Some(buffer) = self.edit_buffer() else {
+            return;
+        };
+        match command {
+            Command::Undo => {
+                buffer.undo();
+            }
+            Command::Redo => {
+                buffer.redo();
+            }
+            Command::Cut | Command::Copy => {
+                let before = buffer.selection();
+                if before.is_empty() {
+                    buffer.select_line_at(before.head.line);
+                }
+                let text = buffer.selected_text();
+                if command == Command::Cut {
+                    buffer.insert("");
+                } else {
+                    buffer.set_selection(before);
+                }
+                cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
+            }
+            Command::Paste => match paste {
+                Some(text) => buffer.insert(&text),
+                None => return,
+            },
+            Command::SelectAll => buffer.select_all(),
+        }
+        self.caret_follow();
+        cx.notify();
     }
 
     /// Type `text` at the caret, replacing the selection (the input handler's path, and the

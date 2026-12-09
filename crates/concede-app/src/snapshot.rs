@@ -181,7 +181,7 @@ impl ConcedeRoot {
             let edit = code.buffer.as_ref().map(|b| {
                 let c = b.caret();
                 format!(
-                    " edit {} caret {}:{}{}",
+                    " edit {} caret {}:{}{} ",
                     code.editing,
                     c.line + 1,
                     c.col + 1,
