@@ -42,15 +42,29 @@ Three commits (`bd7ccf7`, `758133f`, `1c8d9da`), behaviour unchanged:
 - Not done, on purpose: the worktree side still opens `GitCli` directly (a `ChangeStore` for
   the root can't open another worktree; worth a trait method only with a second backend).
 
-## 4. Live presence for the checkout
+## 4. Live presence for the checkout (plan accepted 2026-12-09, next)
 
-`notify` (user agreed) watches the worktree and `.concede/` in the background; ignored paths
-and `.git/` internals are skipped (but HEAD / index moves trigger a re-read). Debounced
-change-set re-read with the dirty flag; heat fades in as edits land; the map re-reads when
-`.cs`/`.csproj` files are added or removed. Works for any agent, including Claude Code in a
-terminal, and for edits in another editor. Done when: Claude Code edits eShopOnWeb from a
-terminal and the map changes as it works. Plus the `e` key: open the selected file at its line
-in the user's editor (`$CONCEDE_EDITOR`, else `code -g` / the OS default).
+`notify` approved (not in the lockfile yet: a new dependency). Four commits:
+
+1. **Core watcher** (`concede_core::watch`): one recursive `notify` watcher on the repo;
+   events batched until ~250 ms quiet (at most 1 s). Each batch is classified into
+   `Refresh { changes, map, inbox }`: source edits or `.git/HEAD` / index / refs moves →
+   change set; an added or removed `.cs` / `.csproj` → map; `.concede/{decisions,captures,
+   events}` → inbox. `.concede/runs`, `.concede/worktrees` and other `.git/` internals are
+   skipped; ignored paths (build output) dropped with one `git check-ignore --stdin` per batch
+   via a new `ChangeStore::ignored`. Classifier and debouncer are pure and unit-tested.
+2. **App wiring:** a task drains the watcher's channel every 100 ms (in memory, no disk) and
+   starts the existing background reads (the dirty flag covers reads in flight). New: a map
+   reload that keeps zoom and selection instead of resetting to home. Level 4 refreshes its
+   file when it changes on disk.
+3. **Showing it land:** a node whose heat rose pulses briefly (transient `with_animation`).
+4. **`e` key:** open the selected file at its line (Level 4, Level 3, tree, Changes list) in
+   `$CONCEDE_EDITOR` (template, e.g. `code -g {file}:{line}`), else `code -g` if on PATH,
+   else the OS default opener (no line). Spawned off the UI thread. Command building is a pure,
+   tested helper in core.
+
+Done when: Claude Code edits eShopOnWeb from a terminal and the map changes as it works (the
+user checks this in the app).
 
 ## 5. Step D: an agent from a node
 

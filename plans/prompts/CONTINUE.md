@@ -5,7 +5,7 @@ After `git pull` on any machine, paste everything below the line into Claude Cod
 root. History: older prompts in this folder (the full pre-review handoff is
 `continue-2026-12-08-before-review.md`).
 
-*Last updated: 2026-12-08.*
+*Last updated: 2026-12-09.*
 
 ## Where we are
 
@@ -14,8 +14,8 @@ root. History: older prompts in this folder (the full pre-review handoff is
   starting the next). Review: https://claude.ai/artifact/1QANaJpLaqAtbJYgiQypet (private).
 - Steps 1 (housekeeping), 2 (hardening) and 3 (run lifecycle into core: `RunSession`,
   `agent_run` split, layout engine deleted) done 2026-12-08/09; details in the plan.
-  **Next: step 4, live presence for the checkout** (`notify` approved, plus the `e` key).
-  Show its plan, wait for OK.
+  **Next: step 4, live presence for the checkout.** Its plan (4 commits) is in
+  `plans/close-the-loop.md` and the user said ok on 2026-12-09: start building it.
 - Waiting on the user: a Windows check of run paths / `claude.cmd`, and a hands-on check of
   approve/reject in the Stories view and the startup inbox read (now in the background).
 - User decisions 2026-12-08: keep the order; `notify` crate OK for file watching; add the `e`
