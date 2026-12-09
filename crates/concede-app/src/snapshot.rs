@@ -16,7 +16,8 @@
 //!   own key dispatch (GPUI names: `enter`, `escape`, `ctrl-s`). Each waits for the reads
 //!   the last one started, and where the app is gets printed to stderr in between. Keys
 //!   that write (reviews, code mode) really write. `type:text` types `text` through the
-//!   editor's input path (`~` for a space), since pressed keys carry no text.
+//!   editor's input path (`~` for a space), since pressed keys carry no text; `wait:N`
+//!   pauses N seconds, for an edit from outside the app.
 //!
 //! `CONCEDE_WINDOW=<w>x<h>` sets the initial window size. Both are developer aids: they
 //! never change what the app shows unless set.
@@ -116,6 +117,14 @@ pub(crate) fn press_keys(view: WeakEntity<ConcedeRoot>, window: &mut Window, cx:
                 };
                 eprintln!("concede: state {state}");
                 let Some(key) = key else { break };
+                if let Some(seconds) = key.strip_prefix("wait:").and_then(|s| s.parse().ok()) {
+                    // A pause, for something outside the app to happen (an agent's edit).
+                    eprintln!("concede: waiting {seconds}s");
+                    cx.background_executor()
+                        .timer(std::time::Duration::from_secs(seconds))
+                        .await;
+                    continue;
+                }
                 if let Some(text) = key.strip_prefix("type:") {
                     let text = text.replace('~', " ");
                     if view

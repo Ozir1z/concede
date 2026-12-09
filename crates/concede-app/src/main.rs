@@ -96,7 +96,8 @@ actions!(
         EditCut,
         EditCopy,
         EditPaste,
-        EditSelectAll
+        EditSelectAll,
+        EditSave
     ]
 );
 
@@ -272,6 +273,11 @@ fn key_bindings(config: &KeyConfig) -> Vec<KeyBinding> {
         KeyBinding::new("cmd-v", EditPaste, EDITING),
         KeyBinding::new("ctrl-a", EditSelectAll, EDITING),
         KeyBinding::new("cmd-a", EditSelectAll, EDITING),
+        // Saving also works at Level 4 after Esc, while changes are unsaved.
+        KeyBinding::new("ctrl-s", EditSave, EDITING),
+        KeyBinding::new("cmd-s", EditSave, EDITING),
+        KeyBinding::new("ctrl-s", EditSave, CONTEXT),
+        KeyBinding::new("cmd-s", EditSave, CONTEXT),
     ]);
 
     for (action, key) in &config.overrides {
@@ -287,7 +293,11 @@ fn key_bindings(config: &KeyConfig) -> Vec<KeyBinding> {
             "approve_story" => KeyBinding::new(key, ApproveStory, CONTEXT),
             "reject_story" => KeyBinding::new(key, RejectStory, CONTEXT),
             "code" => KeyBinding::new(key, EnterCode, CONTEXT),
-            "save" => KeyBinding::new(key, Save, CODE),
+            "save" => {
+                binds.push(KeyBinding::new(key, Save, CODE));
+                binds.push(KeyBinding::new(key, EditSave, CONTEXT));
+                KeyBinding::new(key, EditSave, EDITING)
+            }
             "undo" => KeyBinding::new(key, EditUndo, EDITING),
             "redo" => KeyBinding::new(key, EditRedo, EDITING),
             "cut" => KeyBinding::new(key, EditCut, EDITING),
@@ -1671,7 +1681,7 @@ impl Render for ConcedeRoot {
                 "j/k move · ←/→ fold · enter open · tab or esc: code · ctrl-b hide"
             } else {
                 if self.is_editing() {
-                    "typing · ctrl-z undo · ctrl-shift-z redo · ctrl-x/c/v · ctrl-a all · esc stop"
+                    "typing · ctrl-s save · ctrl-z undo · ctrl-shift-z redo · ctrl-x/c/v · esc stop"
                 } else {
                     "j/k scroll · enter type · n/p next/prev change · g changes · tab tree · ctrl-b show/hide · esc back"
                 }
@@ -2039,6 +2049,9 @@ impl Render for ConcedeRoot {
             }))
             .on_action(cx.listener(|this, _: &EditSelectAll, _window, cx| {
                 this.edit_command(editor::Command::SelectAll, cx);
+            }))
+            .on_action(cx.listener(|this, _: &EditSave, _window, cx| {
+                this.save_edits(cx);
             }))
             .flex()
             .flex_col()

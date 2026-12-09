@@ -299,6 +299,19 @@ impl TextBuffer {
         self.group = None;
     }
 
+    /// Where the history stands, for a save that writes in the background: give it to
+    /// [`mark_saved_at`](Self::mark_saved_at) once the write is done. Ends the open typing
+    /// step, so text typed during the write is a step of its own and stays unsaved.
+    pub fn save_point(&mut self) -> u64 {
+        self.group = None;
+        self.top_id()
+    }
+
+    /// The text as it was at `point` (from [`save_point`](Self::save_point)) is on disk.
+    pub fn mark_saved_at(&mut self, point: u64) {
+        self.saved_id = point;
+    }
+
     fn top_id(&self) -> u64 {
         self.undo.last().map_or(0, |t| t.id)
     }
@@ -1590,6 +1603,23 @@ mod tests {
         t.outdent_lines();
         assert_eq!(text(&t), "\tx\n");
         assert_eq!(t.caret(), Pos::new(0, 0));
+    }
+
+    #[test]
+    fn typing_during_a_background_save_stays_unsaved() {
+        let mut b = buf("x\n");
+        b.move_to(Pos::new(0, 1), false);
+        b.insert("a");
+        let point = b.save_point();
+        let written = b.to_bytes();
+        // More typing while the write runs: a new step, not merged into the saved one.
+        b.insert("b");
+        b.mark_saved_at(point);
+        assert_eq!(written, b"xa\n");
+        assert!(b.is_modified());
+        b.undo();
+        assert!(!b.is_modified());
+        assert_eq!(text(&b), "xa\n");
     }
 
     #[test]

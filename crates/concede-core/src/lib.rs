@@ -33,6 +33,7 @@ pub mod linemap;
 pub mod log;
 pub mod model;
 pub mod reads;
+pub mod save;
 pub mod schema;
 pub mod store;
 pub mod text_buffer;
@@ -79,6 +80,7 @@ pub use model::{
     AgentInfo, Alternative, BlobId, Capture, Change, CommitId, Decision, Event, EventKind, Hunk,
     LineRange, RepoPath, ReviewStatus, SCHEMA_VERSION, Source,
 };
+pub use save::{FileStamp, SaveError, save_file};
 pub use store::{DATA_DIR, LoadWarning, Loaded, Store};
 pub use text_buffer::{Indent, LineChange, LineEnding, NotText, Pos, Selection, TextBuffer};
 pub use watch::{Refresh, RepoWatcher};

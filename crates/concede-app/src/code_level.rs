@@ -13,9 +13,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Instant, SystemTime};
+use std::time::Instant;
 
-use concede_core::{BranchDiffs, CodeMap, DiffHunk, RepoPath, TextBuffer};
+use concede_core::{BranchDiffs, CodeMap, DiffHunk, FileStamp, RepoPath, TextBuffer};
 use gpui::{
     AnyElement, Context, ListHorizontalSizingBehavior, div, point, prelude::*, px, rgb,
     uniform_list,
@@ -103,14 +103,37 @@ pub(crate) struct CodeView {
     /// Each line's diff mark (index = 0-based line), for the editing view, which draws no
     /// ghost rows. Shown while the buffer is unmodified; marks that follow typing are 7c.
     pub(crate) line_marks: Vec<RowChange>,
+    /// A save is being written.
+    pub(crate) saving: bool,
+    /// How the last save went, for the footer.
+    pub(crate) save_note: Option<SaveNote>,
 }
 
-/// A file's size and modified time.
-pub(crate) type FileStamp = (u64, SystemTime);
+/// How the last save went.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum SaveNote {
+    Saving,
+    /// Written, at this time of day.
+    Saved(String),
+    /// The file changed on disk since it was read: not written.
+    Refused,
+    Failed(String),
+}
 
-fn file_stamp(path: &Path) -> Option<FileStamp> {
-    let meta = std::fs::metadata(path).ok()?;
-    Some((meta.len(), meta.modified().ok()?))
+impl SaveNote {
+    /// The footer's words, if any: "saved" only while there's nothing new to save.
+    pub(crate) fn text(&self, modified: bool) -> Option<String> {
+        match self {
+            SaveNote::Saving => Some("saving…".to_owned()),
+            SaveNote::Saved(_) if modified => None,
+            SaveNote::Saved(at) => Some(format!("saved {at}")),
+            SaveNote::Refused => Some(
+                "not saved: the file changed on disk since you started · ctrl-s again overwrites it"
+                    .to_owned(),
+            ),
+            SaveNote::Failed(error) => Some(format!("couldn't save: {error}")),
+        }
+    }
 }
 
 /// What a fresh read of the file on screen does to the view.
@@ -303,10 +326,12 @@ fn load_code(root: &Path, request: CodeRequest) -> CodeView {
         editing: false,
         marked: None,
         line_marks: Vec::new(),
+        saving: false,
+        save_note: None,
     };
     let file = root.join(request.path.as_str());
     // The stamp first: an edit landing during the read then shows as a change on disk.
-    view.stamp = file_stamp(&file);
+    view.stamp = FileStamp::of(&file);
     let content = match std::fs::read(&file) {
         Ok(bytes) => match String::from_utf8(bytes) {
             Ok(content) => content,
@@ -636,6 +661,31 @@ impl ConcedeRoot {
                 return;
             }
         }
+        let mut view = view;
+        if let Some(old) = self.ws.code_view.as_mut().filter(|o| o.path == view.path) {
+            // A re-read of the same file (after a save, or someone else's edit): keep the
+            // caret, and the undo history too when the text is what we hold.
+            if let (Some(held), Some(fresh)) = (old.buffer.take(), view.buffer.as_mut()) {
+                if held.to_bytes() == fresh.to_bytes() {
+                    *fresh = held;
+                } else {
+                    let s = held.selection();
+                    fresh.set_selection(concede_core::Selection {
+                        anchor: fresh.clip(s.anchor),
+                        head: fresh.clip(s.head),
+                    });
+                }
+            }
+            view.saving = old.saving;
+            view.save_note = old.save_note.take();
+            if old.editing {
+                // The editing view's rows are the buffer's lines: the scroll stays.
+                view.editing = true;
+                self.ws.code_view = Some(view);
+                self.primed = false;
+                return;
+            }
+        }
         let handle = &self.ws.code_view_scroll;
         let offset = handle.offset();
         let old = self.ws.code_view.as_ref().filter(|_| keep_place);
@@ -865,7 +915,10 @@ impl ConcedeRoot {
             0 => String::new(),
             n => format!(" · {n} line{} uncommitted", if n == 1 { "" } else { "s" }),
         };
+        let modified = view.buffer.as_ref().is_some_and(TextBuffer::is_modified);
+        let note = view.save_note.as_ref().and_then(|n| n.text(modified));
         let change_note = match changes {
+            _ if note.is_some() => note.unwrap_or_default(),
             _ if view.disk_changed => {
                 "the file changed on disk since you started editing".to_owned()
             }
@@ -930,9 +983,14 @@ mod tests {
 
     #[test]
     fn a_reload_never_replaces_unsaved_changes() {
-        let t = SystemTime::UNIX_EPOCH;
-        let later = t + std::time::Duration::from_secs(5);
-        let read = Some((10, t));
+        let t = std::time::SystemTime::UNIX_EPOCH;
+        let stamp = |len, secs| {
+            Some(FileStamp {
+                len,
+                modified: t + std::time::Duration::from_secs(secs),
+            })
+        };
+        let read = stamp(10, 0);
         // Nothing unsaved, or another file: the fresh read replaces the view.
         assert_eq!(reload("A.cs", false, read, "A.cs", read), Reload::Replace);
         assert_eq!(reload("A.cs", true, read, "B.cs", read), Reload::Replace);
@@ -944,7 +1002,7 @@ mod tests {
             }
         );
         assert_eq!(
-            reload("A.cs", true, read, "A.cs", Some((12, later))),
+            reload("A.cs", true, read, "A.cs", stamp(12, 5)),
             Reload::KeepEdits { disk_changed: true }
         );
         assert_eq!(

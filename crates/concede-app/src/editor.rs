@@ -22,7 +22,7 @@ use gpui::{
     ScrollStrategy, UTF16Selection, Window, div, point, prelude::*, px, rgb, size,
 };
 
-use crate::code_level::{CODE_ROW, RowChange};
+use crate::code_level::{CODE_ROW, RowChange, SaveNote};
 use crate::{CODE_HIGHLIGHT, ConcedeRoot, FAINT, TEXT};
 
 /// Columns per tab stop.
@@ -276,6 +276,80 @@ impl ConcedeRoot {
         }
         self.caret_follow();
         cx.notify();
+    }
+
+    /// `ctrl-s`: write the file, in the background (`concede_core::save_file`: a temporary
+    /// file renamed over the original). Refused when the file changed on disk since it was
+    /// read; after that refusal, `ctrl-s` again overwrites. Nothing is written when there
+    /// are no changes, so the file stays byte-identical.
+    pub(crate) fn save_edits(&mut self, cx: &mut Context<Self>) {
+        if self.viewing_run() {
+            return;
+        }
+        let file = |path: &str| self.ws.root.join(path);
+        let Some(view) = self.ws.code_view.as_ref() else {
+            return;
+        };
+        let file = file(view.path.as_str());
+        let Some(view) = self.ws.code_view.as_mut() else {
+            return;
+        };
+        let Some(buffer) = view.buffer.as_mut().filter(|b| b.is_modified()) else {
+            return;
+        };
+        if view.saving {
+            return;
+        }
+        let point = buffer.save_point();
+        let bytes = buffer.to_bytes();
+        // Overwrite a file changed on disk only on the ctrl-s right after the refusal said
+        // so; the footer's "changed on disk" alone doesn't count as seen.
+        let force = view.save_note == Some(SaveNote::Refused);
+        let expected = view.stamp;
+        let path = view.path.clone();
+        view.saving = true;
+        view.save_note = Some(SaveNote::Saving);
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { concede_core::save_file(&file, &bytes, expected, force) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.finish_save(&path, point, result);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// A save came back: mark the buffer saved at the point that was written, or say why
+    /// not.
+    fn finish_save(
+        &mut self,
+        path: &str,
+        point: u64,
+        result: Result<concede_core::FileStamp, concede_core::SaveError>,
+    ) {
+        let Some(view) = self.ws.code_view.as_mut().filter(|v| v.path == path) else {
+            return;
+        };
+        view.saving = false;
+        view.save_note = Some(match result {
+            Ok(stamp) => {
+                if let Some(buffer) = view.buffer.as_mut() {
+                    buffer.mark_saved_at(point);
+                }
+                view.stamp = Some(stamp);
+                view.disk_changed = false;
+                SaveNote::Saved(chrono::Local::now().format("%H:%M:%S").to_string())
+            }
+            Err(concede_core::SaveError::Changed) => {
+                view.disk_changed = true;
+                SaveNote::Refused
+            }
+            Err(error) => SaveNote::Failed(error.to_string()),
+        });
     }
 
     /// Type `text` at the caret, replacing the selection (the input handler's path, and the
