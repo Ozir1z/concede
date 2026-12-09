@@ -3,7 +3,9 @@
 //! [`Seen`] collects the files a task opened, searched or edited: from a run's stream, or
 //! from the reads the capture hook recorded for its sessions. [`blind_spots`] sets that
 //! against the code map: the types that use a changed type (one step, like the story lens)
-//! and that the task never opened are blind spots. That's a fact from the dependency graph
+//! and that the task never opened are blind spots. A type counts as changed when existing
+//! lines of it were modified or removed ([`modified_ranges`]): code that already exists
+//! can't use members that were only added, so pure additions affect nobody. That's a fact from the dependency graph
 //! and the read log, not a model's guess. Reads are a lower bound (a shell `cat` leaves no
 //! read), so a blind spot means "no recorded read".
 
@@ -43,6 +45,8 @@ impl FileSeen {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Seen {
     pub files: BTreeMap<String, FileSeen>,
+    /// Where it modified or removed existing lines, per file (current line numbers).
+    pub modified: BTreeMap<String, Vec<LineRange>>,
 }
 
 impl Seen {
@@ -82,6 +86,18 @@ impl Seen {
         }
     }
 
+    /// Record where the task modified or removed existing lines of `path` (see
+    /// [`modified_ranges`]); the file counts as edited.
+    pub fn add_modified(&mut self, path: &str, ranges: Vec<LineRange>) {
+        self.entry(path).edited = true;
+        if !ranges.is_empty() {
+            self.modified
+                .entry(path.to_owned())
+                .or_default()
+                .extend(ranges);
+        }
+    }
+
     pub fn get(&self, path: &str) -> Option<&FileSeen> {
         self.files.get(path)
     }
@@ -116,8 +132,27 @@ pub struct BlindSpot {
     pub searched: bool,
 }
 
-/// The types in `map` that use a type declared in an edited file, minus those the task
-/// saw (any of their declaration) and those in edited files. Sorted by id.
+/// The lines of the current file where `hunks` modified or removed existing lines. Pure
+/// insertions are left out; a deletion marks the lines on both sides of where it was.
+pub fn modified_ranges(hunks: &[crate::change_store::DiffHunk]) -> Vec<LineRange> {
+    hunks
+        .iter()
+        .map(|d| d.hunk)
+        .filter(|h| h.old_lines > 0)
+        .filter_map(|h| {
+            if h.new_lines > 0 {
+                LineRange::new(h.new_start, h.new_start + h.new_lines - 1).ok()
+            } else {
+                let at = h.new_start.max(1);
+                LineRange::new(at, at + 1).ok()
+            }
+        })
+        .collect()
+}
+
+/// The types in `map` that use a changed type (one whose declaration overlaps lines the
+/// task modified or removed), minus those the task saw (any of their declaration) and
+/// those in edited files. Sorted by id.
 pub fn blind_spots(map: &CodeMap, seen: &Seen) -> Vec<BlindSpot> {
     let types: BTreeMap<&str, &MapNode> = map
         .nodes()
@@ -129,9 +164,16 @@ pub fn blind_spots(map: &CodeMap, seen: &Seen) -> Vec<BlindSpot> {
             .iter()
             .any(|at| seen.get(at.path.as_str()).is_some_and(|f| f.edited))
     };
+    let modified = |node: &MapNode| {
+        node.locations.iter().any(|at| {
+            seen.modified
+                .get(at.path.as_str())
+                .is_some_and(|ranges| ranges.iter().any(|r| r.overlaps(at.lines)))
+        })
+    };
     let changed: BTreeSet<&str> = types
         .iter()
-        .filter(|(_, n)| edited(n))
+        .filter(|(_, n)| modified(n))
         .map(|(id, _)| *id)
         .collect();
     let mut spots: BTreeMap<&str, BlindSpot> = BTreeMap::new();
@@ -139,7 +181,7 @@ pub fn blind_spots(map: &CodeMap, seen: &Seen) -> Vec<BlindSpot> {
         let Some(user) = types.get(edge.from.as_str()) else {
             continue;
         };
-        if changed.contains(edge.from.as_str()) || seen.saw_node(user) {
+        if changed.contains(edge.from.as_str()) || edited(user) || seen.saw_node(user) {
             continue;
         }
         let spot = spots
@@ -203,7 +245,7 @@ mod tests {
             read("src/Endpoint.cs", ReadKind::Searched, None),
         ];
         let mut seen = Seen::from_reads(&reads);
-        seen.add_edited(["src/Item.cs"]);
+        seen.add_modified("src/Item.cs", vec![LineRange::new(1, 1).unwrap()]);
         let spots = blind_spots(&map, &seen);
         assert_eq!(spots.len(), 1, "{spots:?}");
         assert_eq!(spots[0].id, "Shop.Endpoint");
@@ -216,7 +258,7 @@ mod tests {
     fn a_partial_read_counts_only_where_it_overlaps() {
         let map = map();
         let mut seen = Seen::from_reads(&[read("src/Endpoint.cs", ReadKind::Opened, Some([1, 1]))]);
-        seen.add_edited(["src/Item.cs"]);
+        seen.add_modified("src/Item.cs", vec![LineRange::new(1, 1).unwrap()]);
         let ids: Vec<String> = blind_spots(&map, &seen).into_iter().map(|s| s.id).collect();
         assert_eq!(
             ids,
@@ -226,7 +268,7 @@ mod tests {
         let seen = {
             let mut s =
                 Seen::from_reads(&[read("src/Endpoint.cs", ReadKind::Opened, Some([2, 3]))]);
-            s.add_edited(["src/Item.cs"]);
+            s.add_modified("src/Item.cs", vec![LineRange::new(1, 1).unwrap()]);
             s
         };
         let ids: Vec<String> = blind_spots(&map, &seen).into_iter().map(|s| s.id).collect();
@@ -236,5 +278,32 @@ mod tests {
     #[test]
     fn nothing_changed_means_no_blind_spots() {
         assert!(blind_spots(&map(), &Seen::default()).is_empty());
+        // Only added lines: existing users can't depend on them.
+        let mut seen = Seen::default();
+        seen.add_modified("src/Item.cs", Vec::new());
+        assert!(blind_spots(&map(), &seen).is_empty());
+    }
+
+    #[test]
+    fn insertions_are_not_modifications() {
+        use crate::change_store::DiffHunk;
+        use crate::model::Hunk;
+        let hunk = |old_start, old_lines, new_start, new_lines| DiffHunk {
+            hunk: Hunk {
+                old_start,
+                old_lines,
+                new_start,
+                new_lines,
+            },
+            removed: Vec::new(),
+        };
+        let ranges = modified_ranges(&[hunk(3, 0, 4, 2), hunk(10, 2, 12, 1), hunk(20, 1, 20, 0)]);
+        assert_eq!(
+            ranges,
+            [
+                LineRange::new(12, 12).unwrap(),
+                LineRange::new(20, 21).unwrap()
+            ]
+        );
     }
 }

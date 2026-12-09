@@ -36,6 +36,8 @@ pub struct Refresh {
     pub map: bool,
     /// The decision log: a decision, capture or event record was written.
     pub inbox: bool,
+    /// What agents read (`.concede/reads/`, ADR 0024).
+    pub reads: bool,
 }
 
 impl Refresh {
@@ -44,10 +46,11 @@ impl Refresh {
         changes: true,
         map: true,
         inbox: true,
+        reads: true,
     };
 
     pub fn is_empty(&self) -> bool {
-        !(self.changes || self.map || self.inbox)
+        !(self.changes || self.map || self.inbox || self.reads)
     }
 
     /// Both refreshes at once.
@@ -55,6 +58,7 @@ impl Refresh {
         self.changes |= other.changes;
         self.map |= other.map;
         self.inbox |= other.inbox;
+        self.reads |= other.reads;
     }
 }
 
@@ -126,6 +130,10 @@ pub fn classify(relative: &Path, touch: Touch) -> Class {
         }
         [DATA_DIR, "decisions" | "captures" | "events", ..] => Class::Refresh(Refresh {
             inbox: true,
+            ..Refresh::default()
+        }),
+        [DATA_DIR, crate::reads::READS_DIR, ..] => Class::Refresh(Refresh {
+            reads: true,
             ..Refresh::default()
         }),
         [DATA_DIR, ..] => Class::Skip,
@@ -446,6 +454,14 @@ mod tests {
             Class::Skip
         );
         assert_eq!(
+            classify(p(".concede/reads/s1.jsonl"), Touch::Modified),
+            Class::Refresh(Refresh {
+                reads: true,
+                ..Refresh::default()
+            }),
+            "new reads redraw the blind spots"
+        );
+        assert_eq!(
             classify(p(".concede/worktrees/r1/src/Order.cs"), Touch::Structural),
             Class::Skip
         );
@@ -487,6 +503,7 @@ mod tests {
                 changes: true,
                 map: true,
                 inbox: false,
+                reads: false,
             }
         );
 
