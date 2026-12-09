@@ -190,6 +190,21 @@ impl Log {
         self.captures.values()
     }
 
+    /// The agent sessions whose captures changed any of `files`, oldest first: whose
+    /// reads to show next to those changes (ADR 0024).
+    pub fn sessions_touching(&self, files: &[&str]) -> Vec<String> {
+        let mut sessions: Vec<String> = Vec::new();
+        for capture in self.captures() {
+            let Some(session) = capture.agent.session.as_ref() else {
+                continue;
+            };
+            if files.contains(&capture.change.path.as_str()) && !sessions.contains(session) {
+                sessions.push(session.clone());
+            }
+        }
+        sessions
+    }
+
     /// All events, oldest first.
     pub fn events(&self) -> &[Event] {
         &self.events
@@ -427,6 +442,23 @@ mod tests {
 
     fn commit(c: char) -> CommitId {
         CommitId::new(c.to_string().repeat(40)).unwrap()
+    }
+
+    #[test]
+    fn sessions_touching_files_come_from_captures() {
+        let log = Log::new(
+            vec![],
+            vec![],
+            vec![
+                capture(Some("s1"), "src/a.cs", &[(1, 1)]),
+                capture(Some("s2"), "src/b.cs", &[(1, 1)]),
+                capture(Some("s1"), "src/b.cs", &[(2, 1)]),
+                capture(None, "src/a.cs", &[(3, 1)]),
+            ],
+        );
+        assert_eq!(log.sessions_touching(&["src/a.cs"]), ["s1"]);
+        assert_eq!(log.sessions_touching(&["src/b.cs"]).len(), 2);
+        assert!(log.sessions_touching(&["src/c.cs"]).is_empty());
     }
 
     #[test]

@@ -14,6 +14,7 @@
 
 pub mod agent_run;
 pub mod agent_team;
+pub mod blind_spots;
 pub mod change_set;
 pub mod change_store;
 pub mod code_map;
