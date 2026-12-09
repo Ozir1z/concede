@@ -1,6 +1,6 @@
 # Plan: close the loop (ADR 0029)
 
-Status: **accepted 2026-12-08.** Steps 1 and 2 done. From the review published at
+Status: **accepted 2026-12-08.** Steps 1–3 done. From the review published at
 https://claude.ai/artifact/1QANaJpLaqAtbJYgiQypet (private to the owner).
 
 Each step: show its detailed plan, wait for the user's OK, small commits with tests, then
@@ -30,13 +30,17 @@ Six commits, each with tests (`debae6f`..`f4e113e`):
   reviews and reads the log in the background, also at startup. **Needs a hands-on check:**
   approve/reject in the Stories view (`v`), and the startup "Reading the decision log…".
 
-## 3. Run lifecycle into core
+## 3. Run lifecycle into core ✅ (2026-12-09)
 
-`concede_core::run_session::RunSession` over `AgentRunner` + `ChangeStore`: worktree, header,
-follow the stream, commit, committed marker, cleanup. The CLI prints; the app (step 5) starts
-one. Tested with recorded streams. Also: delete `layout.rs` except `redundant_edges`, split
-`agent_run.rs` (stream model / run storage and tail / run-on-git), take `&impl ChangeStore`
-instead of `GitCli::open`. Behaviour unchanged.
+Three commits (`bd7ccf7`, `758133f`, `1c8d9da`), behaviour unchanged:
+
+- `layout.rs` deleted (~900 lines); `redundant_edges` moved to `components`.
+- `agent_run` split into `stream` (pure), `files` (disk + git), `process` (runners),
+  `session`, `tests`.
+- `RunSession` (`new` / `begin` / `follow` / `finish` → `RunOutcome`), `follow_run`,
+  `prune_runs`; the CLI only parses and prints.
+- Not done, on purpose: the worktree side still opens `GitCli` directly (a `ChangeStore` for
+  the root can't open another worktree; worth a trait method only with a second backend).
 
 ## 4. Live presence for the checkout
 
