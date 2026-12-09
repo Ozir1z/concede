@@ -666,6 +666,9 @@ impl ConcedeRoot {
                         this.apply_team_snapshot(cx);
                         this.follow_live_run(cx);
                         this.open_started_run(cx);
+                        if this.ws.run.is_some() {
+                            this.update_sight();
+                        }
                         cx.notify();
                     } else if this.team.shown {
                         // Ages ("12s ago") and the live dot change without new events.
@@ -776,6 +779,24 @@ impl ConcedeRoot {
                     })
             }))
             .child(self.view_run_button(cx))
+            // On the run's own workspace: what it read and what it missed (ADR 0024).
+            .children(
+                self.ws
+                    .sight
+                    .as_ref()
+                    .filter(|_| self.ws.run.is_some())
+                    .map(|sight| {
+                        let color = if sight.blind.is_empty() {
+                            crate::sight::READ_COLOR
+                        } else {
+                            crate::sight::BLIND_COLOR
+                        };
+                        div()
+                            .text_xs()
+                            .text_color(rgb(color))
+                            .child(sight.summary())
+                    }),
+            )
             .children(self.team.notice.clone().map(|n| {
                 let color = if n.problem { FAILED } else { MUTED };
                 div().text_xs().text_color(rgb(color)).child(n.text)

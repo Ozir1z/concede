@@ -32,6 +32,7 @@ mod live;
 mod map_view;
 mod open_editor;
 mod run_view;
+mod sight;
 mod snapshot;
 mod team_view;
 mod tree_panel;
@@ -1171,6 +1172,9 @@ impl ConcedeRoot {
         }
         loaded.tree_marks = tree_panel::tree_marks(&loaded.tree, &heat);
         loaded.heat = Some(heat);
+        // What the agent saw against the new changes; the checkout's reads are read again.
+        self.update_sight();
+        self.ws.reads_due = true;
         self.primed = false;
         // The list may have changed length under the selection.
         let count = self.visible_files().len();

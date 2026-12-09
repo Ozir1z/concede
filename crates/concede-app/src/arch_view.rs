@@ -993,8 +993,15 @@ impl ConcedeRoot {
             .run()
             .map(|run| crate::team_view::touches(run, arch, self.team.focus()))
             .unwrap_or_default();
+        // What the agent saw: blue where it read, red where the change reaches code it
+        // never opened (ADR 0024). Always shown, like undeclared dependencies.
+        let sight = self.ws.sight.as_ref();
         let boxes = arch.order.iter().enumerate().filter_map(|(pos, &index)| {
             let placed = rects[index]?;
+            let blind = sight
+                .and_then(|s| s.box_blind.get(index).copied())
+                .unwrap_or(0);
+            let read = sight.is_some_and(|s| s.box_read.get(index).copied().unwrap_or(false));
             let is_selected = selected == Some(index);
             let relation = relations[index].tag();
             let touched = lens.as_ref().map_or(0, |l| l.touched[index]);
@@ -1090,6 +1097,20 @@ impl ConcedeRoot {
                         .child(arch.labels[index].clone()),
                 )
                 .when(undeclared[index] > 0, |d| d.child(undeclared_dot()))
+                .when(read && blind == 0, |d| d.child(read_ring()))
+                .when(blind > 0, |d| {
+                    d.child(
+                        div()
+                            .flex_none()
+                            .px_1()
+                            .rounded_sm()
+                            .border_1()
+                            .border_color(rgb(crate::sight::BLIND_COLOR))
+                            .text_xs()
+                            .text_color(rgb(crate::sight::BLIND_COLOR))
+                            .child(format!("{blind} unread")),
+                    )
+                })
                 .children(
                     team_touches
                         .get(index)
@@ -1429,15 +1450,71 @@ impl ConcedeRoot {
             .heat()
             .filter(|h| h.total_lines > 0)
             .map(|h| change_line(h, self.ws.change_layer, cx));
+        let sight_line = self.ws.sight.as_ref().map(sight_line);
         div()
             .flex()
             .flex_col()
             .border_t_1()
             .border_color(rgb(DIVIDER))
             .children(change_line)
+            .children(sight_line)
             .child(row)
             .into_any_element()
     }
+}
+
+/// The Level 1 bar's line on what the agent saw: files it read (blue), and the affected
+/// types it never opened (red). "No recorded read": a shell command leaves none.
+fn sight_line(sight: &crate::sight::Sight) -> AnyElement {
+    let plural = |n: usize| if n == 1 { "" } else { "s" };
+    let read = sight.read_files();
+    let blind = sight.blind.len();
+    let mut line = div()
+        .flex()
+        .items_center()
+        .gap_2()
+        .px_4()
+        .pt_1()
+        .text_sm()
+        .child(read_ring())
+        .child(
+            div()
+                .text_color(rgb(crate::sight::READ_COLOR))
+                .child(format!(
+                    "the agent read {read} file{} it didn't change",
+                    plural(read)
+                )),
+        );
+    line = if blind == 0 {
+        line.child(
+            div()
+                .text_color(rgb(MUTED))
+                .child("· it opened everything the change affects"),
+        )
+    } else {
+        let names: Vec<&str> = sight
+            .blind
+            .iter()
+            .take(3)
+            .map(|b| b.name.as_str())
+            .collect();
+        let more = blind.saturating_sub(names.len());
+        line.child(
+            div()
+                .text_color(rgb(crate::sight::BLIND_COLOR))
+                .child(format!(
+                    "· {blind} affected type{} with no recorded read: {}{}",
+                    plural(blind),
+                    names.join(", "),
+                    if more > 0 {
+                        format!(" +{more}")
+                    } else {
+                        String::new()
+                    }
+                )),
+        )
+    };
+    line.into_any_element()
 }
 
 /// The Level 1 bar's change line: the uncommitted work (loud dot), then the branch (quiet
@@ -1552,6 +1629,17 @@ fn lens_bar(arch: &ArchModel, lens: &Lens, story: &LensStory) -> AnyElement {
 }
 
 /// Marks a project with undeclared uses; the bottom bar and the details panel name it.
+/// A project where the agent read code without changing it: a quiet blue ring.
+fn read_ring() -> gpui::Div {
+    div()
+        .flex_none()
+        .w(px(8.0))
+        .h(px(8.0))
+        .rounded_full()
+        .border_1()
+        .border_color(rgb(crate::sight::READ_COLOR))
+}
+
 fn undeclared_dot() -> gpui::Div {
     div()
         .flex_none()

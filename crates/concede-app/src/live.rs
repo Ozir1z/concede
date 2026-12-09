@@ -73,6 +73,12 @@ impl ConcedeRoot {
                 ws.stale.merge(refresh);
             }
         }
+        if std::mem::take(&mut self.ws.stale.reads) {
+            self.ws.reads_due = true;
+        }
+        if std::mem::take(&mut self.ws.reads_due) {
+            self.start_reads_load(cx);
+        }
         let stale = self.ws.stale;
         if stale.is_empty() {
             return;

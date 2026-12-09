@@ -643,6 +643,11 @@ impl ConcedeRoot {
         let selected = painter.selected == path.as_slice();
         let active = is_within(painter.selected, &path);
         let color = kind_color(node.kind);
+        // What the agent saw (ADR 0024): red for affected code it never opened, blue for
+        // code it read without changing.
+        let sight = self.ws.sight.as_ref();
+        let blind = sight.and_then(|s| s.blind_spot(node)).is_some();
+        let read = !blind && sight.is_some_and(|s| s.read_only(node));
 
         let click_path = path.clone();
         let header = div()
@@ -678,6 +683,24 @@ impl ConcedeRoot {
                     .team
                     .agents_on(node.locations.iter().map(|l| l.path.as_str())),
             ))
+            .when(blind, |d| {
+                d.child(
+                    div()
+                        .flex_none()
+                        .text_xs()
+                        .text_color(rgb(crate::sight::BLIND_COLOR))
+                        .child("no recorded read"),
+                )
+            })
+            .when(read, |d| {
+                d.child(
+                    div()
+                        .flex_none()
+                        .text_xs()
+                        .text_color(rgb(crate::sight::READ_COLOR))
+                        .child("read"),
+                )
+            })
             .when(node.locations.len() > 1, |d| {
                 d.child(
                     div()
@@ -736,6 +759,10 @@ impl ConcedeRoot {
             .border_1()
             .border_color(rgb(if selected {
                 ACCENT
+            } else if blind {
+                crate::sight::BLIND_COLOR
+            } else if read {
+                crate::sight::READ_COLOR
             } else if active {
                 CARD_ACTIVE
             } else {
@@ -758,6 +785,14 @@ impl ConcedeRoot {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let click_path = path;
+        let sight = self.ws.sight.as_ref();
+        let border = if sight.and_then(|s| s.blind_spot(node)).is_some() {
+            crate::sight::BLIND_COLOR
+        } else if sight.is_some_and(|s| s.read_only(node)) {
+            crate::sight::READ_COLOR
+        } else {
+            DIVIDER
+        };
         div()
             .id(("map-node", painter.id()))
             .flex()
@@ -768,7 +803,7 @@ impl ConcedeRoot {
             .rounded_md()
             .bg(rgb(PANEL))
             .border_1()
-            .border_color(rgb(DIVIDER))
+            .border_color(rgb(border))
             .cursor_pointer()
             .hover(|s| s.bg(rgb(ROW_HOVER)))
             .on_click(

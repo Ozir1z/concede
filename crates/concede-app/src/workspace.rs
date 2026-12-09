@@ -142,6 +142,16 @@ pub(crate) struct Workspace {
     pub(crate) open_after_load: Option<concede_core::RepoPath>,
     /// Where to put it once the map is read (a run started from another workspace's node).
     pub(crate) place_after_load: Option<crate::live::MapPlace>,
+    /// What the task on screen saw and missed (`sight`), once worked out.
+    pub(crate) sight: Option<crate::sight::Sight>,
+    /// In the checkout: the reads of the sessions behind the changes (`None`: no agent
+    /// session touched them).
+    pub(crate) reads: Option<Vec<concede_core::reads::ReadRecord>>,
+    pub(crate) reads_loading: bool,
+    /// Read the reads again after the read under way (they changed meanwhile).
+    pub(crate) reads_again: bool,
+    /// The reads should be read again (new reads, or a new change set).
+    pub(crate) reads_due: bool,
     /// A run workspace's whole change set, kept so focusing an agent can narrow the heat
     /// and widen it again without reading git.
     pub(crate) changes_all: Option<concede_core::BranchChanges>,
@@ -241,6 +251,11 @@ impl Workspace {
             run: None,
             open_after_load: None,
             place_after_load: None,
+            sight: None,
+            reads: None,
+            reads_loading: false,
+            reads_again: false,
+            reads_due: false,
             changes_all: None,
             refreshed_at: None,
             watcher: None,

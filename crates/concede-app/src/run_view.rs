@@ -53,7 +53,7 @@ pub(crate) fn run_dir(run: &Run) -> Option<PathBuf> {
     run.cwd.as_deref().map(PathBuf::from).filter(|d| d.is_dir())
 }
 
-fn same_dir(a: &Path, b: &Path) -> bool {
+pub(crate) fn same_dir(a: &Path, b: &Path) -> bool {
     a == b
         || a.canonicalize()
             .ok()
