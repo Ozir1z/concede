@@ -1,7 +1,7 @@
 # Plan: close the loop (ADR 0029)
 
-Status: **accepted 2026-12-08.** Steps 1–3 and 7a done; 4, 5, 6 and 7b built, awaiting the
-user's checks. Next: 7c. From the review published at
+Status: **accepted 2026-12-08.** Steps 1–3 and 7a done; 4, 5, 6, 7b and 7c built, awaiting
+the user's checks. All steps of this plan are built. From the review published at
 https://claude.ai/artifact/1QANaJpLaqAtbJYgiQypet (private to the owner).
 
 Each step: show its detailed plan, wait for the user's OK, small commits with tests, then
@@ -191,10 +191,32 @@ Checked by Claude on eShopOnWeb (snapshots, `type:` and `wait:` keys):
 and dead keys (e.g. `´` then `e`), and save. Then judge how typing, selection and scrolling
 feel, and try closing with unsaved changes.
 
-### 7c. Editor follow-ups (next)
+### 7c. Editor follow-ups ✅ built 2026-12-09 (awaiting the user's check)
 
-Live diff marks that follow typing, C# colours (tree-sitter), find, duplicate / move line,
-toggle comment. Plan first.
+Five commits (`961dd39`, `b79aa13`, `43d701c`, `9f9b00e`, `4318644`), ADR 0034:
+
+1. **Core line diffs** (`line_diff`): `diff_lines` (git `-U0` numbering), `unapply`,
+   `live_marks`.
+2. **Marks follow typing:** the buffer is diffed in memory against the file at the base and
+   HEAD, off the UI thread. Removed lines get a red tick, and the footer counts the changes.
+3. **C# colours:** tree-sitter's highlight query, in both views, re-parsed in the
+   background; lines keep the colours of the same text until it's back.
+4. **Find:** `ctrl-f` bar; Enter/F3 next, shift-Enter/shift-F3 previous, wrapping round;
+   matches tinted; "3 of 17"; smart case; Esc keeps the match selected.
+5. **Line commands:** duplicate `ctrl-shift-d`, move `alt-up`/`alt-down`, toggle comment
+   `ctrl-/`, one undo step each.
+
+Checked by Claude on eShopOnWeb (snapshots):
+- Marks update in 0.1–0.2 ms on CatalogItem and about 22 ms on a 5,580-line file. After
+  `ctrl-s` they match `git diff -U0` exactly, removal tick included.
+- Colours on CatalogItem and the 5,580-line file; every frame while typing stays under 4 ms,
+  and the background parse takes about 60 ms (debug build).
+- Find: "price" finds 12 and "Price" 8; it steps both ways and wraps; Esc then typing
+  replaces the match.
+- Each line command undoes in one step back to an unmodified buffer.
+
+**Done when (the user):** type in a C# file and watch the marks and colours keep up; find
+something; duplicate, move and comment a few lines and undo them.
 
 ## Also from the review (fold in where it fits)
 

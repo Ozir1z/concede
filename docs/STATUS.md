@@ -43,7 +43,12 @@ disturb the agent. The single ordered list lives in `plans/close-the-loop.md`; i
    (GPUI input handler, so IME works), with selection, undo/redo, clipboard and indent. A
    safe save refuses a file changed on disk. Unsaved changes are kept per file, and closing
    asks first. Code mode is gone: `c` opens a decision's lines in the editor. Awaiting the
-   user's check (IME, dead keys, feel). Next: 7c, editor follow-ups.
+   user's check (IME, dead keys, feel).
+   ✅ 7c, editor follow-ups (2026-12-09, ADR 0034). The change marks follow typing (an
+   in-memory diff against the base and HEAD, in the background). C# gets colours from
+   tree-sitter, `ctrl-f` finds (F3 / shift-F3), and there are duplicate, move and
+   toggle-comment line commands. Awaiting the user's check. Every step of the close-the-loop
+   plan is now built.
 
 Frozen meanwhile: new agent-team features, Level 0 polish, docs and whiteboard.
 
@@ -318,8 +323,8 @@ you can get to work." Order:
   auto-detect an installed Claude Code, else one setup screen; keys in the OS credential
   store (ADR 0023 §7, designed into step D's agent interface).
 - **C.** A real editor at Level 4: selection, undo/redo, tree-sitter highlighting, save
-  (ADR 0026; typing, commands and safe save built 2026-12-09 in close-the-loop 7b;
-  highlighting, find and line commands are 7c).
+  (ADR 0026; typing, commands and safe save built 2026-12-09 in close-the-loop 7b; live
+  marks, C# highlighting, find and line commands in 7c, ADR 0034).
 - **B.** Context panel: the solution tree is there; the Changes list moves into it.
 
 Windows verified 2026-12-01: build, tests, clippy and fmt pass with VS 2026 + "Desktop

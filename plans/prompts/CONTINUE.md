@@ -5,7 +5,7 @@ After `git pull` on any machine, paste everything below the line into Claude Cod
 root. History: older prompts in this folder (the full pre-review handoff is
 `continue-2026-12-08-before-review.md`).
 
-*Last updated: 2026-12-09 (step 7b built).*
+*Last updated: 2026-12-09 (step 7c built).*
 
 ## Where we are
 
@@ -16,12 +16,13 @@ root. History: older prompts in this folder (the full pre-review handoff is
   for the checkout: watcher, live re-reads, pulse, `e` key; ADR 0030), 5 (an agent from a
   node: `i` prompt, `MapRun`, a fake agent that really edits; ADR 0031) and 6 (reads capture
   and blind spots: blue read, red "unread"; ADR 0032), 7a (Level 3 heat, a line-accurate
-  story lens that carries into Level 3; ADR 0033) and 7b (the Level 4 editor: typing,
+  story lens that carries into Level 3; ADR 0033), 7b (the Level 4 editor: typing,
   commands, safe save, unsaved changes per file, close prompt; code mode retired; ADR 0026
-  "Built") done 2026-12-08/09; details in the plan.
-  **Next: step 7c, editor follow-ups** (live diff marks while typing, C# colours via
-  tree-sitter, find, duplicate/move line, toggle comment). Write its plan and wait for the
-  user's OK. Steps 4 to 7b each end with the user's own check below.
+  "Built") and 7c (marks that follow typing, C# colours, find, line commands; ADR 0034)
+  done 2026-12-08/09; details in the plan.
+  **Next: every step of `plans/close-the-loop.md` is built.** Ask the user for their checks
+  below, then propose what comes after the plan (unfreeze, or a freeze/review ADR), as
+  discussed on 2026-12-09. Wait for the user's choice.
 - Waiting on the user:
   - a Windows check of run paths / `claude.cmd`;
   - a hands-on check of approve/reject in the Stories view and the startup inbox read;
@@ -35,6 +36,9 @@ root. History: older prompts in this folder (the full pre-review handoff is
   - **step 7b's check**: type at Level 4 with your own keyboard, including IME and dead keys
     (`´` then `e`), save, and judge how typing, selection and scrolling feel; close the
     window with unsaved changes once.
+  - **step 7c's check**: type in a C# file and watch the marks and colours keep up; `ctrl-f`
+    something; duplicate (`ctrl-shift-d`), move (`alt-up`/`alt-down`) and comment (`ctrl-/`)
+    a few lines and undo them.
 - User decisions 2026-12-08: keep the order; `notify` crate OK for file watching; add the `e`
   "open in your editor" key; agent team frozen; `d` stays (off by default); `t` marks only
   direct dependents as "may be affected".
@@ -46,7 +50,7 @@ root. History: older prompts in this folder (the full pre-review handoff is
   (`concede run`, ADR 0027) and runs as read-only workspaces with agent colours (ADR 0028);
   the Level 4 editor (ADR 0026).
 - `wip/editor-2b` (on origin too) is superseded by 7b and can be deleted when the user wants.
-- Tests ~360 green (296 core, 46 app), clippy and fmt clean.
+- Tests ~370 green (306 core, 48 app), clippy and fmt clean.
 - Across machines `main` has been force-pushed before; check `git log main..origin/main` and
   back before resetting.
 
@@ -161,13 +165,17 @@ earns its place by feeding that loop. Zoom levels are levels of thinking (0 Port
 ## The editor (built in 7b; ADR 0026)
 
 - `concede_core::text_buffer::TextBuffer` holds the text (byte-exact round trips, undo
-  grouping, `save_point`/`mark_saved_at`, `indent_lines`/`outdent_lines`);
+  grouping, `save_point`/`mark_saved_at`, `indent_lines`/`outdent_lines`, line commands,
+  `find_all` + `smart_case`); `line_diff` gives the live marks, `highlight` the colours;
   `concede_core::save_file` + `FileStamp` do the safe save.
-- App: `editor.rs` (typing, keys, mouse, commands, save, close prompt, the input handler),
+- App: `editor.rs` (typing, keys, mouse, commands, save, close prompt, the input handler,
+  background marks and colour jobs), `colors.rs` (palette, colours kept by line hash),
+  `find.rs` (the find bar),
   `code_level.rs` (`CodeView.buffer/editing/stamp/disk_changed/save_note`, `show_code`'s
   reload rules, `Unsaved` and `Workspace::put_aside_code_view`).
-- The editing view draws buffer lines only (no ghost rows); diff marks show only while the
-  buffer is unmodified (7c makes them follow typing). The geometry is monospace (cell width
+- The editing view draws buffer lines only (no ghost rows); its marks come from
+  `live_marks` against `CodeView.old_texts` (rebuilt from the hunks), so they follow typing.
+  The geometry is monospace (cell width
   measured once from `MONO_FONT`), and the code list's bounds come from a `canvas`
   (`EditGeom`).
 - Rules not to break: a re-read never replaces a modified buffer; a save never overwrites a
