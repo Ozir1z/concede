@@ -724,21 +724,25 @@ impl TextBuffer {
     /// how many leading bytes to remove and what to insert there. The selection's ends move
     /// with their line's text.
     fn edit_line_starts(&mut self, edit: impl Fn(&str) -> Option<(usize, String)>) {
+        self.edit_lines(|line| edit(line).map(|(remove, insert)| (0, remove, insert)));
+    }
+
+    /// Change each selected line in one place as one undo step: `edit` gives, for a line,
+    /// the byte column, how many bytes to remove there and what to insert. The selection's
+    /// ends move with their line's text.
+    fn edit_lines(&mut self, edit: impl Fn(&str) -> Option<(usize, usize, String)>) {
         let mut selection = self.selection;
         let mut first = true;
         for line in self.selected_lines() {
-            let Some((remove, insert)) = edit(&self.lines[line]) else {
+            let Some((col, remove, insert)) = edit(&self.lines[line]) else {
                 continue;
             };
-            let start = Pos::new(line, 0);
-            self.replace_raw(start, Pos::new(line, remove), &insert);
+            let start = Pos::new(line, col);
+            self.replace_raw(start, Pos::new(line, col + remove), &insert);
             for pos in [&mut selection.anchor, &mut selection.head] {
-                if pos.line == line {
-                    pos.col = pos.col.saturating_sub(remove) + insert.len();
+                if pos.line == line && pos.col >= col {
                     // A position inside the removed part ends up after the inserted text.
-                    if pos.col < insert.len() {
-                        pos.col = insert.len();
-                    }
+                    pos.col = col + insert.len() + (pos.col - col).saturating_sub(remove);
                 }
             }
             self.record(start, insert, selection, None, !first);
@@ -773,6 +777,86 @@ impl TextBuffer {
             };
             (remove > 0).then(|| (remove, String::new()))
         });
+    }
+
+    /// Duplicate the selected lines below themselves; the selection moves onto the copy.
+    pub fn duplicate_lines(&mut self) {
+        let lines = self.selected_lines();
+        let (first, last) = (*lines.start(), *lines.end());
+        let nl = self.ending.as_str();
+        let text = format!("{nl}{}", self.lines[first..=last].join(nl));
+        let at = Pos::new(last, self.lines[last].len());
+        self.replace_raw(at, at, &text);
+        let after = self.selection_moved(last - first + 1, true);
+        self.record(at, text, after, None, false);
+    }
+
+    /// Move the selected lines one line up (`up`) or down, past their neighbour. Nothing
+    /// happens at the start or end of the file.
+    pub fn move_lines(&mut self, up: bool) {
+        let lines = self.selected_lines();
+        let (first, last) = (*lines.start(), *lines.end());
+        if (up && first == 0) || (!up && last + 1 >= self.lines.len()) {
+            return;
+        }
+        let nl = self.ending.as_str();
+        let block = self.lines[first..=last].join(nl);
+        let (from, to, text) = if up {
+            let above = &self.lines[first - 1];
+            (first - 1, last, format!("{block}{nl}{above}"))
+        } else {
+            let below = &self.lines[last + 1];
+            (first, last + 1, format!("{below}{nl}{block}"))
+        };
+        let start = Pos::new(from, 0);
+        let end = Pos::new(to, self.lines[to].len());
+        let after = self.selection_moved(1, !up);
+        self.replace_raw(start, end, &text);
+        self.record(start, text, after, None, false);
+    }
+
+    /// The selection moved `lines` lines down (`down`) or up.
+    fn selection_moved(&self, lines: usize, down: bool) -> Selection {
+        let shift = |p: Pos| Pos::new(if down { p.line + lines } else { p.line - lines }, p.col);
+        Selection {
+            anchor: shift(self.selection.anchor),
+            head: shift(self.selection.head),
+        }
+    }
+
+    /// Comment the selected lines out with `prefix` (`//`, `#`) followed by a space, at the
+    /// smallest indent among them; when every non-blank one is already commented, take the
+    /// comments away instead. Blank lines are left alone. One undo step.
+    pub fn toggle_comment(&mut self, prefix: &str) {
+        let lines = self.selected_lines();
+        let content: Vec<(usize, &str)> = lines
+            .map(|i| {
+                let line = self.lines[i].as_str();
+                let indent = line.len() - line.trim_start().len();
+                (indent, &line[indent..])
+            })
+            .filter(|(_, rest)| !rest.is_empty())
+            .collect();
+        if content.is_empty() {
+            return;
+        }
+        let commented = content.iter().all(|(_, rest)| rest.starts_with(prefix));
+        let column = content.iter().map(|(indent, _)| *indent).min().unwrap_or(0);
+        let prefix = prefix.to_owned();
+        if commented {
+            self.edit_lines(|line| {
+                let indent = line.len() - line.trim_start().len();
+                let rest = &line[indent..];
+                let after = &rest[prefix.len().min(rest.len())..];
+                let space = usize::from(after.starts_with(' '));
+                rest.starts_with(&prefix)
+                    .then(|| (indent, prefix.len() + space, String::new()))
+            });
+        } else {
+            self.edit_lines(|line| {
+                (!line.trim().is_empty()).then(|| (column, 0, format!("{prefix} ")))
+            });
+        }
     }
 
     /// Backspace: the selection, else one char; in leading spaces, back to the previous
@@ -1146,6 +1230,18 @@ fn first_non_blank(text: &str) -> usize {
 }
 
 /// The first match of `query` in `text` at or after byte `from`.
+/// The line comment for a file, by its extension: `//` for C-like languages, `#` for
+/// scripts and config. `None` when unknown.
+pub fn line_comment_for(path: &std::path::Path) -> Option<&'static str> {
+    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+    Some(match ext.as_str() {
+        "cs" | "js" | "jsx" | "ts" | "tsx" | "mjs" | "rs" | "java" | "kt" | "go" | "c" | "h"
+        | "cpp" | "hpp" | "swift" | "scss" | "fs" => "//",
+        "sh" | "bash" | "ps1" | "psm1" | "py" | "rb" | "yml" | "yaml" | "toml" | "r" => "#",
+        _ => return None,
+    })
+}
+
 /// Smart case for find: the case only matters when the query has a capital letter.
 pub fn smart_case(query: &str) -> bool {
     query.chars().any(char::is_uppercase)
@@ -1198,6 +1294,13 @@ mod tests {
 
     fn buf(text: &str) -> TextBuffer {
         TextBuffer::new(text)
+    }
+
+    impl TextBuffer {
+        /// The whole text, for assertions.
+        fn text(&self) -> String {
+            String::from_utf8(self.to_bytes()).unwrap()
+        }
     }
 
     fn text(b: &TextBuffer) -> String {
@@ -1527,6 +1630,69 @@ mod tests {
         let r = b.revision();
         b.undo();
         assert!(b.revision() > r);
+    }
+
+    #[test]
+    fn duplicate_and_move_lines_are_one_step_each() {
+        let mut b = buf("a\nb\nc\nd");
+        b.set_selection(Selection {
+            anchor: Pos::new(1, 0),
+            head: Pos::new(2, 1),
+        });
+        b.duplicate_lines();
+        assert_eq!(b.text(), "a\nb\nc\nb\nc\nd");
+        assert_eq!(b.selection().range(), (Pos::new(3, 0), Pos::new(4, 1)));
+        assert!(b.undo());
+        assert_eq!(b.text(), "a\nb\nc\nd");
+        assert_eq!(b.selection().range(), (Pos::new(1, 0), Pos::new(2, 1)));
+
+        b.move_lines(true);
+        assert_eq!(b.text(), "b\nc\na\nd");
+        assert_eq!(b.selection().range(), (Pos::new(0, 0), Pos::new(1, 1)));
+        // At the top nothing moves and no step is recorded.
+        b.move_lines(true);
+        assert_eq!(b.text(), "b\nc\na\nd");
+        b.move_lines(false);
+        b.move_lines(false);
+        assert_eq!(b.text(), "a\nd\nb\nc");
+        assert_eq!(b.selection().range(), (Pos::new(2, 0), Pos::new(3, 1)));
+        b.move_lines(false);
+        assert!(b.undo());
+        assert!(b.undo());
+        assert!(b.undo());
+        assert_eq!(b.text(), "a\nb\nc\nd");
+        assert!(!b.undo());
+
+        // Line endings are the file's.
+        let mut b = buf("x\r\ny");
+        b.duplicate_lines();
+        assert_eq!(b.text(), "x\r\nx\r\ny");
+    }
+
+    #[test]
+    fn toggle_comment_adds_and_removes_at_the_smallest_indent() {
+        let mut b = buf("    if (a)\n\n        run();\n    // done");
+        b.set_selection(Selection {
+            anchor: Pos::new(0, 6),
+            head: Pos::new(2, 4),
+        });
+        b.toggle_comment("//");
+        assert_eq!(b.text(), "    // if (a)\n\n    //     run();\n    // done");
+        // The selection's ends moved with their text.
+        assert_eq!(b.selection().range(), (Pos::new(0, 9), Pos::new(2, 7)));
+        b.toggle_comment("//");
+        assert_eq!(b.text(), "    if (a)\n\n        run();\n    // done");
+        assert!(b.undo());
+        assert!(b.undo());
+        assert_eq!(b.text(), "    if (a)\n\n        run();\n    // done");
+        assert!(!b.undo());
+        // A comment without the space comes off too.
+        let mut b = buf("#x");
+        b.toggle_comment("#");
+        assert_eq!(b.text(), "x");
+        assert_eq!(line_comment_for(std::path::Path::new("A.CS")), Some("//"));
+        assert_eq!(line_comment_for(std::path::Path::new("run.ps1")), Some("#"));
+        assert_eq!(line_comment_for(std::path::Path::new("notes.md")), None);
     }
 
     #[test]

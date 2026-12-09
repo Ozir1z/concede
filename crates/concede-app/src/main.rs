@@ -98,7 +98,11 @@ actions!(
         EditSave,
         Find,
         FindNext,
-        FindPrev
+        FindPrev,
+        DuplicateLine,
+        MoveLineUp,
+        MoveLineDown,
+        ToggleComment
     ]
 );
 
@@ -275,6 +279,13 @@ fn key_bindings(config: &KeyConfig) -> Vec<KeyBinding> {
         KeyBinding::new("shift-f3", FindPrev, EDITING),
         KeyBinding::new("cmd-g", FindNext, EDITING),
         KeyBinding::new("cmd-shift-g", FindPrev, EDITING),
+        // Line commands, one undo step each.
+        KeyBinding::new("ctrl-shift-d", DuplicateLine, EDITING),
+        KeyBinding::new("cmd-shift-d", DuplicateLine, EDITING),
+        KeyBinding::new("alt-up", MoveLineUp, EDITING),
+        KeyBinding::new("alt-down", MoveLineDown, EDITING),
+        KeyBinding::new("ctrl-/", ToggleComment, EDITING),
+        KeyBinding::new("cmd-/", ToggleComment, EDITING),
     ]);
 
     for (action, key) in &config.overrides {
@@ -305,6 +316,10 @@ fn key_bindings(config: &KeyConfig) -> Vec<KeyBinding> {
                 KeyBinding::new(key, Find, EDITING)
             }
             "find_next" => KeyBinding::new(key, FindNext, EDITING),
+            "duplicate_line" => KeyBinding::new(key, DuplicateLine, EDITING),
+            "move_line_up" => KeyBinding::new(key, MoveLineUp, EDITING),
+            "move_line_down" => KeyBinding::new(key, MoveLineDown, EDITING),
+            "toggle_comment" => KeyBinding::new(key, ToggleComment, EDITING),
             "find_prev" => KeyBinding::new(key, FindPrev, EDITING),
             "toggle_view" => KeyBinding::new(key, ToggleView, CONTEXT),
             "story_lens" => KeyBinding::new(key, StoryLens, CONTEXT),
@@ -1724,6 +1739,18 @@ impl Render for ConcedeRoot {
             }))
             .on_action(cx.listener(|this, _: &EditSave, _window, cx| {
                 this.save_edits(cx);
+            }))
+            .on_action(cx.listener(|this, _: &DuplicateLine, _window, cx| {
+                this.edit_command(editor::Command::DuplicateLine, cx);
+            }))
+            .on_action(cx.listener(|this, _: &MoveLineUp, _window, cx| {
+                this.edit_command(editor::Command::MoveLineUp, cx);
+            }))
+            .on_action(cx.listener(|this, _: &MoveLineDown, _window, cx| {
+                this.edit_command(editor::Command::MoveLineDown, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ToggleComment, _window, cx| {
+                this.edit_command(editor::Command::ToggleComment, cx);
             }))
             .on_action(cx.listener(|this, _: &Find, _window, cx| {
                 if this.ws.code_view.is_some() && this.open_find() {

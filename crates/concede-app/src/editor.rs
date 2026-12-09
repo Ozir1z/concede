@@ -36,7 +36,7 @@ const COMMITTED_MARK: u32 = 0x7a6a4c;
 const REMOVED_MARK: u32 = 0xc9625b;
 
 /// An editing command from the keymap (`undo`, `redo`, `cut`, `copy`, `paste_text`,
-/// `select_all`).
+/// `select_all`, `duplicate_line`, `move_line_up`, `move_line_down`, `toggle_comment`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Command {
     Undo,
@@ -45,6 +45,10 @@ pub(crate) enum Command {
     Copy,
     Paste,
     SelectAll,
+    DuplicateLine,
+    MoveLineUp,
+    MoveLineDown,
+    ToggleComment,
 }
 
 /// One file's edit state, wherever it lives (on screen or put aside).
@@ -251,8 +255,9 @@ impl ConcedeRoot {
             "left" => buffer.move_left(shift),
             "right" if word => buffer.move_word_right(shift),
             "right" => buffer.move_right(shift),
-            "up" => buffer.move_up(1, shift),
-            "down" => buffer.move_down(1, shift),
+            // Alt-up/down move lines (a key binding).
+            "up" if !m.alt => buffer.move_up(1, shift),
+            "down" if !m.alt => buffer.move_down(1, shift),
             "pageup" => buffer.move_up(page, shift),
             "pagedown" => buffer.move_down(page, shift),
             "home" if m.control || m.platform => buffer.move_doc_start(shift),
@@ -285,6 +290,9 @@ impl ConcedeRoot {
             Command::Paste => cx.read_from_clipboard().and_then(|c| c.text()),
             _ => None,
         };
+        let comment = self.ws.code_view.as_ref().and_then(|v| {
+            concede_core::text_buffer::line_comment_for(std::path::Path::new(&v.path))
+        });
         if self.is_finding() {
             // Only pasting means something in the find bar.
             if let Some(text) = paste {
@@ -321,6 +329,13 @@ impl ConcedeRoot {
                 None => return,
             },
             Command::SelectAll => buffer.select_all(),
+            Command::DuplicateLine => buffer.duplicate_lines(),
+            Command::MoveLineUp => buffer.move_lines(true),
+            Command::MoveLineDown => buffer.move_lines(false),
+            Command::ToggleComment => match comment {
+                Some(prefix) => buffer.toggle_comment(prefix),
+                None => return,
+            },
         }
         self.caret_follow();
         cx.notify();
