@@ -95,6 +95,24 @@ fn program_path(program: &str) -> PathBuf {
     .unwrap_or_else(|| PathBuf::from(program))
 }
 
+/// Whether Claude Code's `claude` is on PATH (`claude.exe` / `.cmd` / `.bat` on Windows).
+/// Looks at the disk: not on a UI thread.
+pub fn claude_installed() -> bool {
+    let Some(path) = std::env::var_os("PATH") else {
+        return false;
+    };
+    if cfg!(windows) {
+        find_program(
+            "claude",
+            std::env::split_paths(&path),
+            &["exe", "cmd", "bat"],
+        )
+        .is_some()
+    } else {
+        std::env::split_paths(&path).any(|dir| dir.join("claude").is_file())
+    }
+}
+
 /// The first `<dir>/<program>.<ext>` that is a file, trying every extension in each folder.
 pub(super) fn find_program(
     program: &str,

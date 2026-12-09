@@ -9,6 +9,10 @@
 //! line goes out. A path outside the run's folder is never written. An edit that can't be
 //! applied (its `old_string` isn't there) is reported in the matching `tool_result`, the way
 //! Claude Code reports a failed edit.
+//!
+//! Started from a map node with no script ([`FakeRunner::for_node`]), it makes its own: read
+//! the node's file, search for its name, mark the declaration with a TODO for the intent.
+//! That works in any repository, so the app can offer it everywhere.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -21,6 +25,7 @@ use crate::model::RepoPath;
 
 use super::process::{AgentProcess, AgentRunner, RunExit};
 use super::stream::relative_to;
+use super::target::NodeTarget;
 
 /// The pause before each of the fake agent's turns when nothing else is asked for.
 pub const FAKE_PACE: Duration = Duration::from_millis(800);
@@ -39,16 +44,26 @@ pub fn fake_pace() -> Duration {
 /// Plays a script as an agent would, editing files in the command's folder.
 #[derive(Debug, Clone)]
 pub struct FakeRunner {
-    lines: Vec<String>,
+    script: Script,
     /// Pause before each assistant turn (tool results and the rest follow at once).
     pub delay: Duration,
+}
+
+#[derive(Debug, Clone)]
+enum Script {
+    Lines(Vec<String>),
+    /// Made when the run starts, from the target file as the run's folder has it.
+    Node {
+        target: NodeTarget,
+        intent: String,
+    },
 }
 
 impl FakeRunner {
     /// A runner for `script`, one stream line per line.
     pub fn new(script: &str) -> Self {
         Self {
-            lines: script.lines().map(str::to_owned).collect(),
+            script: Script::Lines(script.lines().map(str::to_owned).collect()),
             delay: Duration::ZERO,
         }
     }
@@ -57,17 +72,173 @@ impl FakeRunner {
     pub fn from_file(path: &Path) -> std::io::Result<Self> {
         Ok(Self::new(&std::fs::read_to_string(path)?))
     }
+
+    /// A runner that works on `target` in any repository: it reads the file, searches for
+    /// the name, and marks the declaration with a TODO comment carrying `intent` (see
+    /// [`node_script`]).
+    pub fn for_node(target: NodeTarget, intent: &str) -> Self {
+        Self {
+            script: Script::Node {
+                target,
+                intent: intent.to_owned(),
+            },
+            delay: Duration::ZERO,
+        }
+    }
 }
 
 impl AgentRunner for FakeRunner {
     fn start(&self, command: &ClaudeCommand) -> std::io::Result<Box<dyn AgentProcess>> {
+        let lines = match &self.script {
+            Script::Lines(lines) => lines.clone(),
+            Script::Node { target, intent } => {
+                let text = target
+                    .location
+                    .as_ref()
+                    .and_then(|l| std::fs::read_to_string(command.cwd.join(l.path.as_str())).ok());
+                node_script(target, intent, text.as_deref())
+            }
+        };
         Ok(Box::new(FakeProcess {
-            lines: self.lines.clone().into_iter(),
+            lines: lines.into_iter(),
             delay: self.delay,
             workdir: command.cwd.clone(),
             failed: HashMap::new(),
         }))
     }
+}
+
+/// The fake agent's script for `target`, given its file's `text` (`None`: not found).
+/// It reads the file, searches for the short name, then puts a TODO comment with the
+/// intent above the declaration (inside a project file, below its first line), and says
+/// plainly that it is the fake agent.
+pub fn node_script(target: &NodeTarget, intent: &str, text: Option<&str>) -> Vec<String> {
+    let intent_line = intent.lines().next().unwrap_or("").trim();
+    let mut lines = vec![
+        serde_json::json!({"type": "system", "subtype": "init", "cwd": ".",
+            "session_id": "fake", "model": "fake"})
+        .to_string(),
+    ];
+    let mut turn = 0;
+    let mut say = |lines: &mut Vec<String>, mut content: Value| {
+        turn += 1;
+        if content.get("type").and_then(Value::as_str) == Some("tool_use") {
+            content["id"] = Value::String(format!("fake-tool-{turn}"));
+        }
+        lines.push(
+            serde_json::json!({"type": "assistant", "message": {"id": format!("fake-{turn}"),
+                "model": "fake", "content": [content]}})
+            .to_string(),
+        );
+        format!("fake-tool-{turn}")
+    };
+    let text_block = |text: String| serde_json::json!({"type": "text", "text": text});
+    let tool = |lines: &mut Vec<String>, id: String, result: &str| {
+        lines.push(
+            serde_json::json!({"type": "user", "message": {"content": [{"type": "tool_result",
+                "tool_use_id": id, "content": result}]}})
+            .to_string(),
+        );
+    };
+    say(
+        &mut lines,
+        text_block(format!(
+            "I'm the fake agent (no model): I'll act out \"{intent_line}\" on the {} {}.",
+            target.kind, target.short
+        )),
+    );
+    let edit = target
+        .location
+        .as_ref()
+        .zip(text)
+        .and_then(|(location, text)| {
+            let file = location.path.as_str();
+            let edit = marker_edit(file, text, location.lines.start, intent_line)?;
+            Some((file.to_owned(), edit))
+        });
+    if let Some(location) = &target.location {
+        let id = say(
+            &mut lines,
+            tool_block(
+                "Read",
+                serde_json::json!({"file_path": location.path.as_str()}),
+            ),
+        );
+        tool(&mut lines, id, "(file contents)");
+    }
+    let id = say(
+        &mut lines,
+        tool_block(
+            "Grep",
+            serde_json::json!({"pattern": target.short, "path": "."}),
+        ),
+    );
+    tool(&mut lines, id, "(matches)");
+    let summary = match edit {
+        Some((file, (old, new))) => {
+            let id = say(
+                &mut lines,
+                tool_block(
+                    "Edit",
+                    serde_json::json!({"file_path": file, "old_string": old,
+                        "new_string": new}),
+                ),
+            );
+            tool(&mut lines, id, "ok");
+            format!(
+                "Marked {} with a TODO for \"{intent_line}\". A real agent would do the work.",
+                target.short
+            )
+        }
+        None => format!(
+            "I couldn't find where {} is declared; nothing changed.",
+            target.short
+        ),
+    };
+    say(&mut lines, text_block(summary.clone()));
+    lines.push(
+        serde_json::json!({"type": "result", "subtype": "success", "is_error": false,
+            "result": summary})
+        .to_string(),
+    );
+    lines
+}
+
+fn tool_block(name: &str, input: Value) -> Value {
+    serde_json::json!({"type": "tool_use", "id": "", "name": name, "input": input})
+}
+
+/// The `(old_string, new_string)` that puts a TODO comment for `intent` at `line` (1-based)
+/// of `file`: above it in code, below it in an XML project file. `old_string` grows by
+/// following lines until it is unique in `text`.
+fn marker_edit(file: &str, text: &str, line: u32, intent: &str) -> Option<(String, String)> {
+    let text = text.replace("\r\n", "\n");
+    let all: Vec<&str> = text.split('\n').collect();
+    let start = (line as usize).checked_sub(1).filter(|&i| i < all.len())?;
+    let xml = [".csproj", ".props", ".targets", ".xml"]
+        .iter()
+        .any(|ext| file.ends_with(ext));
+    let mut end = start + 1;
+    let mut old = all[start..end].join("\n");
+    while text.matches(&old).count() > 1 && end < all.len() {
+        end += 1;
+        old = all[start..end].join("\n");
+    }
+    if old.trim().is_empty() || text.matches(&old).count() != 1 {
+        return None;
+    }
+    let first = all[start];
+    let indent: String = first.chars().take_while(|c| c.is_whitespace()).collect();
+    let new = if xml {
+        let note = intent.replace("--", "-");
+        format!(
+            "{first}\n{indent}  <!-- TODO(fake agent): {note} -->{}",
+            &old[first.len()..]
+        )
+    } else {
+        format!("{indent}// TODO(fake agent): {intent}\n{old}")
+    };
+    Some((old, new))
 }
 
 struct FakeProcess {
@@ -383,6 +554,68 @@ mod tests {
         let run = follow_run(&runner, &command(dir.path()), None, |_, _| {}).unwrap();
         assert!(run.result.is_some());
         assert!(dir.path().join("x.txt").is_file());
+    }
+
+    fn target(path: &str, line: u32, kind: &str, short: &str) -> NodeTarget {
+        NodeTarget {
+            kind: kind.to_owned(),
+            name: format!("Shop.{short}"),
+            short: short.to_owned(),
+            component: Some("Shop".to_owned()),
+            location: Some(crate::code_map::Location {
+                path: RepoPath::new(path).unwrap(),
+                lines: crate::model::LineRange::new(line, line + 2).unwrap(),
+            }),
+        }
+    }
+
+    #[test]
+    fn the_node_script_marks_the_declaration_in_any_repository() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = "namespace Shop;\r\n\r\n    // a\r\n    class Order\r\n    {\r\n    }\r\n    class Order2 {}\r\n";
+        std::fs::write(dir.path().join("Order.cs"), source).unwrap();
+        let runner = FakeRunner::for_node(target("Order.cs", 4, "class", "Order"), "Add a retry");
+        let run = follow_run(&runner, &command(dir.path()), None, |_, _| {}).unwrap();
+        let marked = source.replace(
+            "    class Order\r\n",
+            "    // TODO(fake agent): Add a retry\r\n    class Order\r\n",
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("Order.cs")).unwrap(),
+            marked,
+            "marked above the declaration, CRLF kept"
+        );
+        assert_eq!(run.files_edited(), ["Order.cs"]);
+        assert_eq!(run.lead().read, ["Order.cs"]);
+        assert!(run.result.is_some());
+    }
+
+    #[test]
+    fn a_marker_grows_until_unique_and_a_project_gets_an_xml_comment() {
+        let text = "  {\n  }\n  {\n  x\n";
+        let (old, new) = marker_edit("A.cs", text, 3, "do it").unwrap();
+        assert_eq!(old, "  {\n  x");
+        assert_eq!(new, "  // TODO(fake agent): do it\n  {\n  x");
+        assert_eq!(marker_edit("A.cs", "a\na", 2, "x"), None, "never unique");
+        assert_eq!(marker_edit("A.cs", "a\n", 9, "x"), None, "past the end");
+        let project = "<Project Sdk=\"x\">\n</Project>\n";
+        let (old, new) = marker_edit("Shop.csproj", project, 1, "a -- b").unwrap();
+        assert_eq!(old, "<Project Sdk=\"x\">");
+        assert_eq!(
+            new,
+            "<Project Sdk=\"x\">\n  <!-- TODO(fake agent): a - b -->"
+        );
+    }
+
+    #[test]
+    fn a_missing_file_changes_nothing() {
+        let lines = node_script(&target("Gone.cs", 1, "class", "Gone"), "x", None);
+        let run = Run::from_stream(&lines.join(
+            "
+",
+        ));
+        assert!(run.files_edited().is_empty());
+        assert!(run.result.unwrap().contains("couldn't find"));
     }
 
     #[test]

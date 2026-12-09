@@ -17,12 +17,14 @@ mod files;
 mod process;
 mod session;
 mod stream;
+mod target;
 
 pub use fake::*;
 pub use files::*;
 pub use process::*;
 pub use session::*;
 pub use stream::*;
+pub use target::*;
 
 #[cfg(test)]
 mod tests;
