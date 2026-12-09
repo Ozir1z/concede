@@ -174,6 +174,43 @@ fn overlap_len(a: LineRange, b: LineRange) -> u32 {
 }
 
 impl ChangeSet {
+    /// A story's change set: the lines its decisions changed, where they are now (from
+    /// `Concede::current_lines`), as `(path, lines, reviewed)`. Overlapping or adjacent
+    /// lines in a file merge into one span, unreviewed if any part is, so two decisions
+    /// editing the same lines count them once.
+    pub fn from_story_lines(
+        story: Option<&str>,
+        lines: impl IntoIterator<Item = (RepoPath, LineRange, bool)>,
+    ) -> Self {
+        let mut by_path: BTreeMap<RepoPath, Vec<(LineRange, bool)>> = BTreeMap::new();
+        for (path, range, reviewed) in lines {
+            by_path.entry(path).or_default().push((range, reviewed));
+        }
+        let mut spans = Vec::new();
+        for (path, mut ranges) in by_path {
+            ranges.sort_by_key(|(r, _)| (r.start, r.end));
+            let mut merged: Vec<(LineRange, bool)> = Vec::new();
+            for (range, reviewed) in ranges {
+                match merged.last_mut() {
+                    Some((last, last_reviewed)) if range.start <= last.end.saturating_add(1) => {
+                        if range.end > last.end {
+                            *last = LineRange::new(last.start, range.end).unwrap_or(*last);
+                        }
+                        *last_reviewed &= reviewed;
+                    }
+                    _ => merged.push((range, reviewed)),
+                }
+            }
+            spans.extend(merged.into_iter().map(|(lines, reviewed)| ChangeSpan {
+                path: path.clone(),
+                lines,
+                story: story.map(str::to_owned),
+                reviewed,
+            }));
+        }
+        Self { spans }
+    }
+
     /// Only the spans in `files`: one agent's share of a run (ADR 0028).
     pub fn only_files(&self, files: &[String]) -> Self {
         Self {
@@ -209,17 +246,24 @@ impl ChangeSet {
     /// summing per-span overlaps counts each changed line once.
     pub fn node_heat(&self, map: &CodeMap) -> BTreeMap<String, Heat> {
         let mut heat: BTreeMap<String, Heat> = BTreeMap::new();
+        if self.spans.is_empty() {
+            return heat;
+        }
+        // Spans by file, so each node looks only at its own files' spans (a big repository
+        // has thousands of nodes and hundreds of spans).
+        let mut by_path: BTreeMap<&RepoPath, Vec<&ChangeSpan>> = BTreeMap::new();
+        for span in &self.spans {
+            by_path.entry(&span.path).or_default().push(span);
+        }
         for node in map.nodes() {
             let mut lines = 0u32;
             let mut unreviewed = false;
             for loc in &node.locations {
-                for span in &self.spans {
-                    if span.path == loc.path {
-                        let n = overlap_len(loc.lines, span.lines);
-                        if n > 0 {
-                            lines += n;
-                            unreviewed |= !span.reviewed;
-                        }
+                for span in by_path.get(&loc.path).into_iter().flatten() {
+                    let n = overlap_len(loc.lines, span.lines);
+                    if n > 0 {
+                        lines += n;
+                        unreviewed |= !span.reviewed;
                     }
                 }
             }
@@ -385,6 +429,44 @@ namespace Shop
         // Cancel, untouched, has no heat.
         assert!(!heat.contains_key("Shop.Order.Cancel"));
         assert!(heat["Shop.Order.Total"].unreviewed);
+    }
+
+    #[test]
+    fn a_story_counts_its_lines_once_and_only_where_they_are() {
+        let map = CodeMap::from_sources([(p("Order.cs"), SRC)]);
+        let line =
+            |n: u32, reviewed: bool| (p("Order.cs"), LineRange::new(n, n).unwrap(), reviewed);
+        // Two decisions edited line 5; a third line 6, reviewed.
+        let story = ChangeSet::from_story_lines(
+            Some("s1"),
+            [line(5, false), line(5, false), line(6, true)],
+        );
+        assert_eq!(story.spans.len(), 1, "adjacent lines merge");
+        assert_eq!(story.spans[0].lines, LineRange::new(5, 6).unwrap());
+        assert!(!story.spans[0].reviewed, "unreviewed if any part is");
+        assert_eq!(story.spans[0].story.as_deref(), Some("s1"));
+        let heat = story.node_heat(&map);
+        assert_eq!(heat["Shop.Order"].changed_lines, 2, "line 5 once");
+        assert_eq!(heat["Shop.Order.Total"].changed_lines, 1);
+        // Apart, they stay apart.
+        let apart = ChangeSet::from_story_lines(None, [line(2, true), line(6, true)]);
+        assert_eq!(apart.spans.len(), 2);
+        assert!(
+            ChangeSet::from_story_lines(None, [])
+                .node_heat(&map)
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn heat_ignores_spans_in_other_files() {
+        let map = CodeMap::from_sources([(p("Order.cs"), SRC), (p("Other.cs"), SRC)]);
+        let changes = ChangeSet {
+            spans: vec![span("Other.cs", 5, 5, false)],
+        };
+        let heat = changes.node_heat(&map);
+        // Both files declare Shop.Order (a partial type): only Other.cs's part changed.
+        assert_eq!(heat["Shop.Order"].changed_lines, 1);
     }
 
     #[test]
