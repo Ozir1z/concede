@@ -23,7 +23,11 @@ disturb the agent. The single ordered list lives in `plans/close-the-loop.md`; i
    classified, debounced batches and ignored paths dropped; the app re-reads the change set,
    map (keeping your place) and inbox as files land; a project pulses when change lands in
    it; `e` opens the selection in your editor. Awaiting the user's live check with Claude Code.
-5. Step D: an agent from a node, with a replaying fake agent.
+5. ✅ Step D: an agent from a node (2026-12-09, ADR 0031). `i` on a Level 1 project or a
+   Level 3 node opens a prompt; the run starts with the node as context, in a worktree or
+   the checkout, and opens live as its workspace where you were. The fake agent
+   (`FakeRunner`, `concede run --fake`) really makes its edits, so it works without a model;
+   Claude Code is used when on PATH. Awaiting the user's check.
 6. Reads capture and blind spots (ADR 0024).
 7. Level 3 heat and the story lens on the core projection, then the editor from step 2b.
 

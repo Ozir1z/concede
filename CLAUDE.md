@@ -24,7 +24,7 @@ CONCEDE_UPDATE_SCHEMA=1 cargo test -p concede-core schema   # regenerate docs/sc
 
 CLI commands: `log`, `why <file>[:lines]`, `inbox`, `stories`, `map`, `components`, `uses <Type>`,
 `review <id> --approve|--reject`, `link`, `run "<task>"` (Claude Code headless, optional agent
-team from `.concede/agents.toml`, ADR 0027), `capture` (hook entry point, always exits 0) and
+team from `.concede/agents.toml`, ADR 0027; `--fake <script>` for the fake agent), `capture` (hook entry point, always exits 0) and
 `mcp` (MCP server over stdio).
 Read commands take `--json`. Setup for Claude Code is in `docs/capture.md`.
 

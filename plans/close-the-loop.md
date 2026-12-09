@@ -1,6 +1,6 @@
 # Plan: close the loop (ADR 0029)
 
-Status: **accepted 2026-12-08.** Steps 1–3 done. From the review published at
+Status: **accepted 2026-12-08.** Steps 1–3 done; 4 and 5 built, awaiting the user's checks. From the review published at
 https://claude.ai/artifact/1QANaJpLaqAtbJYgiQypet (private to the owner).
 
 Each step: show its detailed plan, wait for the user's OK, small commits with tests, then
@@ -69,12 +69,35 @@ it works. Also worth a look: `e` with your real editor, and how the pulse feels.
 Not done, on purpose: a `.cs` content edit doesn't re-read the map (a new type in an existing
 file shows after the next added/removed file); Level 3 doesn't pulse (Level 3 heat is step 7).
 
-## 5. Step D: an agent from a node
+## 5. Step D: an agent from a node ✅ built 2026-12-09 (awaiting the user's check)
 
-Select a node, press a key, type the intent: a `RunSession` starts (in place or in a worktree)
-with the node as context and shows live (ADR 0028 overlay). Fake agent: a recorded stream
-replayed at human pace through `AgentRunner`, the default until a real model is connected
-(ADR 0023 §7: detect `claude` on PATH).
+Five commits (`d91199e`, `4043084`, `3f5cb86`, `ff9f559`, plus docs), ADR 0031:
+
+1. **Fake agent** `FakeRunner`: plays Claude Code's stream format at a human pace (800 ms
+   per turn, `$CONCEDE_FAKE_PACE`) and really applies Write/Edit/MultiEdit in the run's
+   folder, never outside it. `concede run --fake <script>`; `examples/fake-agent/eshop-stock.jsonl`.
+2. **Node context and agent choice**: `NodeTarget`, `task_prompt` (intent first, node
+   below), `choose_agent` (`$CONCEDE_AGENT`, else Claude Code when `claude` is on PATH, else
+   fake). With no script the fake agent makes one from the node: Read, Grep, a TODO comment
+   at the declaration. That works in any repository.
+3. **`MapRun`** in core: the whole run in one call, with an absolute root. Runs are named
+   after the task's first line.
+4. **App `i`**: a prompt over the map. Tab switches the agent, shift-Tab the worktree or
+   checkout. The run goes on its own thread. Once its folder exists it opens as its
+   workspace at the same level and node. The panel says how it ended. `bind intent = …`.
+
+Checked by Claude on eShopOnWeb with the fake agent (Windows, snapshots):
+- the prompt;
+- a worktree run that opens live at Level 3 on the method and commits;
+- a checkout run on a project that marks the csproj, with ApplicationCore shown as "changed";
+- frames under 9 ms.
+
+**Done when (the user):** select a node, press `i`, type an intent. The fake agent's edits
+show up live on the run's map. With `claude` on PATH (Tab to Claude Code), a real run does
+the same. Not tried by Claude: a real Claude run from `i` (it spends tokens).
+
+Not done, on purpose: closing the app mid-run ends the run (`concede run --prune` cleans
+up); one map run at a time; the fake agent records no decisions (reads are step 6).
 
 ## 6. Reads capture and blind spots (ADR 0024)
 

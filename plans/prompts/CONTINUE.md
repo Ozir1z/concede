@@ -5,25 +5,31 @@ After `git pull` on any machine, paste everything below the line into Claude Cod
 root. History: older prompts in this folder (the full pre-review handoff is
 `continue-2026-12-08-before-review.md`).
 
-*Last updated: 2026-12-09 (step 4 built).*
+*Last updated: 2026-12-09 (step 5 built).*
 
 ## Where we are
 
 - **Review done (2026-12-08), course set by ADR 0029: close the loop first.** Roadmap and
   details: `plans/close-the-loop.md` (the single ordered list; finish or drop a step before
   starting the next). Review: https://claude.ai/artifact/1QANaJpLaqAtbJYgiQypet (private).
-- Steps 1 (housekeeping), 2 (hardening), 3 (run lifecycle into core) and 4 (live presence
-  for the checkout: watcher, live re-reads, pulse, `e` key; ADR 0030) done 2026-12-08/09;
+- Steps 1 (housekeeping), 2 (hardening), 3 (run lifecycle into core), 4 (live presence
+  for the checkout: watcher, live re-reads, pulse, `e` key; ADR 0030) and 5 (an agent from a
+  node: `i` prompt, `MapRun`, a fake agent that really edits; ADR 0031) done 2026-12-08/09;
   details in the plan.
-  **Next: step 5, step D (an agent from a node, with a replaying fake agent).** Write its
-  plan and wait for the user's OK. Step 4's own "done when" is the user's live check below.
-- Waiting on the user: a Windows check of run paths / `claude.cmd`; a hands-on check of
-  approve/reject in the Stories view and the startup inbox read; **step 4's live check**
-  (Claude Code edits `scratch/eshop` from a terminal while the app is open: the map should
-  follow; also try `e` with a real editor and judge the pulse).
+  **Next: step 6, reads capture and blind spots (ADR 0024).** Write its plan and wait for
+  the user's OK. Steps 4 and 5 each end with the user's own check below.
+- Waiting on the user:
+  - a Windows check of run paths / `claude.cmd`;
+  - a hands-on check of approve/reject in the Stories view and the startup inbox read;
+  - **step 4's live check**: Claude Code edits `scratch/eshop` from a terminal while the app
+    is open and the map should follow; also try `e` with a real editor and judge the pulse;
+  - **step 5's check**: on a node press `i`, type, Enter. Try the fake agent, then Claude
+    Code (Tab), which Claude didn't try because it spends tokens.
 - User decisions 2026-12-08: keep the order; `notify` crate OK for file watching; add the `e`
   "open in your editor" key; agent team frozen; `d` stays (off by default); `t` marks only
   direct dependents as "may be affected".
+- User 2026-12-09: key choices can change later; **keys must stay configurable**: every new
+  action gets a name in `keymap.conf` (`bind <name> = <key>`, see `load_key_config`).
 - Built so far (all on `main`): decision log + CLI + MCP; story inbox and review; Code Map
   levels 0–4 (grouped Level 1, Level 3 cards, read-only Level 4 with inline diff); branch +
   uncommitted change layers, Changes list, solution tree, "show only this task"; agent team
@@ -31,7 +37,7 @@ root. History: older prompts in this folder (the full pre-review handoff is
   editor groundwork (`TextBuffer`, steps 1 and 2a, ADR 0026).
 - Parked: editor step 2b on branch `wip/editor-2b` (on origin too; doesn't build). Resume at
   roadmap step 7; its design notes are below.
-- Tests ~331 green (269 core), clippy and fmt clean.
+- Tests ~350 green (280 core), clippy and fmt clean.
 - Across machines `main` has been force-pushed before; check `git log main..origin/main` and
   back before resetting.
 
@@ -69,6 +75,11 @@ earns its place by feeding that loop. Zoom levels are levels of thinking (0 Port
   opened file is newer. The checkout is watched (`concede_core::watch`, app `live.rs`): edits
   re-read the change set, added/removed files the map (place kept by name), records the inbox.
   A `.cs` content edit doesn't re-read the map (by design for now, ADR 0030).
+- Agents from the map (`intent.rs`, core `agent_run::{target, fake}`): `MapRun` runs on a
+  thread of its own and reports over a std channel drained by the live tick. The run opens
+  as its workspace once the team watch has read it. `CONCEDE_AGENT=fake|claude`,
+  `CONCEDE_FAKE_PACE=<ms>`. A snapshot closing the app mid-run kills the run, so give
+  `-Settle` enough time.
 - Known wording bug: the Level 1 bar says "across 0 components" when no changed file belongs to
   a project.
 - **Driving the app from a script:** `keys=j,j,u,n` snapshot token presses keys through the
@@ -79,7 +90,11 @@ earns its place by feeding that loop. Zoom levels are levels of thinking (0 Port
 - **The user's real repos** are in `C:\dev` on the Windows laptop. Browsing in place is fine
   (read-only); agent sessions go on clones in `scratch/` or a branch with `.concede/` in
   `.git/info/exclude`.
-- **Real agent stories on eShopOnWeb** were never collected: worth doing during step 4.
+- **Real agent stories on eShopOnWeb** were never collected: worth doing with step 5's `i`
+  and Claude Code.
+- **Bash tool on this Windows machine:** backslashes in a heredoc'd Python arrive halved
+  (a written `\\n` becomes a real newline), so string escapes break. Write such files with the Write/Edit tools, or use
+  `chr(92)` in the script.
 
 ## Setting up on a fresh machine
 
