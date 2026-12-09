@@ -5,19 +5,22 @@ After `git pull` on any machine, paste everything below the line into Claude Cod
 root. History: older prompts in this folder (the full pre-review handoff is
 `continue-2026-12-08-before-review.md`).
 
-*Last updated: 2026-12-09.*
+*Last updated: 2026-12-09 (step 4 built).*
 
 ## Where we are
 
 - **Review done (2026-12-08), course set by ADR 0029: close the loop first.** Roadmap and
   details: `plans/close-the-loop.md` (the single ordered list; finish or drop a step before
   starting the next). Review: https://claude.ai/artifact/1QANaJpLaqAtbJYgiQypet (private).
-- Steps 1 (housekeeping), 2 (hardening) and 3 (run lifecycle into core: `RunSession`,
-  `agent_run` split, layout engine deleted) done 2026-12-08/09; details in the plan.
-  **Next: step 4, live presence for the checkout.** Its plan (4 commits) is in
-  `plans/close-the-loop.md` and the user said ok on 2026-12-09: start building it.
-- Waiting on the user: a Windows check of run paths / `claude.cmd`, and a hands-on check of
-  approve/reject in the Stories view and the startup inbox read (now in the background).
+- Steps 1 (housekeeping), 2 (hardening), 3 (run lifecycle into core) and 4 (live presence
+  for the checkout: watcher, live re-reads, pulse, `e` key; ADR 0030) done 2026-12-08/09;
+  details in the plan.
+  **Next: step 5, step D (an agent from a node, with a replaying fake agent).** Write its
+  plan and wait for the user's OK. Step 4's own "done when" is the user's live check below.
+- Waiting on the user: a Windows check of run paths / `claude.cmd`; a hands-on check of
+  approve/reject in the Stories view and the startup inbox read; **step 4's live check**
+  (Claude Code edits `scratch/eshop` from a terminal while the app is open: the map should
+  follow; also try `e` with a real editor and judge the pulse).
 - User decisions 2026-12-08: keep the order; `notify` crate OK for file watching; add the `e`
   "open in your editor" key; agent team frozen; `d` stays (off by default); `t` marks only
   direct dependents as "may be affected".
@@ -28,7 +31,7 @@ root. History: older prompts in this folder (the full pre-review handoff is
   editor groundwork (`TextBuffer`, steps 1 and 2a, ADR 0026).
 - Parked: editor step 2b on branch `wip/editor-2b` (on origin too; doesn't build). Resume at
   roadmap step 7; its design notes are below.
-- Tests ~317 green (257 core; the deleted layout engine took 12), clippy and fmt clean.
+- Tests ~331 green (269 core), clippy and fmt clean.
 - Across machines `main` has been force-pushed before; check `git log main..origin/main` and
   back before resetting.
 
@@ -63,13 +66,16 @@ earns its place by feeding that loop. Zoom levels are levels of thinking (0 Port
   400+ type project 17–23 ms in release (fix: draw only chips in view). Anything over 16 ms on
   the UI thread is a bug; `CONCEDE_FRAME_TRACE=1` logs frames and read times.
 - `BranchDiffs` keeps both layers' hunks; `is_stale` triggers one change-set re-read when an
-  opened file is newer. Nothing else re-reads the checkout yet: that's roadmap step 4.
+  opened file is newer. The checkout is watched (`concede_core::watch`, app `live.rs`): edits
+  re-read the change set, added/removed files the map (place kept by name), records the inbox.
+  A `.cs` content edit doesn't re-read the map (by design for now, ADR 0030).
 - Known wording bug: the Level 1 bar says "across 0 components" when no changed file belongs to
   a project.
 - **Driving the app from a script:** `keys=j,j,u,n` snapshot token presses keys through the
   app's dispatch (review/code keys really write: scratch clones only);
-  `examples/snapshot.ps1 ... -Drag x1,y1,x2,y2` posts mouse drags (Windows); run several args via
-  `pwsh -Command`. Don't hand the user checks Claude can do itself.
+  `examples/snapshot.ps1 ... -Drag x1,y1,x2,y2` posts mouse drags (Windows); `-Settle N`
+  keeps the app open N s after `keys=` so a live edit can land (start the edit when the log
+  says `keys done`); run several args via `pwsh -Command`. Don't hand the user checks Claude can do itself.
 - **The user's real repos** are in `C:\dev` on the Windows laptop. Browsing in place is fine
   (read-only); agent sessions go on clones in `scratch/` or a branch with `.concede/` in
   `.git/info/exclude`.
