@@ -146,6 +146,9 @@ pub(crate) struct Workspace {
     pub(crate) sight: Option<crate::sight::Sight>,
     /// The story lens carried into Level 3 (zoomed in from Level 2), if it is.
     pub(crate) lens_nodes: Option<crate::levels::LensNodes>,
+    /// Files with unsaved changes that aren't on screen, by repo path (ADR 0026). The file
+    /// on screen keeps its own in `code_view`.
+    pub(crate) unsaved: std::collections::BTreeMap<String, crate::code_level::Unsaved>,
     /// In the checkout: the reads of the sessions behind the changes (`None`: no agent
     /// session touched them).
     pub(crate) reads: Option<Vec<concede_core::reads::ReadRecord>>,
@@ -255,6 +258,7 @@ impl Workspace {
             place_after_load: None,
             sight: None,
             lens_nodes: None,
+            unsaved: Default::default(),
             reads: None,
             reads_loading: false,
             reads_again: false,

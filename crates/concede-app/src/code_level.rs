@@ -109,6 +109,38 @@ pub(crate) struct CodeView {
     pub(crate) save_note: Option<SaveNote>,
 }
 
+/// A file's unsaved changes while it's off screen: put aside when another file opens or
+/// Level 4 closes, taken back when the file opens again.
+pub(crate) struct Unsaved {
+    pub(crate) buffer: TextBuffer,
+    /// The stamp the edits started from.
+    pub(crate) stamp: Option<FileStamp>,
+    pub(crate) disk_changed: bool,
+    pub(crate) saving: bool,
+    pub(crate) save_note: Option<SaveNote>,
+}
+
+impl crate::workspace::Workspace {
+    /// Take the view off screen, keeping its unsaved changes in `unsaved`.
+    pub(crate) fn put_aside_code_view(&mut self) {
+        let Some(view) = self.code_view.take() else {
+            return;
+        };
+        if let Some(buffer) = view.buffer.filter(|b| b.is_modified() || view.saving) {
+            self.unsaved.insert(
+                view.path,
+                Unsaved {
+                    buffer,
+                    stamp: view.stamp,
+                    disk_changed: view.disk_changed,
+                    saving: view.saving,
+                    save_note: view.save_note,
+                },
+            );
+        }
+    }
+}
+
 /// How the last save went.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum SaveNote {
@@ -540,7 +572,7 @@ impl ConcedeRoot {
 
     /// Switch to Level 4 and queue the read; `start_code_load` runs it at the next render.
     fn request_code(&mut self, path: RepoPath, title: String, focus: Option<(u32, u32)>) {
-        self.ws.code_view = None;
+        self.ws.put_aside_code_view();
         self.ws.code_empty = false;
         self.ws.code_hunk = 0;
         self.tree_follow(&path);
@@ -662,6 +694,23 @@ impl ConcedeRoot {
             }
         }
         let mut view = view;
+        if let Some(held) = self.ws.unsaved.remove(&view.path) {
+            // Edits from before: they win over the fresh read, which only tells whether the
+            // file changed on disk meanwhile.
+            view.disk_changed = held.disk_changed || held.stamp != view.stamp;
+            view.stamp = held.stamp;
+            view.buffer = Some(held.buffer);
+            view.saving = held.saving;
+            view.save_note = held.save_note;
+        }
+        if self
+            .ws
+            .code_view
+            .as_ref()
+            .is_some_and(|o| o.path != view.path)
+        {
+            self.ws.put_aside_code_view();
+        }
         if let Some(old) = self.ws.code_view.as_mut().filter(|o| o.path == view.path) {
             // A re-read of the same file (after a save, or someone else's edit): keep the
             // caret, and the undo history too when the text is what we hold.
@@ -714,7 +763,7 @@ impl ConcedeRoot {
 
     /// Back from Level 4 to where it was opened from.
     pub(crate) fn close_code(&mut self) {
-        self.ws.code_view = None;
+        self.ws.put_aside_code_view();
         self.ws.pending_code = None;
         self.ws.code_generation += 1;
         self.ws.tree.focused = false;
@@ -750,11 +799,16 @@ impl ConcedeRoot {
                 );
                 (c.line + 1, column + 1)
             });
-        match (caret, self.code_modified()) {
+        let hint = match (caret, self.code_modified()) {
             (Some((l, c)), true) => format!("{l}:{c} · unsaved · esc: stop typing"),
             (Some((l, c)), false) => format!("{l}:{c} · esc: stop typing"),
             (None, true) => "unsaved · enter or click: type".to_owned(),
             (None, false) => "enter or click: type".to_owned(),
+        };
+        match self.ws.unsaved.len() {
+            0 => hint,
+            1 => format!("1 other file unsaved · {hint}"),
+            n => format!("{n} other files unsaved · {hint}"),
         }
     }
 
@@ -980,6 +1034,39 @@ impl ConcedeRoot {
 mod tests {
     use super::*;
     use concede_core::Hunk;
+
+    #[test]
+    fn unsaved_changes_are_put_aside_and_only_those() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("A.cs"), "class A {}\n").unwrap();
+        std::fs::write(dir.path().join("B.cs"), "class B {}\n").unwrap();
+        let request = |path: &str| CodeRequest {
+            path: RepoPath::new(path).unwrap(),
+            title: path.to_owned(),
+            focus: None,
+            diffs: None,
+            uncommitted_only: false,
+            base_label: String::new(),
+            keep_place: false,
+        };
+        let mut ws =
+            crate::workspace::Workspace::new(dir.path().to_path_buf(), crate::AppData::default());
+
+        // An unmodified view leaves nothing behind.
+        ws.code_view = Some(load_code(dir.path(), request("B.cs")));
+        ws.put_aside_code_view();
+        assert!(ws.code_view.is_none() && ws.unsaved.is_empty());
+
+        // A modified one keeps its buffer and the stamp it started from.
+        let mut view = load_code(dir.path(), request("A.cs"));
+        let stamp = view.stamp;
+        view.buffer.as_mut().unwrap().insert("// mine\n");
+        ws.code_view = Some(view);
+        ws.put_aside_code_view();
+        let held = &ws.unsaved["A.cs"];
+        assert_eq!(held.buffer.to_bytes(), b"// mine\nclass A {}\n");
+        assert_eq!(held.stamp, stamp);
+    }
 
     #[test]
     fn a_reload_never_replaces_unsaved_changes() {

@@ -46,6 +46,41 @@ pub(crate) enum Command {
     SelectAll,
 }
 
+/// One file's edit state, wherever it lives (on screen or put aside).
+struct FileEdit<'a> {
+    buffer: &'a mut TextBuffer,
+    stamp: &'a mut Option<concede_core::FileStamp>,
+    disk_changed: &'a mut bool,
+    saving: &'a mut bool,
+    save_note: &'a mut Option<SaveNote>,
+}
+
+/// A save to run off the UI thread.
+struct SaveJob {
+    file: std::path::PathBuf,
+    point: u64,
+    bytes: Vec<u8>,
+    expected: Option<concede_core::FileStamp>,
+    force: bool,
+}
+
+type SaveResult = (
+    u64,
+    Result<concede_core::FileStamp, concede_core::SaveError>,
+);
+
+impl SaveJob {
+    /// Write the file; the history point comes back with the result.
+    async fn run(self) -> SaveResult {
+        let result = concede_core::save_file(&self.file, &self.bytes, self.expected, self.force);
+        (self.point, result)
+    }
+}
+
+fn point_of(result: &SaveResult) -> u64 {
+    result.0
+}
+
 /// The code list's geometry from the last frame, for the mouse and the input handler.
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct EditGeom {
@@ -286,70 +321,214 @@ impl ConcedeRoot {
         if self.viewing_run() {
             return;
         }
-        let file = |path: &str| self.ws.root.join(path);
-        let Some(view) = self.ws.code_view.as_ref() else {
+        let Some(path) = self.ws.code_view.as_ref().map(|v| v.path.clone()) else {
             return;
         };
-        let file = file(view.path.as_str());
-        let Some(view) = self.ws.code_view.as_mut() else {
+        let ws_id = self.ws.id;
+        let Some(job) = self.start_save(ws_id, &path, true) else {
             return;
         };
-        let Some(buffer) = view.buffer.as_mut().filter(|b| b.is_modified()) else {
-            return;
-        };
-        if view.saving {
-            return;
-        }
-        let point = buffer.save_point();
-        let bytes = buffer.to_bytes();
-        // Overwrite a file changed on disk only on the ctrl-s right after the refusal said
-        // so; the footer's "changed on disk" alone doesn't count as seen.
-        let force = view.save_note == Some(SaveNote::Refused);
-        let expected = view.stamp;
-        let path = view.path.clone();
-        view.saving = true;
-        view.save_note = Some(SaveNote::Saving);
         cx.notify();
         cx.spawn(async move |this, cx| {
-            let result = cx
-                .background_executor()
-                .spawn(async move { concede_core::save_file(&file, &bytes, expected, force) })
-                .await;
+            let result = cx.background_executor().spawn(job.run()).await;
             let _ = this.update(cx, |this, cx| {
-                this.finish_save(&path, point, result);
+                this.finish_save(ws_id, &path, point_of(&result), result.1);
                 cx.notify();
             });
         })
         .detach();
     }
 
+    /// Get `path` in workspace `ws_id` ready to write: its bytes and history point, and the
+    /// check to make. `None` when there's nothing to save or a save is already running.
+    /// `again` lets a save right after a refusal overwrite.
+    fn start_save(&mut self, ws_id: u64, path: &str, again: bool) -> Option<SaveJob> {
+        let file = self.workspace(ws_id)?.root.join(path);
+        let edit = self.file_edit(ws_id, path)?;
+        if !edit.buffer.is_modified() || *edit.saving {
+            return None;
+        }
+        // Overwrite a file changed on disk only on the ctrl-s right after the refusal said
+        // so; the footer's "changed on disk" alone doesn't count as seen.
+        let force = again && *edit.save_note == Some(SaveNote::Refused);
+        *edit.saving = true;
+        *edit.save_note = Some(SaveNote::Saving);
+        Some(SaveJob {
+            file,
+            point: edit.buffer.save_point(),
+            bytes: edit.buffer.to_bytes(),
+            expected: *edit.stamp,
+            force,
+        })
+    }
+
     /// A save came back: mark the buffer saved at the point that was written, or say why
-    /// not.
+    /// not. The file may have left the screen meanwhile.
     fn finish_save(
         &mut self,
+        ws_id: u64,
         path: &str,
         point: u64,
         result: Result<concede_core::FileStamp, concede_core::SaveError>,
     ) {
-        let Some(view) = self.ws.code_view.as_mut().filter(|v| v.path == path) else {
+        let Some(edit) = self.file_edit(ws_id, path) else {
             return;
         };
-        view.saving = false;
-        view.save_note = Some(match result {
+        *edit.saving = false;
+        *edit.save_note = Some(match result {
             Ok(stamp) => {
-                if let Some(buffer) = view.buffer.as_mut() {
-                    buffer.mark_saved_at(point);
-                }
-                view.stamp = Some(stamp);
-                view.disk_changed = false;
+                edit.buffer.mark_saved_at(point);
+                *edit.stamp = Some(stamp);
+                *edit.disk_changed = false;
                 SaveNote::Saved(chrono::Local::now().format("%H:%M:%S").to_string())
             }
             Err(concede_core::SaveError::Changed) => {
-                view.disk_changed = true;
+                *edit.disk_changed = true;
                 SaveNote::Refused
             }
             Err(error) => SaveNote::Failed(error.to_string()),
         });
+        // Saved and off screen: nothing left to keep aside.
+        if let Some(ws) = self.workspace_mut(ws_id) {
+            let saved = ws
+                .unsaved
+                .get(path)
+                .is_some_and(|u| !u.buffer.is_modified() && !u.saving);
+            if saved {
+                ws.unsaved.remove(path);
+            }
+        }
+    }
+
+    fn workspace(&self, ws_id: u64) -> Option<&crate::workspace::Workspace> {
+        if self.ws.id == ws_id {
+            return Some(&self.ws);
+        }
+        self.parked.iter().find(|w| w.id == ws_id)
+    }
+
+    /// The edit state of `path` in workspace `ws_id`: on screen, or put aside.
+    fn file_edit(&mut self, ws_id: u64, path: &str) -> Option<FileEdit<'_>> {
+        let ws = self.workspace_mut(ws_id)?;
+        if let Some(v) = ws.code_view.as_mut().filter(|v| v.path == path) {
+            return Some(FileEdit {
+                buffer: v.buffer.as_mut()?,
+                stamp: &mut v.stamp,
+                disk_changed: &mut v.disk_changed,
+                saving: &mut v.saving,
+                save_note: &mut v.save_note,
+            });
+        }
+        let u = ws.unsaved.get_mut(path)?;
+        Some(FileEdit {
+            buffer: &mut u.buffer,
+            stamp: &mut u.stamp,
+            disk_changed: &mut u.disk_changed,
+            saving: &mut u.saving,
+            save_note: &mut u.save_note,
+        })
+    }
+
+    /// Whether `path` has unsaved changes in the workspace on screen.
+    pub(crate) fn is_unsaved(&self, path: &str) -> bool {
+        self.ws.unsaved.contains_key(path)
+            || (self.code_modified() && self.ws.code_view.as_ref().is_some_and(|v| v.path == path))
+    }
+
+    /// Files with unsaved changes in the workspace on screen.
+    pub(crate) fn unsaved_count(&self) -> usize {
+        self.ws.unsaved.len() + usize::from(self.code_modified())
+    }
+
+    /// Every file with unsaved changes, in every open workspace: (workspace, path).
+    fn all_unsaved(&self) -> Vec<(u64, String)> {
+        std::iter::once(&self.ws)
+            .chain(&self.parked)
+            .flat_map(|ws| {
+                let on_screen = ws
+                    .code_view
+                    .as_ref()
+                    .filter(|v| v.buffer.as_ref().is_some_and(TextBuffer::is_modified))
+                    .map(|v| v.path.clone());
+                on_screen
+                    .into_iter()
+                    .chain(ws.unsaved.keys().cloned())
+                    .map(move |path| (ws.id, path))
+            })
+            .collect()
+    }
+
+    /// The window wants to close: fine without unsaved changes, else ask (save all,
+    /// discard, cancel) and close later if the answer says so.
+    pub(crate) fn should_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let files = self.all_unsaved();
+        if files.is_empty() || self.close_anyway {
+            return true;
+        }
+        let message = match files.len() {
+            1 => "1 file has unsaved changes".to_owned(),
+            n => format!("{n} files have unsaved changes"),
+        };
+        let names: Vec<&str> = files.iter().map(|(_, p)| p.as_str()).collect();
+        let answer = window.prompt(
+            gpui::PromptLevel::Warning,
+            &message,
+            Some(&names.join("\n")),
+            &["Save all", "Discard", "Cancel"],
+            cx,
+        );
+        cx.spawn_in(window, async move |this, cx| {
+            let choice = answer.await.ok();
+            let _ = this.update_in(cx, |this, window, cx| match choice {
+                Some(0) => this.save_all_and_close(window, cx),
+                Some(1) => {
+                    this.close_anyway = true;
+                    window.remove_window();
+                }
+                _ => {}
+            });
+        })
+        .detach();
+        false
+    }
+
+    /// Save every unsaved file, then close if all of them were written. A refused or
+    /// failed save keeps the window open, with the reason in that file's footer.
+    fn save_all_and_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let jobs: Vec<(u64, String, SaveJob)> = self
+            .all_unsaved()
+            .into_iter()
+            .filter_map(|(ws_id, path)| {
+                let job = self.start_save(ws_id, &path, false)?;
+                Some((ws_id, path, job))
+            })
+            .collect();
+        cx.notify();
+        cx.spawn_in(window, async move |this, cx| {
+            let results = cx
+                .background_executor()
+                .spawn(async move {
+                    let mut results = Vec::new();
+                    for (ws_id, path, job) in jobs {
+                        results.push((ws_id, path, job.run().await));
+                    }
+                    results
+                })
+                .await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                let mut all_saved = true;
+                for (ws_id, path, result) in results {
+                    all_saved &= result.1.is_ok();
+                    this.finish_save(ws_id, &path, point_of(&result), result.1);
+                }
+                if all_saved && this.all_unsaved().is_empty() {
+                    this.close_anyway = true;
+                    window.remove_window();
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     /// Type `text` at the caret, replacing the selection (the input handler's path, and the

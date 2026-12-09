@@ -960,6 +960,8 @@ struct ConcedeRoot {
     ws: Workspace,
     /// The other open workspaces, each keeping its place until switched back to.
     parked: Vec<Workspace>,
+    /// The user chose to close without saving (the close prompt).
+    close_anyway: bool,
     /// The checkout the window was opened on: where agent runs are watched from, whichever
     /// workspace is on screen.
     home: PathBuf,
@@ -1002,6 +1004,7 @@ impl ConcedeRoot {
             home: root.clone(),
             ws: Workspace::new(root, data),
             parked: Vec::new(),
+            close_anyway: false,
             team: team_view::TeamWatch::default(),
             opening_run: false,
             intent: None,
@@ -2165,6 +2168,15 @@ impl ConcedeRoot {
 
     /// The header's summary for the current view.
     fn header_counts(&self) -> String {
+        let counts = self.view_counts();
+        match self.unsaved_count() {
+            0 => counts,
+            n if counts.is_empty() => format!("{n} unsaved"),
+            n => format!("{counts} · {n} unsaved"),
+        }
+    }
+
+    fn view_counts(&self) -> String {
         // In the map, where you are is the level bar's job; the header keeps the sizes.
         match (self.ws.view, self.ws.zoom, self.ws.structure()) {
             (View::Map, ZoomLevel::Structure, Some(map)) => {
@@ -2872,6 +2884,12 @@ fn main() {
                 view
             });
             snapshot::press_keys(view.downgrade(), window, cx);
+            // Closing with unsaved changes asks first (`editor`).
+            let weak = view.downgrade();
+            window.on_window_should_close(cx, move |window, cx| {
+                weak.update(cx, |view, cx| view.should_close(window, cx))
+                    .unwrap_or(true)
+            });
             view
         })
         .expect("failed to open the main window");

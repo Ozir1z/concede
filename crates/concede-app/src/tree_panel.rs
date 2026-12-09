@@ -186,7 +186,7 @@ impl ConcedeRoot {
         });
         self.ws.code_from = self.ws.zoom;
         self.ws.zoom = ZoomLevel::Code;
-        self.ws.code_view = None;
+        self.ws.put_aside_code_view();
         self.ws.code_empty = true;
         self.ws.tree.shown = true;
         self.ws.tree.focused = true;
@@ -340,6 +340,7 @@ impl ConcedeRoot {
         let node = loaded.tree.nodes.get(at)?;
         let panel = &self.ws.tree;
         let is_open_file = matches!(&node.kind, TreeKind::File(p) if Some(p.as_str()) == open_file);
+        let unsaved = matches!(&node.kind, TreeKind::File(p) if self.is_unsaved(p.as_str()));
         let has_cursor = panel.focused && panel.cursor == Some(at);
         let mark =
             loaded.tree_marks.get(at).copied().flatten().filter(|m| {
@@ -397,6 +398,18 @@ impl ConcedeRoot {
                         .child(arrow),
                 )
                 .child(div().flex_1().min_w_0().truncate().child(node.name.clone()))
+                // Unsaved changes: a hollow ring, beside the change mark.
+                .when(unsaved, |d| {
+                    d.child(
+                        div()
+                            .flex_none()
+                            .w(px(7.0))
+                            .h(px(7.0))
+                            .rounded_full()
+                            .border_1()
+                            .border_color(rgb(TEXT)),
+                    )
+                })
                 .when_some(mark, |d, mark| {
                     d.child(
                         div()
