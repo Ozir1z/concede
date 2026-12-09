@@ -4,66 +4,58 @@ This file is the **current** handoff prompt. It is updated at the end of every s
 committed, so after `git pull` on any machine you can paste everything below the line into
 Claude Code at the repo root and carry on. Older prompts in this folder are history.
 
-*Last updated: 2026-12-05 (end of the overnight run). Done: editor step 1 (ADR 0026), and
-the **optional agent team proof of concept, complete** (ADR 0027, `plans/agent-team.md`,
-guide `docs/agent-team.md`): `concede run "<task>"` (presets/custom roles, model and count per
-role, worktree + branch per run, live view, summary, `--dry-run`, `--replay`, `--init`), and
-the app following the newest run (panel, agent-coloured dots on Level 1, `w`). Live-tested on
-`scratch/team-live` (tiny Python repo) and `scratch/eshop`.
+*Last updated: 2026-12-08.*
 
-The two open findings are resolved (2026-12-05, user's answers): the decision-log text asks
-for a short "rationale" instead of "your reasoning" (fixed the haiku safeguard error), and
-every sub-agent records its own decisions; runs now commit the decision files too.
-The user tried it (steps 1–4 of the guide) and asked to click through; done the same day
-(agent team step 5 in `plans/agent-team.md`): expandable agents and files that open the
-run's version at Level 4. Then a step back against the vision (layered views, the agent as an overlay on all of
-them): the panel is a sidecar and a run isn't a change set yet. **ADR 0028 (proposed)** and
-`plans/run-overlay.md`: viewing a run = opening its worktree as a read-only workspace, agent
-colours on every level, the panel as legend. Accepted; **steps 1-3 done** (several
-workspaces; `o` views the newest run on every level, read-only, bar on top; agent colours
-on Levels 1/3/4 and the Changes list; the expanded agent focuses the map). Step 4
-done too (a viewed live run refreshes). Step 5 done (one intent per run, so a run is one
-story). The user tried steps 1-5 ("looks pretty good so far"). **Step 6 done** (2026-12-06:
-slim one-line agent rows, details only for the focused agent, `]`/`[` step the focus,
-run-aware hints, lead text: reviewer only after the coder, docs always last, don't call
-the work uncommitted). The user tried step 6. **Three run-overlay follow-ups done 2026-12-07:**
-`.concede/` bookkeeping is kept out of the change set (`strip_concede`); the agent palette
-(app + CLI) now skips the amber band so a coder's dot isn't read as change heat (grey lead,
-then blue, green, magenta, violet, red); and a committed run no longer reads as uncommitted in
-a live view (Concede appends a `committed` line to the run stream so the app re-reads the
-committed worktree). **Two run-overlay follow-ups left** (both bigger, see
-`plans/run-overlay.md`): Level 3 has no change heat of its own, and a live run doesn't re-read
-the map so new files show as types only on a new view. **Next: editor step 2**
-(`plans/editor.md`; design notes at the end of this file), then the grouped map's step 6 (Map /
-Plan / Code switch). Still open from 2026-12-03: is the `d` lines toggle worth keeping, and is
-"may be affected" too wide for `t`?
+## Where we are (short)
 
-**Note (2026-12-07):** this Mac's local `main` had diverged from a force-pushed remote (the
-remote history was rewritten from another machine); reset local to `origin/main`, nothing
-unique lost. If you pull and see a forced update, that's expected across machines here.
+- **Agent team** (ADR 0027) and **run overlay** (ADR 0028) done: `concede run "<task>"` with
+  roles/models/worktrees, the app follows the newest run, `o` views a run on every level,
+  agent colours, the panel as legend. The user tried everything up to run-overlay step 6.
+- **Run-overlay follow-ups, 3 of 5 done (2026-12-07):** `.concede/` bookkeeping is kept out of
+  the change set (`strip_concede`); agent palette (app + CLI) skips the heat's amber; a
+  committed run no longer reads as uncommitted (Concede appends a `committed` line to the run
+  stream). Left: Level 3 has no change heat of its own; a live run doesn't re-read the map.
+- **Editor (ADR 0026):** step 1 (text buffer) and **step 2a** done (`TextBuffer` UTF-16
+  offsets, tab column helpers `expand_tabs`/`visual_column`/`byte_column`, line-change journal
+  `take_line_changes`; 34 tests). **Step 2b is parked half-done on the local branch
+  `wip/editor-2b`** (not pushed, doesn't build): `CodeView` gained `buffer`, `editing`,
+  `line_marks`, `marked`, `edit_geo` and the render branches to `editing_code`; `editor.rs`
+  isn't written. Design chosen for 2b: monospace geometry (caret/selection x =
+  `visual_column * cell width`, cell measured by shaping "0" in `MONO_FONT`) instead of
+  shaping every row; editing view draws buffer lines only (no ghost rows), marks shown while
+  unmodified; `cx.processor` rows read the buffer; a `canvas` records the area and calls
+  `window.handle_input`; root key context `ConcedeEditing` while editing, code area `Editor`;
+  vertical scroll-follow first, horizontal later. Resume it, or drop it if the review changes
+  course.
+- Tests: ~310 green, clippy and fmt clean on `main`.
+- Across machines the remote `main` has been force-pushed before; a "forced update" on pull is
+  expected. Check the divergence (`git log main..origin/main` and back) before resetting.
+- Still open from 2026-12-03: is the `d` lines toggle worth keeping, is "may be affected" too
+  wide for `t`?
 
-Handoff habit (user, 2026-12-05): keep this file current after every step, so a cleared or
-summarized context can pick up from it alone.**optional agent team** (ADR 0027, `plans/agent-team.md`, user guide `docs/agent-team.md`):
-steps 0-3, i.e. `concede run "<task>"` with presets/custom roles, a model and count per role,
-a worktree + branch per run, a live view, a summary and replay. Tested live three times on a
-scratch repo. **Next: agent team step 4, the team in the app** (panel + agents' colours on the
-map), then editor step 2 (`plans/editor.md`; notes at the end of this file), then the
-grouped map's step 6. Overnight rule from the user: small decisions go the user-friendly way
-and are logged in the plan; big ones wait. Still open from 2026-12-03: is the `d` lines toggle
-worth keeping, and is "may be affected" too wide for `t`?**optional agent team** (ADR 0027, `plans/agent-team.md`): an orchestrator with
-sub-agents, roles/models/counts configurable, transparent instead of a black box. **Next: the
-agent team steps 0-4 in `plans/agent-team.md`** (overnight run: small decisions go the
-user-friendly way and are logged in the plan). Then editor step 2 (`plans/editor.md`: the
-editing surface; notes in this file's editor section), then the grouped map's step 6. Still
-open from 2026-12-03: is the `d` lines toggle worth keeping, and is "may be affected" too
-wide for `t`?**editor step 1, the text buffer in core**
-(`concede_core::text_buffer::TextBuffer`, 30 tests including a random-edit/undo-all byte check).
-**Next: editor step 2 in `plans/editor.md`, the editing surface at Level 4** (GPUI
-`EntityInputHandler`, caret, selection, mouse, scroll-follow, own key context). Step 2 needs
-UTF-16 offsets over the whole text for the input handler; add a per-line prefix sum to the
-buffer if converting by walking the lines is too slow on a 20k-line file. Then steps 3-7, then
-the grouped map's step 6 (Map / Plan / Code switch). Still open from 2026-12-03: is the `d`
-lines toggle worth keeping, and is "may be affected" too wide for `t`?*
+## Next: a thorough review (user, 2026-12-08), before any more building
+
+The user switched to Opus 5.5 and wants a step back: **review the whole plan and all the code,
+say how to improve it, and whether this is the right course or it should change.** No new
+features until the user has read the review and decided.
+
+How to do it:
+1. Read `docs/VISION.md`, `docs/STATUS.md`, every ADR in `docs/decisions/`, and `plans/*.md`.
+   Judge the plan against the thesis (agency, visual, real time, no context switch): what
+   serves it, what drifted (agent team, run overlay, grouped map, editor), what is missing
+   (live presence, reads capture, the fake agent / step D, the contract), and the order.
+2. Read the code: `crates/concede-core` (all modules), `crates/concede-cli`,
+   `crates/concede-app` (`main.rs` is ~2.9k lines; `arch_view`, `map_view`, `code_level`,
+   `team_view`, `run_view`, `workspace`). Look for: correctness bugs, logic in the app that
+   belongs in core, dead or duplicated code (old code mode `EditBuffer` vs `TextBuffer`),
+   oversized files, UI-thread work over 16 ms, test gaps, error handling, ChangeStore
+   discipline, dependency choices (e.g. `gix` for the change set).
+   Use subagents for the parallel reading if it helps; verify their findings before reporting.
+3. Write it up as a review for the user: findings ranked by impact, a recommendation on
+   course (continue / reorder / cut / change), and a concrete next plan. Publish it as an
+   artifact (the user will read and decide), plus a short summary in chat.
+4. Wait for the user's decision. Then update this file, `docs/STATUS.md` and the plans.
+
 
 **Privacy (user, 2026-12-03): publish nothing from the user's work.** No employer, client,
 product, project, file, branch or person names from the work repos in code, tests, docs, commit

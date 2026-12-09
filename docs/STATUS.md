@@ -261,9 +261,10 @@ you can get to work." Order:
     2026-12-07: `.concede/` bookkeeping stays out of the change set; the agent palette (app +
     CLI) skips the amber band so a coder's dot isn't read as change heat; and a committed run
     no longer reads as uncommitted in a live view (a `committed` stream line makes the app
-    re-read). **Next: the two remaining run-overlay follow-ups (Level 3 heat of its own; a
-    live run re-reading the map for new files); then editor step 2; then the grouped map's
-    step 6 (Map / Plan / Code switch).**
+    re-read). Editor step 2a done (2026-12-07: `TextBuffer` UTF-16 offsets, tab column
+    helpers, line-change journal); step 2b parked half-done on the local branch
+    `wip/editor-2b`. **Next (2026-12-08): a thorough review of the whole plan and all the
+    code, and whether to change course, before building more** (see the handoff).
 - **D.** Run an agent from a node: in-context prompt → Claude Code headless → live heat and
   decision-log capture (live presence v1).
 - **LLM-structured repos (ADR 0023):** after the fake agent, a one-off headless run proposes
