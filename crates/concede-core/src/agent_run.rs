@@ -347,13 +347,10 @@ impl Run {
     }
 
     fn relative(&self, path: &str) -> String {
-        if let Some(cwd) = &self.cwd {
-            let prefix = format!("{}/", cwd.trim_end_matches('/'));
-            if let Some(rest) = path.strip_prefix(&prefix) {
-                return rest.to_owned();
-            }
+        match &self.cwd {
+            Some(cwd) => relative_to(cwd, path),
+            None => path.to_owned(),
         }
-        path.to_owned()
     }
 
     /// Fold one stream line into the run and return what is worth showing.
@@ -915,6 +912,32 @@ pub fn latest_run(root: &Path) -> Option<PathBuf> {
         .map(|(_, path)| path)
 }
 
+/// `path` relative to `cwd` with `/` separators, or `path` unchanged when it isn't inside.
+/// Claude Code reports Windows paths with `\` and a drive letter (`C:\dev\app\a.cs`), so
+/// both separators count, and a Windows path compares without regard to case.
+fn relative_to(cwd: &str, path: &str) -> String {
+    let split = |p: &str| -> Vec<String> {
+        p.split(['/', '\\'])
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .collect()
+    };
+    let (base, full) = (split(cwd), split(path));
+    let windows = cwd.as_bytes().get(1) == Some(&b':');
+    let same = |a: &String, b: &String| {
+        if windows {
+            a.eq_ignore_ascii_case(b)
+        } else {
+            a == b
+        }
+    };
+    if full.len() > base.len() && base.iter().zip(&full).all(|(a, b)| same(a, b)) {
+        full[base.len()..].join("/")
+    } else {
+        path.to_owned()
+    }
+}
+
 /// Follows a saved run as it grows: each [`poll`](Self::poll) reads only what was added.
 #[derive(Debug, Clone)]
 pub struct RunTail {
@@ -922,8 +945,9 @@ pub struct RunTail {
     pub run: Run,
     /// Bytes read so far.
     offset: u64,
-    /// The start of a line whose end hasn't been written yet.
-    partial: String,
+    /// The start of a line whose end hasn't been written yet, as bytes: a poll can land in
+    /// the middle of a multi-byte character.
+    partial: Vec<u8>,
     /// When the file last grew.
     pub last_growth: Option<std::time::SystemTime>,
 }
@@ -934,7 +958,7 @@ impl RunTail {
             path: path.as_ref().to_owned(),
             run: Run::new(),
             offset: 0,
-            partial: String::new(),
+            partial: Vec::new(),
             last_growth: None,
         }
     }
@@ -960,15 +984,15 @@ impl RunTail {
             .read_to_end(&mut added)?;
         self.offset = len;
         self.last_growth = meta.modified().ok();
-        let text = format!("{}{}", self.partial, String::from_utf8_lossy(&added));
-        let (complete, rest) = match text.rfind('\n') {
-            Some(i) => (&text[..=i], &text[i + 1..]),
-            None => ("", text.as_str()),
-        };
-        for line in complete.lines() {
-            self.run.apply_line(line);
+        self.partial.extend_from_slice(&added);
+        // Only whole lines are decoded; a `\n` byte never occurs inside a UTF-8 character.
+        if let Some(end) = self.partial.iter().rposition(|&b| b == b'\n') {
+            let rest = self.partial.split_off(end + 1);
+            let complete = std::mem::replace(&mut self.partial, rest);
+            for line in String::from_utf8_lossy(&complete).lines() {
+                self.run.apply_line(line);
+            }
         }
-        self.partial = rest.to_owned();
         Ok(true)
     }
 }
@@ -1042,7 +1066,7 @@ pub struct ClaudeRunner;
 
 impl AgentRunner for ClaudeRunner {
     fn start(&self, command: &ClaudeCommand) -> std::io::Result<Box<dyn AgentProcess>> {
-        let mut child = Command::new(&command.program)
+        let mut child = Command::new(program_path(&command.program))
             .args(&command.args)
             .current_dir(&command.cwd)
             // The task is an argument; an open stdin makes claude wait for more.
@@ -1080,6 +1104,37 @@ impl AgentRunner for ClaudeRunner {
             stderr,
         }))
     }
+}
+
+/// On Windows, Rust looks only for `<program>.exe` on PATH, but an npm install of Claude Code
+/// puts a `claude.cmd` there. Find either; elsewhere (or with a path given) use it as is.
+fn program_path(program: &str) -> PathBuf {
+    if !cfg!(windows) || program.contains(['/', '\\']) {
+        return PathBuf::from(program);
+    }
+    let Some(path) = std::env::var_os("PATH") else {
+        return PathBuf::from(program);
+    };
+    find_program(
+        program,
+        std::env::split_paths(&path),
+        &["exe", "cmd", "bat"],
+    )
+    .unwrap_or_else(|| PathBuf::from(program))
+}
+
+/// The first `<dir>/<program>.<ext>` that is a file, trying every extension in each folder.
+fn find_program(
+    program: &str,
+    dirs: impl IntoIterator<Item = PathBuf>,
+    extensions: &[&str],
+) -> Option<PathBuf> {
+    dirs.into_iter().find_map(|dir| {
+        extensions
+            .iter()
+            .map(|ext| dir.join(format!("{program}.{ext}")))
+            .find(|candidate| candidate.is_file())
+    })
 }
 
 struct ClaudeProcess {
@@ -1615,5 +1670,63 @@ mod tests {
         };
         let error = ClaudeRunner.start(&command).err().expect("fails");
         assert!(error.to_string().contains("install Claude Code"));
+    }
+
+    #[test]
+    fn paths_become_relative_with_either_separator() {
+        assert_eq!(relative_to("/r/app", "/r/app/src/a.cs"), "src/a.cs");
+        assert_eq!(relative_to("/r/app/", "/r/app/src/a.cs"), "src/a.cs");
+        assert_eq!(relative_to("/r/app", "/r/other/a.cs"), "/r/other/a.cs");
+        assert_eq!(
+            relative_to("/r/app", "/r/application/a.cs"),
+            "/r/application/a.cs"
+        );
+        assert_eq!(
+            relative_to("/r/App", "/r/app/a.cs"),
+            "/r/app/a.cs",
+            "case counts on Unix"
+        );
+        assert_eq!(
+            relative_to(r"C:\dev\app", r"C:\dev\app\src\Orders\A.cs"),
+            "src/Orders/A.cs"
+        );
+        assert_eq!(relative_to(r"c:\Dev\App", r"C:\dev\app\A.cs"), "A.cs");
+        assert_eq!(relative_to("C:/dev/app", r"C:\dev\app\A.cs"), "A.cs");
+        assert_eq!(
+            relative_to(r"C:\dev\app", r"D:\dev\app\A.cs"),
+            r"D:\dev\app\A.cs"
+        );
+    }
+
+    #[test]
+    fn a_tail_keeps_a_character_split_across_polls() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("run.jsonl");
+        let line = r#"{"type":"concede","task":"Add → é","team":"solo"}"#.to_owned() + "\n";
+        let bytes = line.as_bytes();
+        let cut = line.find('→').unwrap() + 1; // inside the arrow's three bytes
+        std::fs::write(&path, &bytes[..cut]).unwrap();
+        let mut tail = RunTail::new(&path);
+        tail.poll().unwrap();
+        assert!(tail.run.header.is_none(), "half a line isn't read yet");
+        std::fs::write(&path, bytes).unwrap();
+        tail.poll().unwrap();
+        assert_eq!(
+            tail.run.header.as_ref().map(|h| h.task.as_str()),
+            Some("Add → é")
+        );
+    }
+
+    #[test]
+    fn programs_are_found_by_extension_in_path_order() {
+        let (a, b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        std::fs::write(b.path().join("claude.cmd"), "").unwrap();
+        let dirs = || [a.path().to_owned(), b.path().to_owned()];
+        let found = find_program("claude", dirs(), &["exe", "cmd"]);
+        assert_eq!(found, Some(b.path().join("claude.cmd")));
+        std::fs::write(a.path().join("claude.exe"), "").unwrap();
+        let found = find_program("claude", dirs(), &["exe", "cmd"]);
+        assert_eq!(found, Some(a.path().join("claude.exe")));
+        assert_eq!(find_program("nope", dirs(), &["exe"]), None);
     }
 }
