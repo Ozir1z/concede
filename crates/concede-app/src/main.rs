@@ -27,6 +27,7 @@ mod changes;
 mod code_level;
 mod heat;
 mod levels;
+mod live;
 mod map_view;
 mod run_view;
 mod snapshot;
@@ -947,9 +948,22 @@ impl ConcedeRoot {
     /// background work; it holds only a *weak* handle to the view (`this`), so a
     /// closed window doesn't keep the view alive, and `update` fails harmlessly.
     fn start_map_load(&mut self, cx: &mut Context<Self>) {
-        self.ws.map = map_view::MapState::Loading;
+        self.start_map_read(false, cx);
+    }
+
+    /// Read the Code Map again after files were added or removed, keeping the old map on
+    /// screen meanwhile and the level, selection and tree where they were (`live`).
+    pub(crate) fn start_map_reload(&mut self, cx: &mut Context<Self>) {
+        self.start_map_read(true, cx);
+    }
+
+    fn start_map_read(&mut self, keep_place: bool, cx: &mut Context<Self>) {
+        self.start_repo_watch(cx);
+        if !keep_place {
+            self.ws.map = map_view::MapState::Loading;
+            self.ws.loading_since = Instant::now();
+        }
         self.ws.pending_changes = None;
-        self.ws.loading_since = Instant::now();
         self.ws.map_generation += 1;
         let generation = self.ws.map_generation;
         let root = self.ws.root.clone();
@@ -983,6 +997,15 @@ impl ConcedeRoot {
                 }
                 if this.ws.map_generation != generation {
                     return; // a newer read started meanwhile
+                }
+                if keep_place && matches!(map, map_view::MapState::Ready(_)) {
+                    let place = live::MapPlace::take(&mut this.ws);
+                    this.ws.map = map;
+                    place.restore(&mut this.ws);
+                    this.project_heat();
+                    this.primed = false;
+                    cx.notify();
+                    return;
                 }
                 this.ws.map = map;
                 if let map_view::MapState::Ready(loaded) = &this.ws.map {
@@ -2679,6 +2702,7 @@ fn main() {
                 view.start_map_load(cx);
                 view.start_inbox_load(None, cx);
                 view.start_team_watch(cx);
+                view.start_live_tick(cx);
                 view
             });
             snapshot::press_keys(view.downgrade(), window, cx);

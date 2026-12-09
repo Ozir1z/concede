@@ -60,6 +60,29 @@ impl TreePanel {
         self.cursor = None;
     }
 
+    /// The folds and the cursor, by node key ([`FileTree::keys`]), to carry over a re-read.
+    pub(crate) fn place(&self, tree: &FileTree) -> (Vec<String>, Option<String>) {
+        let keys = tree.keys();
+        let key = |i: usize| keys.get(i).cloned();
+        (
+            self.open.iter().filter_map(|&i| key(i)).collect(),
+            self.cursor.and_then(key),
+        )
+    }
+
+    /// Fold and point the panel as [`place`](Self::place) said, on a re-read `tree`; nodes
+    /// that are gone are dropped.
+    pub(crate) fn restore(&mut self, tree: &FileTree, open: &[String], cursor: Option<&str>) {
+        let index: std::collections::HashMap<String, usize> = tree
+            .keys()
+            .into_iter()
+            .enumerate()
+            .map(|(i, k)| (k, i))
+            .collect();
+        self.open = open.iter().filter_map(|k| index.get(k).copied()).collect();
+        self.cursor = cursor.and_then(|k| index.get(k).copied());
+    }
+
     /// Put the cursor on `at`, unfold what is around it and scroll it into view.
     fn reveal(&mut self, tree: &FileTree, at: usize, strategy: ScrollStrategy) {
         self.open.extend(tree.ancestors(at));

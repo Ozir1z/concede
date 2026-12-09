@@ -145,6 +145,12 @@ pub(crate) struct Workspace {
     pub(crate) changes_all: Option<concede_core::BranchChanges>,
     /// When a live run's change set was last asked for again (`run_view::follow_live_run`).
     pub(crate) refreshed_at: Option<std::time::Instant>,
+    /// Watches the repository for edits (`live`); `None` until started, or if it can't.
+    pub(crate) watcher: Option<concede_core::RepoWatcher>,
+    /// A watcher is being started in the background.
+    pub(crate) watch_starting: bool,
+    /// What the watcher saw that hasn't been read again yet.
+    pub(crate) stale: concede_core::Refresh,
 }
 
 /// Swap the parked workspace `id` with `active`, which is parked in its place. `false`
@@ -228,6 +234,9 @@ impl Workspace {
             open_after_load: None,
             changes_all: None,
             refreshed_at: None,
+            watcher: None,
+            watch_starting: false,
+            stale: concede_core::Refresh::default(),
         }
     }
 

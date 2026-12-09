@@ -187,6 +187,21 @@ impl FileTree {
             .position(|n| matches!(&n.kind, TreeKind::Project(p) if p == id))
     }
 
+    /// A name for every node that survives a re-read of the tree: the names from the top
+    /// down to it, joined by `/` (node indices shift as soon as a file is added). Parents
+    /// come before their children, so one pass builds them all.
+    pub fn keys(&self) -> Vec<String> {
+        let mut keys: Vec<String> = Vec::with_capacity(self.nodes.len());
+        for node in &self.nodes {
+            let key = match node.parent {
+                Some(parent) => format!("{}/{}", keys[parent], node.name),
+                None => node.name.clone(),
+            };
+            keys.push(key);
+        }
+        keys
+    }
+
     /// The nodes around `at`, innermost first.
     pub fn ancestors(&self, at: usize) -> impl Iterator<Item = usize> + '_ {
         std::iter::successors(self.nodes[at].parent, |&p| self.nodes[p].parent)
@@ -244,6 +259,24 @@ mod tests {
                 format!("{}{}", "  ".repeat(n.depth), n.name)
             })
             .collect()
+    }
+
+    #[test]
+    fn keys_name_nodes_by_their_path_and_survive_a_new_file() {
+        let before = build(&["src/Web/Web.csproj", "src/Web/Order.cs"]);
+        let after = build(&[
+            "src/Web/Web.csproj",
+            "src/Web/Basket.cs",
+            "src/Web/Order.cs",
+        ]);
+        let order = |tree: &FileTree| tree.find(&p("src/Web/Order.cs")).unwrap();
+        let (old_keys, new_keys) = (before.keys(), after.keys());
+        assert_eq!(old_keys.len(), before.nodes.len());
+        assert_ne!(order(&before), order(&after), "the index moved");
+        assert_eq!(old_keys[order(&before)], new_keys[order(&after)]);
+        assert!(old_keys[order(&before)].ends_with("/Order.cs"));
+        let unique: BTreeSet<&String> = new_keys.iter().collect();
+        assert_eq!(unique.len(), new_keys.len());
     }
 
     fn all(tree: &FileTree) -> BTreeSet<usize> {

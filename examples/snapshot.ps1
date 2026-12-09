@@ -17,6 +17,7 @@
   ./examples/snapshot.ps1 "C:\dev\SomeRepo" scratch/shot.png "changes"
   ./examples/snapshot.ps1 "C:\dev\SomeRepo" scratch/code.png "change=0" -Size 1500x950
   ./examples/snapshot.ps1 "C:\dev\SomeRepo" scratch/keys.png "keys=j,j,j"
+  ./examples/snapshot.ps1 "C:\dev\SomeRepo" scratch/live.png "keys=j" -Settle 8
   ./examples/snapshot.ps1 "C:\dev\SomeRepo" scratch/drag.png "" -Drag 300,900,600,900
 #>
 param(
@@ -25,6 +26,8 @@ param(
     [string] $Tokens = "",
     [string] $Size = "1500x950",
     [int] $WaitSeconds = 6,
+    # After the keys, keep the app open this long (to watch something land live).
+    [int] $Settle = 0,
     [int[]] $Drag = @()
 )
 
@@ -89,6 +92,7 @@ try {
     if ($proc.MainWindowHandle -eq [IntPtr]::Zero) { throw "No window appeared" }
     if ($Tokens -match "(^|\s)keys=") {
         if (-not (Watch-Log 120 "concede: keys done")) { throw "The keys weren't all pressed" }
+        if ($Settle -gt 0) { [void](Watch-Log $Settle "") }
     } else {
         [void](Watch-Log $WaitSeconds "")
     }
