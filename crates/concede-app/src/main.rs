@@ -1157,7 +1157,7 @@ impl ConcedeRoot {
             changes
         };
         let components = loaded.arch.as_ref().map(|a| &a.components);
-        let heat = map_view::change_heat(changes, components);
+        let heat = map_view::change_heat(changes, components, &loaded.code);
         // A read the watcher asked for: where change just landed pulses once.
         if std::mem::take(&mut self.ws.pulse_next)
             && let Some(before) = &loaded.heat
@@ -2071,7 +2071,17 @@ impl ConcedeRoot {
         match (self.ws.view, self.ws.zoom, self.ws.structure()) {
             (View::Map, ZoomLevel::Structure, Some(map)) => {
                 let types = map.nodes().filter(|n| n.kind.is_type()).count();
-                format!("{} files · {types} types", map.files.len())
+                let changed = self.ws.heat().map_or(0, |h| {
+                    map.nodes()
+                        .filter(|n| n.kind.is_type())
+                        .filter(|n| h.node(&n.id, self.ws.change_layer).is_some())
+                        .count()
+                });
+                let mut text = format!("{} files · {types} types", map.files.len());
+                if changed > 0 {
+                    text.push_str(&format!(" · {changed} changed"));
+                }
+                text
             }
             (View::Map, ..) => String::new(),
             (View::Stories, ..) => format!(

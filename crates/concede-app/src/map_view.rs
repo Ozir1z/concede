@@ -61,6 +61,9 @@ pub(crate) struct ChangeHeat {
     components: BTreeMap<String, Heat>,
     /// Heat by component id: uncommitted only.
     live: BTreeMap<String, Heat>,
+    /// Heat by map node id (Level 3), both layers like the components'.
+    nodes: BTreeMap<String, Heat>,
+    live_nodes: BTreeMap<String, Heat>,
     /// Changed lines across everything / the uncommitted layer, and the components the
     /// uncommitted layer touches, for the bar.
     pub(crate) total_lines: u32,
@@ -127,6 +130,17 @@ impl ChangeHeat {
         }
         match layer {
             ChangeLayer::All => self.components.get(id).map(|h| (*h, false)),
+            ChangeLayer::Uncommitted => None,
+        }
+    }
+
+    /// A map node's heat as drawn under `layer`, like [`ChangeHeat::component`].
+    pub(crate) fn node(&self, id: &str, layer: ChangeLayer) -> Option<(Heat, bool)> {
+        if let Some(live) = self.live_nodes.get(id) {
+            return Some((*live, true));
+        }
+        match layer {
+            ChangeLayer::All => self.nodes.get(id).map(|h| (*h, false)),
             ChangeLayer::Uncommitted => None,
         }
     }
@@ -211,13 +225,21 @@ fn lines_by_file(changes: &concede_core::ChangeSet) -> BTreeMap<RepoPath, u32> {
     by_file
 }
 
-/// Roll a branch's change set up for the view: both layers' component heat, totals and
-/// the Changes list. Cheap (a pass over the changed spans), so it can run on the UI thread
-/// when the change set arrives.
+/// Roll a branch's change set up for the view: both layers' component and node heat,
+/// totals and the Changes list. Cheap (a pass over the changed spans, and one over the
+/// nodes looking up their own files' spans), so it runs on the UI thread when the change
+/// set arrives; `CONCEDE_FRAME_TRACE` logs how long it took.
 pub(crate) fn change_heat(
     branch: concede_core::BranchChanges,
     components: Option<&concede_core::ComponentMap>,
+    code: &concede_core::CodeMap,
 ) -> ChangeHeat {
+    let started = std::time::Instant::now();
+    let nodes = branch.changes.node_heat(code);
+    let live_nodes = branch.uncommitted.node_heat(code);
+    if std::env::var_os("CONCEDE_FRAME_TRACE").is_some() {
+        eprintln!("concede: node heat in {:.1?}", started.elapsed());
+    }
     let heat_of = |set: &concede_core::ChangeSet| {
         components
             .map(|c| set.component_heat(c))
@@ -247,6 +269,8 @@ pub(crate) fn change_heat(
     });
     ChangeHeat {
         components: components_heat,
+        nodes,
+        live_nodes,
         live_components: live.len(),
         live,
         total_lines: files.iter().map(|f| f.lines).sum(),
@@ -605,6 +629,7 @@ impl ConcedeRoot {
             )
             .child(div().text_lg().child(node.name.clone()))
             .child(div().text_sm().text_color(rgb(FAINT)).child(summary))
+            .children(self.changed_types_note(node))
             .when(selected, |d| d.child(painter.reveal_marker()));
 
         // Away from the selection everything is a chip. So it is in a namespace too big to
@@ -648,6 +673,8 @@ impl ConcedeRoot {
         let sight = self.ws.sight.as_ref();
         let blind = sight.and_then(|s| s.blind_spot(node)).is_some();
         let read = !blind && sight.is_some_and(|s| s.read_only(node));
+        // Change heat, like Level 1's boxes: the border says it changed, the fill how much.
+        let heat = self.node_heat(node);
 
         let click_path = path.clone();
         let header = div()
@@ -746,7 +773,24 @@ impl ConcedeRoot {
                     .items_center()
                     .text_xs()
                     .text_color(rgb(FAINT))
-                    .child(format!("+{} more", members - shown)),
+                    .child(format!("+{} more", members - shown))
+                    // A hidden member that changed must not hide the change.
+                    .children({
+                        let hidden: Vec<(Heat, bool)> = node.children[shown..]
+                            .iter()
+                            .filter_map(|m| self.node_heat(m))
+                            .collect();
+                        let loudest = hidden
+                            .iter()
+                            .copied()
+                            .max_by_key(|(h, loud)| (*loud, h.unreviewed));
+                        loudest.map(|l| {
+                            div()
+                                .ml_1()
+                                .text_color(rgb(heat_edge(l)))
+                                .child(format!("· {} changed", hidden.len()))
+                        })
+                    }),
             );
         }
 
@@ -756,10 +800,12 @@ impl ConcedeRoot {
             .when(nested, |d| d.w_full())
             .when(!nested, |d| d.w(px(CARD_WIDTH)))
             .rounded_md()
-            .bg(rgb(PANEL))
+            .bg(rgb(heat_fill(PANEL, heat)))
             .border_1()
             .border_color(rgb(if selected {
                 ACCENT
+            } else if let Some(heat) = heat {
+                heat_edge(heat)
             } else if blind {
                 crate::sight::BLIND_COLOR
             } else if read {
@@ -787,7 +833,10 @@ impl ConcedeRoot {
     ) -> AnyElement {
         let click_path = path;
         let sight = self.ws.sight.as_ref();
-        let border = if sight.and_then(|s| s.blind_spot(node)).is_some() {
+        let heat = self.node_heat(node);
+        let border = if let Some(heat) = heat {
+            heat_edge(heat)
+        } else if sight.and_then(|s| s.blind_spot(node)).is_some() {
             crate::sight::BLIND_COLOR
         } else if sight.is_some_and(|s| s.read_only(node)) {
             crate::sight::READ_COLOR
@@ -802,7 +851,7 @@ impl ConcedeRoot {
             .px_2()
             .py_0p5()
             .rounded_md()
-            .bg(rgb(PANEL))
+            .bg(rgb(heat_fill(PANEL, heat)))
             .border_1()
             .border_color(rgb(border))
             .cursor_pointer()
@@ -830,6 +879,7 @@ impl ConcedeRoot {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let selected = painter.selected == path.as_slice();
+        let heat = self.node_heat(node);
         let click_path = path;
         div()
             .id(("map-node", painter.id()))
@@ -841,7 +891,21 @@ impl ConcedeRoot {
             .h(px(ROW_HEIGHT))
             .text_sm()
             .cursor_pointer()
+            .when(!selected && heat.is_some(), |d| {
+                d.bg(rgb(heat_fill(PANEL, heat)))
+            })
             .when(selected, |d| d.bg(rgb(ROW_SELECTED)))
+            // Rows have no border, so a changed one gets an edge in the change colour: the
+            // fill alone is too faint for a small change.
+            .children(heat.map(|h| {
+                div()
+                    .absolute()
+                    .left_0()
+                    .top_0()
+                    .bottom_0()
+                    .w(px(2.0))
+                    .bg(rgb(heat_edge(h)))
+            }))
             .when(!selected, |d| d.hover(|s| s.bg(rgb(ROW_HOVER))))
             .on_click(
                 cx.listener(move |this, ev: &gpui::ClickEvent, _window, cx| {
@@ -875,6 +939,55 @@ impl ConcedeRoot {
             )
             .when(selected, |d| d.child(painter.reveal_marker()))
             .into_any_element()
+    }
+}
+
+impl ConcedeRoot {
+    /// A node's change heat under the current layer: `(heat, loud)`.
+    pub(crate) fn node_heat(&self, node: &MapNode) -> Option<(Heat, bool)> {
+        self.ws.heat()?.node(&node.id, self.ws.change_layer)
+    }
+
+    /// How many types under `node` changed, in their change colour (`None`: none did).
+    fn changed_types_note(&self, node: &MapNode) -> Option<AnyElement> {
+        let heat = self.ws.heat()?;
+        let changed: Vec<(Heat, bool)> = node
+            .descendants()
+            .filter(|n| n.kind.is_type())
+            .filter_map(|n| heat.node(&n.id, self.ws.change_layer))
+            .collect();
+        if changed.is_empty() {
+            return None;
+        }
+        let loudest = changed
+            .iter()
+            .copied()
+            .max_by_key(|(h, loud)| (*loud, h.unreviewed))?;
+        Some(
+            div()
+                .text_sm()
+                .text_color(rgb(heat_edge(loudest)))
+                .child(format!("· {} changed", changed.len()))
+                .into_any_element(),
+        )
+    }
+}
+
+/// A changed node's fill: loud for uncommitted work, quiet for the branch's commits.
+fn heat_fill(base: u32, heat: Option<(Heat, bool)>) -> u32 {
+    match heat {
+        Some((h, true)) => crate::heat::heat_bg(base, h),
+        Some((h, false)) => crate::heat::quiet_bg(base, h),
+        None => base,
+    }
+}
+
+/// A changed node's border.
+fn heat_edge((heat, loud): (Heat, bool)) -> u32 {
+    if loud {
+        crate::heat::heat_color(heat)
+    } else {
+        crate::heat::quiet_border(heat)
     }
 }
 
