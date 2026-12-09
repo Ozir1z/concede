@@ -170,6 +170,7 @@ impl ConcedeRoot {
                     short: node.name.clone(),
                     component: None,
                     location: None,
+                    uses: Vec::new(),
                 }),
             }
         };
@@ -184,7 +185,10 @@ impl ConcedeRoot {
                     .then(|| self.ws.structure()?.node(&self.ws.map_selected))
                     .flatten();
                 match node {
-                    Some(node) => Some(NodeTarget::from_node(node, component)),
+                    Some(node) => Some(match self.ws.code_map() {
+                        Some(map) => NodeTarget::from_node(node, component).with_uses(map),
+                        None => NodeTarget::from_node(node, component),
+                    }),
                     None => self.ws.component.and_then(box_target),
                 }
             }

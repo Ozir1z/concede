@@ -8,7 +8,7 @@
 use std::path::Path;
 
 use crate::agent_team::{TeamFile, TeamOverrides};
-use crate::code_map::{Location, MapNode};
+use crate::code_map::{CodeMap, Location, MapNode};
 use crate::components::Component;
 use crate::concede::Concede;
 
@@ -29,6 +29,9 @@ pub struct NodeTarget {
     pub component: Option<String>,
     /// Where it's declared (the first site of a partial type; a project's file).
     pub location: Option<Location>,
+    /// Where types it uses are declared (a few; empty when unknown). The fake agent reads
+    /// the first, like a real agent looking up what it works with.
+    pub uses: Vec<Location>,
 }
 
 impl NodeTarget {
@@ -45,7 +48,27 @@ impl NodeTarget {
             short: short_name(&node.name).to_owned(),
             component: component.map(str::to_owned),
             location: node.locations.first().cloned(),
+            uses: Vec::new(),
         }
+    }
+
+    /// Fill in [`NodeTarget::uses`] from `map`: the types the node (or, for a member, its
+    /// type) depends on, at most [`MAX_USES`], other files first.
+    pub fn with_uses(mut self, map: &CodeMap) -> Self {
+        let id = self.name.as_str();
+        let own = self.location.as_ref().map(|l| l.path.clone());
+        let mut found: Vec<Location> = map
+            .edges
+            .iter()
+            .filter(|e| e.from == id || id.starts_with(&format!("{}.", e.from)))
+            .filter_map(|e| map.nodes().find(|n| n.id == e.to))
+            .filter_map(|n| n.locations.first().cloned())
+            .collect();
+        found.sort_by_key(|l| Some(&l.path) == own.as_ref());
+        found.dedup();
+        found.truncate(MAX_USES);
+        self.uses = found;
+        self
     }
 
     /// A project (a Level 1 box).
@@ -61,6 +84,7 @@ impl NodeTarget {
                     path: component.project_file.clone(),
                     lines,
                 }),
+            uses: Vec::new(),
         }
     }
 
@@ -74,6 +98,9 @@ impl NodeTarget {
         label
     }
 }
+
+/// How many [`NodeTarget::uses`] are kept.
+pub const MAX_USES: usize = 3;
 
 /// `Repository<T>` → `Repository`, `Shop.Orders` → `Orders`.
 fn short_name(name: &str) -> &str {
@@ -254,6 +281,30 @@ mod tests {
     use crate::code_map::CodeMap;
     use crate::model::RepoPath;
 
+    #[test]
+    fn a_target_knows_what_it_uses() {
+        let files = [
+            ("Item.cs", "namespace S { class Item { } }"),
+            (
+                "Order.cs",
+                "namespace S { class Order { Item Get() { return null; } } }",
+            ),
+        ];
+        let map =
+            CodeMap::from_sources(files.iter().map(|(p, s)| (RepoPath::new(*p).unwrap(), *s)));
+        let order = map.nodes().find(|n| n.id == "S.Order").unwrap();
+        let target = NodeTarget::from_node(order, None).with_uses(&map);
+        let paths: Vec<&str> = target.uses.iter().map(|l| l.path.as_str()).collect();
+        assert_eq!(paths, ["Item.cs"]);
+        let item = map.nodes().find(|n| n.id == "S.Item").unwrap();
+        assert!(
+            NodeTarget::from_node(item, None)
+                .with_uses(&map)
+                .uses
+                .is_empty()
+        );
+    }
+
     const ORDER: &str = "namespace Shop.Orders\n{\n    class Order\n    {\n        void Submit()\n        {\n        }\n    }\n}\n";
 
     fn order_submit() -> MapNode {
@@ -309,7 +360,7 @@ mod tests {
             &format!("{}:src/Shop/Order.cs", end.session.paths.branch),
         ]);
         assert!(
-            committed.contains("// TODO(fake agent): Add a retry\n    class Order"),
+            committed.contains("class Order // TODO(fake agent): Add a retry"),
             "{committed}"
         );
         assert!(!end.is_error);

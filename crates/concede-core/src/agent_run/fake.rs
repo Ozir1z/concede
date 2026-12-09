@@ -109,9 +109,11 @@ impl AgentRunner for FakeRunner {
 }
 
 /// The fake agent's script for `target`, given its file's `text` (`None`: not found).
-/// It reads the file, searches for the short name, then puts a TODO comment with the
-/// intent above the declaration (inside a project file, below its first line), and says
-/// plainly that it is the fake agent.
+/// It reads the file and one type the target uses, searches for the short name, then
+/// appends a TODO comment with the intent to the declaration's first line, and says
+/// plainly that it is the fake agent. The edit modifies an existing line, so the code that
+/// uses the target counts as affected; it never reads those users, so they show as blind
+/// spots (ADR 0024).
 pub fn node_script(target: &NodeTarget, intent: &str, text: Option<&str>) -> Vec<String> {
     let intent_line = intent.lines().next().unwrap_or("").trim();
     let mut lines = vec![
@@ -166,6 +168,13 @@ pub fn node_script(target: &NodeTarget, intent: &str, text: Option<&str>) -> Vec
         );
         tool(&mut lines, id, "(file contents)");
     }
+    if let Some(used) = target.uses.first() {
+        let id = say(
+            &mut lines,
+            tool_block("Read", serde_json::json!({"file_path": used.path.as_str()})),
+        );
+        tool(&mut lines, id, "(file contents)");
+    }
     let id = say(
         &mut lines,
         tool_block(
@@ -208,9 +217,9 @@ fn tool_block(name: &str, input: Value) -> Value {
     serde_json::json!({"type": "tool_use", "id": "", "name": name, "input": input})
 }
 
-/// The `(old_string, new_string)` that puts a TODO comment for `intent` at `line` (1-based)
-/// of `file`: above it in code, below it in an XML project file. `old_string` grows by
-/// following lines until it is unique in `text`.
+/// The `(old_string, new_string)` that appends a TODO comment for `intent` to `line`
+/// (1-based) of `file`: `//` in code, `<!-- -->` in an XML project file. `old_string` grows
+/// by following lines until it is unique in `text`.
 fn marker_edit(file: &str, text: &str, line: u32, intent: &str) -> Option<(String, String)> {
     let text = text.replace("\r\n", "\n");
     let all: Vec<&str> = text.split('\n').collect();
@@ -228,16 +237,12 @@ fn marker_edit(file: &str, text: &str, line: u32, intent: &str) -> Option<(Strin
         return None;
     }
     let first = all[start];
-    let indent: String = first.chars().take_while(|c| c.is_whitespace()).collect();
-    let new = if xml {
-        let note = intent.replace("--", "-");
-        format!(
-            "{first}\n{indent}  <!-- TODO(fake agent): {note} -->{}",
-            &old[first.len()..]
-        )
+    let note = if xml {
+        format!(" <!-- TODO(fake agent): {} -->", intent.replace("--", "-"))
     } else {
-        format!("{indent}// TODO(fake agent): {intent}\n{old}")
+        format!(" // TODO(fake agent): {intent}")
     };
+    let new = format!("{}{note}{}", first.trim_end(), &old[first.len()..]);
     Some((old, new))
 }
 
@@ -566,6 +571,10 @@ mod tests {
                 path: RepoPath::new(path).unwrap(),
                 lines: crate::model::LineRange::new(line, line + 2).unwrap(),
             }),
+            uses: vec![crate::code_map::Location {
+                path: RepoPath::new("Item.cs").unwrap(),
+                lines: crate::model::LineRange::new(1, 1).unwrap(),
+            }],
         }
     }
 
@@ -578,15 +587,19 @@ mod tests {
         let run = follow_run(&runner, &command(dir.path()), None, |_, _| {}).unwrap();
         let marked = source.replace(
             "    class Order\r\n",
-            "    // TODO(fake agent): Add a retry\r\n    class Order\r\n",
+            "    class Order // TODO(fake agent): Add a retry\r\n",
         );
         assert_eq!(
             std::fs::read_to_string(dir.path().join("Order.cs")).unwrap(),
             marked,
-            "marked above the declaration, CRLF kept"
+            "marked on the declaration's line, CRLF kept"
         );
         assert_eq!(run.files_edited(), ["Order.cs"]);
-        assert_eq!(run.lead().read, ["Order.cs"]);
+        assert_eq!(
+            run.lead().read,
+            ["Order.cs", "Item.cs"],
+            "and a type it uses"
+        );
         assert!(run.result.is_some());
     }
 
@@ -595,16 +608,13 @@ mod tests {
         let text = "  {\n  }\n  {\n  x\n";
         let (old, new) = marker_edit("A.cs", text, 3, "do it").unwrap();
         assert_eq!(old, "  {\n  x");
-        assert_eq!(new, "  // TODO(fake agent): do it\n  {\n  x");
+        assert_eq!(new, "  { // TODO(fake agent): do it\n  x");
         assert_eq!(marker_edit("A.cs", "a\na", 2, "x"), None, "never unique");
         assert_eq!(marker_edit("A.cs", "a\n", 9, "x"), None, "past the end");
         let project = "<Project Sdk=\"x\">\n</Project>\n";
         let (old, new) = marker_edit("Shop.csproj", project, 1, "a -- b").unwrap();
         assert_eq!(old, "<Project Sdk=\"x\">");
-        assert_eq!(
-            new,
-            "<Project Sdk=\"x\">\n  <!-- TODO(fake agent): a - b -->"
-        );
+        assert_eq!(new, "<Project Sdk=\"x\"> <!-- TODO(fake agent): a - b -->");
     }
 
     #[test]

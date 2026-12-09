@@ -689,7 +689,8 @@ impl ConcedeRoot {
                         .flex_none()
                         .text_xs()
                         .text_color(rgb(crate::sight::BLIND_COLOR))
-                        .child("no recorded read"),
+                        // Short, so the name keeps its room; the bars say "no recorded read".
+                        .child("unread"),
                 )
             })
             .when(read, |d| {

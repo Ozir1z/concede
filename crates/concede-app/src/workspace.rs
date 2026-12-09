@@ -304,6 +304,14 @@ impl Workspace {
 
     /// The structure Level 3 shows: one component's slice when zoomed in, else the
     /// whole repository.
+    /// The whole repository's code map, once read.
+    pub(crate) fn code_map(&self) -> Option<&CodeMap> {
+        match &self.map {
+            map_view::MapState::Ready(loaded) => Some(&loaded.code),
+            _ => None,
+        }
+    }
+
     pub(crate) fn structure(&self) -> Option<&CodeMap> {
         let map_view::MapState::Ready(loaded) = &self.map else {
             return None;

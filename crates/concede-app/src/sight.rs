@@ -182,6 +182,14 @@ impl ConcedeRoot {
 
     /// Work out what the task on screen saw and missed, from what is in memory.
     pub(crate) fn update_sight(&mut self) {
+        let started = std::time::Instant::now();
+        self.work_out_sight();
+        if std::env::var_os("CONCEDE_FRAME_TRACE").is_some() {
+            eprintln!("concede: sight worked out in {:.1?}", started.elapsed());
+        }
+    }
+
+    fn work_out_sight(&mut self) {
         let changed = self.changed_files();
         let seen = if self.ws.run.is_some() {
             let ours = self.team.run().filter(|run| {
