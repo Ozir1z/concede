@@ -39,11 +39,12 @@ pub mod watch;
 
 pub use agent_run::{
     AGENT_VAR, AgentKind, AgentProcess, AgentRunner, AgentState, AgentStatus, ClaudeRunner,
-    Cleanup, FAKE_PACE, FAKE_PACE_VAR, FakeRunner, NodeTarget, Pruned, ReplayRunner, Run, RunEvent,
-    RunExit, RunFile, RunFileSource, RunHeader, RunOutcome, RunPaths, RunSession, RunTail, Step,
-    StepKind, committed_line, denial_hint, duplicate_memory, fake_pace, follow_run,
-    is_decision_log_file, latest_run, prune_runs, run_base, run_file, run_id, run_line_counts,
-    run_slug, shorten,
+    Cleanup, FAKE_PACE, FAKE_PACE_VAR, FakeRunner, MapRun, MapRunEnd, NodeTarget, Pruned,
+    ReplayRunner, Run, RunEvent, RunExit, RunFile, RunFileSource, RunHeader, RunOutcome, RunPaths,
+    RunSession, RunTail, Step, StepKind, choose_agent, claude_installed, committed_line,
+    default_agent, denial_hint, duplicate_memory, fake_pace, follow_run, is_decision_log_file,
+    latest_run, node_script, prune_runs, run_base, run_file, run_id, run_line_counts, run_slug,
+    shorten, task_prompt,
 };
 pub use agent_team::{ClaudeCommand, Preset, Role, Team, TeamError, TeamFile, TeamOverrides};
 pub use change_set::{

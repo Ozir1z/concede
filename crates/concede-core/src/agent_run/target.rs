@@ -5,8 +5,16 @@
 //! intent. The agent gets the intent as the first line (it also names the run and its
 //! commit) and the node as context below it.
 
+use std::path::Path;
+
+use crate::agent_team::{TeamFile, TeamOverrides};
 use crate::code_map::{Location, MapNode};
 use crate::components::Component;
+use crate::concede::Concede;
+
+use super::fake::FakeRunner;
+use super::process::ClaudeRunner;
+use super::session::{RunOutcome, RunSession};
 
 /// What the agent is pointed at: the node selected on the map.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -154,16 +162,103 @@ pub fn choose_agent() -> AgentKind {
     default_agent(env.as_deref(), super::process::claude_installed())
 }
 
+/// A run started from the map: the intent, the node, the agent and where it works.
+#[derive(Debug, Clone)]
+pub struct MapRun {
+    pub intent: String,
+    pub target: Option<NodeTarget>,
+    pub agent: AgentKind,
+    /// In the checkout itself instead of a worktree and branch of its own.
+    pub here: bool,
+    /// The fake agent's pause between turns (`fake_pace()` reads the user's choice).
+    pub pace: std::time::Duration,
+}
+
+/// How a [`MapRun`] ended.
+#[derive(Debug, Clone)]
+pub struct MapRunEnd {
+    pub session: RunSession,
+    pub outcome: RunOutcome,
+    /// The agent's final answer, if it gave one.
+    pub result: Option<String>,
+    pub is_error: bool,
+}
+
+impl MapRun {
+    /// Run it from start to end in the repository at `root`, with the team from its
+    /// `.concede/agents.toml` (none: one agent). `timestamp` (`YYYYMMDD-HHMMSS`) names the
+    /// run; `on_begun` hears once its folder exists, before the agent starts. Blocks for the
+    /// whole run: call it on a thread of its own.
+    pub fn run(
+        &self,
+        root: &Path,
+        timestamp: &str,
+        on_begun: impl FnOnce(&RunSession),
+    ) -> std::result::Result<MapRunEnd, String> {
+        // Absolute: git resolves the worktree's path against the repository, so a relative
+        // root (`concede-app scratch/repo`) would nest the worktree inside itself, and the
+        // stream's `cwd` must name the folder from anywhere.
+        let root = std::path::absolute(root).map_err(|e| format!("{}: {e}", root.display()))?;
+        let root = root.as_path();
+        let concede = Concede::open(root).map_err(|e| e.to_string())?;
+        let mut team = TeamFile::load(root)
+            .and_then(|file| file.resolve(&TeamOverrides::default()))
+            .map_err(|e| format!("{}: {e}", crate::agent_team::TEAM_CONFIG))?;
+        let task = task_prompt(&self.intent, self.target.as_ref());
+        let session = RunSession::new(&concede, &task, &mut team, self.here, timestamp)
+            .map_err(|e| e.to_string())?;
+        session.begin(&concede).map_err(|e| e.to_string())?;
+        on_begun(&session);
+        let run = match (self.agent, &self.target) {
+            (AgentKind::Fake, target) => {
+                let mut runner = match target {
+                    Some(target) => FakeRunner::for_node(target.clone(), &self.intent),
+                    None => FakeRunner::new(&node_script_without_target(&self.intent)),
+                };
+                runner.delay = self.pace;
+                session.follow(&concede, &runner, |_, _| {})
+            }
+            (AgentKind::Claude, _) => session.follow(&concede, &ClaudeRunner, |_, _| {}),
+        }
+        .map_err(|e| e.to_string())?;
+        let outcome = session.finish(&concede, &run);
+        Ok(MapRunEnd {
+            session,
+            outcome,
+            result: run.result.clone(),
+            is_error: run.is_error,
+        })
+    }
+}
+
+/// The fake agent's whole script when nothing is selected: it says so and stops.
+fn node_script_without_target(intent: &str) -> String {
+    let say = format!(
+        "I'm the fake agent (no model). Select a type, member or project first, then \"{}\".",
+        intent.lines().next().unwrap_or("").trim()
+    );
+    [
+        serde_json::json!({"type": "system", "subtype": "init", "cwd": ".", "model": "fake"}),
+        serde_json::json!({"type": "assistant", "message": {"id": "fake-1", "model": "fake",
+            "content": [{"type": "text", "text": say}]}}),
+        serde_json::json!({"type": "result", "subtype": "success", "is_error": false,
+            "result": say}),
+    ]
+    .map(|v| v.to_string())
+    .join("\n")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::code_map::CodeMap;
     use crate::model::RepoPath;
 
+    const ORDER: &str = "namespace Shop.Orders\n{\n    class Order\n    {\n        void Submit()\n        {\n        }\n    }\n}\n";
+
     fn order_submit() -> MapNode {
         let path = RepoPath::new("src/Shop/Order.cs").unwrap();
-        let source = "namespace Shop.Orders\n{\n    class Order\n    {\n        void Submit()\n        {\n        }\n    }\n}\n";
-        let map = CodeMap::from_sources([(path, source)]);
+        let map = CodeMap::from_sources([(path, ORDER)]);
         let order = &map.roots[0].children[0];
         order.children[0].clone()
     }
@@ -183,6 +278,41 @@ mod tests {
             "{prompt}"
         );
         assert_eq!(task_prompt("Just this", None), "Just this");
+    }
+
+    #[test]
+    fn a_fake_map_run_marks_the_node_and_commits_on_its_branch() {
+        let repo = crate::git::tests::TestRepo::new();
+        repo.write("src/Shop/Order.cs", ORDER);
+        repo.commit_all("base");
+        let path = RepoPath::new("src/Shop/Order.cs").unwrap();
+        let map = CodeMap::from_sources([(path, ORDER)]);
+        let order = &map.roots[0].children[0];
+        let start = MapRun {
+            intent: "Add a retry".to_owned(),
+            target: Some(NodeTarget::from_node(order, Some("Shop"))),
+            agent: AgentKind::Fake,
+            here: false,
+            pace: std::time::Duration::ZERO,
+        };
+        let mut begun = None;
+        let end = start
+            .run(repo.path(), "20261209-120000", |s| {
+                begun = Some(s.id.clone())
+            })
+            .unwrap();
+        assert_eq!(begun.as_deref(), Some(end.session.id.as_str()));
+        assert!(end.session.id.ends_with("add-a-retry"));
+        assert!(end.outcome.committed.is_some(), "{:?}", end.outcome);
+        let committed = repo.git(&[
+            "show",
+            &format!("{}:src/Shop/Order.cs", end.session.paths.branch),
+        ]);
+        assert!(
+            committed.contains("// TODO(fake agent): Add a retry\n    class Order"),
+            "{committed}"
+        );
+        assert!(!end.is_error);
     }
 
     #[test]

@@ -77,7 +77,8 @@ impl RunSession {
         timestamp: &str,
     ) -> Result<Self> {
         let root = concede.vcs().root().to_owned();
-        let id = run_id(task, timestamp);
+        // Named after the first line: a task from the map has its context below it.
+        let id = run_id(task.lines().next().unwrap_or(task), timestamp);
         let paths = RunPaths::new(&root, &id);
         team.intent = Some(run_slug(&id).to_owned());
         let workdir = if here {

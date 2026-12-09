@@ -116,6 +116,12 @@ pub struct RunHeader {
 impl RunHeader {
     pub const TYPE: &'static str = "concede";
 
+    /// The task's first line: what it was asked to do, without the context a run started
+    /// from the map carries below it.
+    pub fn title(&self) -> &str {
+        self.task.lines().next().unwrap_or(&self.task)
+    }
+
     pub fn new(task: &str, team: &str, branch: Option<&str>) -> Self {
         Self {
             kind: Self::TYPE.to_owned(),
